@@ -480,8 +480,15 @@ fn record(area: Rect, rec: Record, path: PathBuf, flags: &Flags) -> Result<Finis
             }
             Err(gpu_rec::Fail::Early(e)) => {
                 let _ = std::fs::remove_file(&path);
-                if rec.clicks || rec.zoom || rec.keys != snapling_core::config::KeysMode::Off {
+                if rec.clicks
+                    || rec.zoom
+                    || rec.webcam
+                    || rec.keys != snapling_core::config::KeysMode::Off
+                {
                     eprintln!("click and key overlay is not drawn on the legacy path");
+                }
+                if rec.webcam {
+                    sound_errors.push("webcam: not drawn on the legacy path".into());
                 }
                 fallback = e;
             }

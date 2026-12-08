@@ -826,6 +826,7 @@ pub fn settings_hooks() -> crate::settings::Hooks {
             Ok(())
         },
         audio_apps: snapling_win::audio::audio_apps,
+        webcams: snapling_win::webcam::cameras,
         monitors: || {
             snapling_win::monitor_list()
                 .into_iter()
@@ -1172,6 +1173,7 @@ fn notify_replay(title: &str, sub: &str, file: Option<PathBuf>) {
 fn apply_replay(cfg: &Config) {
     let r = cfg.record;
     snapling_win::audio::set_app_exe(&cfg.app_audio.exe);
+    snapling_win::webcam::set_device(&cfg.webcam.device);
     let key = cfg.replay.enabled.then_some((
         r.cursor,
         r.quality,

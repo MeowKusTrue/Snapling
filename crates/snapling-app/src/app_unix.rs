@@ -687,6 +687,7 @@ pub fn settings_hooks() -> crate::settings::Hooks {
         preview: |cfg, s| unix::play(&sound::load(cfg, s)?),
         monitors: Vec::new,
         audio_apps: Vec::new,
+        webcams: Vec::new,
     }
 }
 

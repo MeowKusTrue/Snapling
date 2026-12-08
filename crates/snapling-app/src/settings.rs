@@ -7,8 +7,8 @@ use eframe::egui::{self, Align, Color32, Frame, Layout, Margin, RichText, Sense,
 use egui_phosphor::regular as icon;
 use snapling_core::color::ColorFormat;
 use snapling_core::config::{
-    Action, AppAudio, Config, Engine, Format, Hotkeys, KeysMode, Online, PanelSide, RecordFormat,
-    Scale, SelectSound, SoundCfg, SoundPack, Theme, TrayIcon,
+    Action, AppAudio, Config, Corner, Engine, Format, Hotkeys, KeysMode, Online, PanelSide,
+    RecordFormat, Scale, SelectSound, SoundCfg, SoundPack, Theme, TrayIcon,
 };
 use snapling_core::hotkey::{self, Hotkey};
 use snapling_core::i18n;
@@ -94,6 +94,8 @@ pub struct Hooks {
     pub monitors: fn() -> Vec<MonitorOpt>,
     /// Programs that play sound now.
     pub audio_apps: fn() -> Vec<String>,
+    /// Cameras as (name, symbolic link).
+    pub webcams: fn() -> Vec<(String, String)>,
 }
 
 /// What the app window opens on.
@@ -260,6 +262,8 @@ struct Settings {
     proxy: String,
     /// Programs offered for `[app_audio] exe`; read again each time the list opens.
     audio_apps: Option<Vec<String>>,
+    /// Cameras, listed once when the options first show.
+    webcams: Option<(Vec<(String, String)>, std::time::Instant)>,
     /// Row of the model being downloaded and its result.
     fetching: Option<(String, Receiver<Result<(), String>>)>,
     fetched: Arc<Progress>,
@@ -290,6 +294,7 @@ impl Settings {
             autostart: (hooks.autostart)(),
             proxy: (hooks.get_proxy)().unwrap_or_default(),
             audio_apps: None,
+            webcams: None,
             hooks,
             tab: if page == Page::Update {
                 Tab::About
@@ -1201,6 +1206,8 @@ impl Settings {
         let rec = &mut self.cfg.record;
         let rep = &mut self.cfg.replay;
         let app = &mut self.cfg.app_audio;
+        let cam = &mut self.cfg.webcam;
+        let (cams_hook, cams) = (self.hooks.webcams, &mut self.webcams);
         let (list_hook, apps) = (self.hooks.audio_apps, &mut self.audio_apps);
         ui::heading(ui, t("Запись"), ui::TEXT_XL);
         caption(ui, t("Пресеты"));
@@ -1449,6 +1456,100 @@ impl Settings {
                             store.set("record", "zoom_level", f64::from(rec.zoom_level));
                         }
                     });
+                }
+                if cfg!(windows) {
+                    divider(ui);
+                    Self::flag(
+                        ui,
+                        store,
+                        t("Веб-камера"),
+                        t(
+                            "Картинка с камеры в углу кадра. Камера включается только на время записи.",
+                        ),
+                        &mut rec.webcam,
+                        ("record", "webcam"),
+                    );
+                    if rec.webcam {
+                        if cams.as_ref().is_none_or(|c| {
+                            c.0.is_empty() && c.1.elapsed() > std::time::Duration::from_secs(3)
+                        }) {
+                            *cams = Some((cams_hook(), std::time::Instant::now()));
+                        }
+                        let list = cams.as_ref().map_or(&[][..], |c| c.0.as_slice());
+                        divider(ui);
+                        {
+                            row(ui, t("Камера"), "", |ui| {
+                                if list.is_empty() {
+                                    ui.weak(t("Камера не найдена"));
+                                    return;
+                                }
+                                let shown = list
+                                    .iter()
+                                    .find(|c| c.1 == cam.device)
+                                    .unwrap_or(&list[0])
+                                    .0
+                                    .as_str();
+                                egui::ComboBox::from_id_salt("webcam_device")
+                                    .selected_text(shown)
+                                    .width(300.0)
+                                    .show_ui(ui, |ui| {
+                                        for (name, link) in list.iter() {
+                                            if ui
+                                                .selectable_label(cam.device == *link, name)
+                                                .clicked()
+                                            {
+                                                cam.device = link.clone();
+                                                store.set("webcam", "device", link.as_str());
+                                            }
+                                        }
+                                    });
+                            });
+                            divider(ui);
+                            row(ui, t("Угол"), "", |ui| {
+                                let names = [
+                                    t("Справа снизу"),
+                                    t("Слева снизу"),
+                                    t("Справа сверху"),
+                                    t("Слева сверху"),
+                                ];
+                                let now = Corner::ALL
+                                    .iter()
+                                    .position(|c| *c == rec.webcam_corner)
+                                    .unwrap_or(0);
+                                egui::ComboBox::from_id_salt("webcam_corner")
+                                    .selected_text(names[now])
+                                    .show_ui(ui, |ui| {
+                                        for (c, name) in Corner::ALL.iter().zip(names) {
+                                            if ui
+                                                .selectable_label(rec.webcam_corner == *c, name)
+                                                .clicked()
+                                            {
+                                                rec.webcam_corner = *c;
+                                                store.set("record", "webcam_corner", c.key());
+                                            }
+                                        }
+                                    });
+                            });
+                            divider(ui);
+                            row(ui, t("Размер"), "", |ui| {
+                                let r = ui.add(
+                                    egui::Slider::new(&mut rec.webcam_size, 10..=50).suffix(" %"),
+                                );
+                                if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                                    store.set("record", "webcam_size", i64::from(rec.webcam_size));
+                                }
+                            });
+                            divider(ui);
+                            Self::flag(
+                                ui,
+                                store,
+                                t("Круглая"),
+                                "",
+                                &mut rec.webcam_circle,
+                                ("record", "webcam_circle"),
+                            );
+                        }
+                    }
                 }
             });
         }

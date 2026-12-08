@@ -6,8 +6,9 @@
 use crate::Image;
 use crate::audio::Mixer;
 use crate::dup::{copy_frame, find_output};
-use crate::input_fx::{Fx, Painter};
+use crate::input_fx::{Cam, Fx, Painter, view_rect};
 use crate::record::{Finished, Flags, GRAB_TIMEOUT, Mp4, Mp4Cfg, Stats, video_type};
+use crate::webcam::{self, Webcam};
 use snapling_core::config::Record;
 use snapling_core::i18n::t;
 use snapling_core::selection::Rect;
@@ -453,20 +454,7 @@ impl Gpu {
                     self.crop.right - self.crop.left,
                     self.crop.bottom - self.crop.top,
                 );
-                let (rw, rh) = (
-                    (v.w.round() as i32).clamp(2, fw),
-                    (v.h.round() as i32).clamp(2, fh),
-                );
-                let (left, top) = (
-                    (v.x.round() as i32).min(fw - rw),
-                    (v.y.round() as i32).min(fh - rh),
-                );
-                let src = RECT {
-                    left,
-                    top,
-                    right: left + rw,
-                    bottom: top + rh,
-                };
+                let src = view_rect(v, fw, fh);
                 self.video_ctx
                     .VideoProcessorSetStreamSourceRect(&self.vp, 0, true, Some(&src));
             }
@@ -576,6 +564,20 @@ pub(crate) fn record(
             }
         } else {
             fx = None;
+        }
+    }
+    let mut cam_note = None;
+    if rec.webcam {
+        if let Some(p) = gpu.painter.as_mut() {
+            match Webcam::start(&webcam::device()) {
+                Ok(w) => {
+                    cam_note = w.note.as_ref().map(|n| format!("webcam: {n}"));
+                    p.cam = Some(Cam::new(w, rec));
+                }
+                Err(e) => cam_note = Some(format!("webcam: {e}")),
+            }
+        } else {
+            cam_note = Some("webcam: overlay unavailable".into());
         }
     }
     let mut cam =
@@ -758,7 +760,7 @@ pub(crate) fn record(
             Dest::File(p) => p.to_path_buf(),
             Dest::Stream(_) => PathBuf::new(),
         },
-        sound_errors: mix.errors(),
+        sound_errors: mix.errors().into_iter().chain(cam_note).collect(),
         last: Image {
             x: area.left,
             y: area.top,

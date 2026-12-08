@@ -2,22 +2,25 @@
 //! collects clicks and keys; the recorder paints them with Direct2D on a copy of each frame.
 //! The hooks never swallow input.
 
-use snapling_core::config::{KeysMode, Record};
+use crate::webcam::Webcam;
+use snapling_core::config::{Corner, KeysMode, Record};
 use snapling_core::hotkey::Hotkey;
 use snapling_core::keys::{Key, Mods, Typed};
 use snapling_core::zoom::View;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1DeviceContext,
-    ID2D1Factory1, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_ROUNDED_RECT,
+    D2D1CreateFactory, ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1DeviceContext, ID2D1Factory1,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_TEXTURE2D_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VPIV_DIMENSION_TEXTURE2D,
@@ -266,11 +269,13 @@ fn own_hotkeys() -> Vec<Hotkey> {
 }
 
 impl Fx {
-    /// `None` when the config wants neither clicks nor keys, or the hooks did not start.
+    /// `None` when the config wants nothing drawn, or the hooks did not start. A hook is set
+    /// only for what is wanted: the webcam alone needs none.
     pub(crate) fn start(rec: &Record) -> Option<Self> {
-        if !rec.clicks && !rec.zoom && rec.keys == KeysMode::Off {
+        if !rec.clicks && !rec.zoom && rec.keys == KeysMode::Off && !rec.webcam {
             return None;
         }
+        let (want_keys, want_mouse) = (rec.keys != KeysMode::Off, rec.clicks || rec.zoom);
         let state = Arc::new(Mutex::new(State {
             clicks: Vec::with_capacity(MAX_CLICKS),
             typed: Typed::hiding(own_hotkeys()),
@@ -289,8 +294,12 @@ impl Fx {
         let (tx, rx) = std::sync::mpsc::channel();
         let join = std::thread::spawn(move || unsafe {
             HOOKED.with(|h| *h.borrow_mut() = Some(mine));
-            let keys = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_proc), None, 0).ok();
-            let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0).ok();
+            let keys = want_keys
+                .then(|| SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_proc), None, 0).ok())
+                .flatten();
+            let mouse = want_mouse
+                .then(|| SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0).ok())
+                .flatten();
             let mut msg = MSG::default();
             let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
             let _ = tx.send(windows::Win32::System::Threading::GetCurrentThreadId());
@@ -359,6 +368,47 @@ fn ring_color(button: u8) -> (f32, f32, f32) {
     }
 }
 
+/// The part of a `fw`×`fh` frame the video processor shows for `v`, whole pixels.
+pub(crate) fn view_rect(v: View, fw: i32, fh: i32) -> RECT {
+    let (rw, rh) = (
+        (v.w.round() as i32).clamp(2, fw),
+        (v.h.round() as i32).clamp(2, fh),
+    );
+    let (left, top) = (
+        (v.x.round() as i32).min(fw - rw),
+        (v.y.round() as i32).min(fh - rh),
+    );
+    RECT {
+        left,
+        top,
+        right: left + rw,
+        bottom: top + rh,
+    }
+}
+
+/// The webcam picture: where it goes and what is on the GPU now.
+pub(crate) struct Cam {
+    cam: Webcam,
+    seen: Cell<u64>,
+    shot: RefCell<Option<(ID2D1Bitmap1, ID2D1BitmapBrush1, u32, u32)>>,
+    corner: Corner,
+    size: f32,
+    circle: bool,
+}
+
+impl Cam {
+    pub(crate) fn new(cam: Webcam, rec: &Record) -> Self {
+        Self {
+            cam,
+            seen: Cell::new(0),
+            shot: RefCell::new(None),
+            corner: rec.webcam_corner,
+            size: rec.webcam_size.clamp(10, 50) as f32,
+            circle: rec.webcam_circle,
+        }
+    }
+}
+
 /// Paints the overlay on a copy of the held frame and gives the video processor that copy.
 pub(crate) struct Painter {
     state: Arc<Mutex<State>>,
@@ -374,6 +424,7 @@ pub(crate) struct Painter {
     size: (f32, f32),
     font: f32,
     text: RefCell<(String, f32)>,
+    pub(crate) cam: Option<Cam>,
 }
 
 impl Painter {
@@ -450,6 +501,7 @@ impl Painter {
             size: (desc.Width as f32, desc.Height as f32),
             font,
             text: RefCell::new((String::new(), 0.0)),
+            cam: None,
         };
         me.measure("Ctrl+Shift+S");
         Ok(me)
@@ -492,13 +544,20 @@ impl Painter {
             let width = self.measure(&text);
             *self.text.borrow_mut() = (text, width);
         }
-        if key_alpha <= 0.0 && rings[0].is_none() {
+        let cam = self.cam.as_ref().filter(|c| c.cam.has_frame());
+        if key_alpha <= 0.0 && rings[0].is_none() && cam.is_none() {
             return false;
         }
         unsafe {
             self.mt.Enter();
             ctx.CopyResource(&self.comp, held);
+            if let Some(c) = cam {
+                self.upload(c);
+            }
             self.d2d.BeginDraw();
+            if let Some(c) = cam {
+                self.draw_cam(c, view);
+            }
             for c in rings.iter().flatten() {
                 self.ring(c, now);
             }
@@ -521,6 +580,127 @@ impl Painter {
             let ok = self.d2d.EndDraw(None, None).is_ok();
             self.mt.Leave();
             ok
+        }
+    }
+
+    fn upload(&self, c: &Cam) {
+        c.cam.with_new(&c.seen, |f| {
+            let mut shot = c.shot.borrow_mut();
+            if let Some((bitmap, _, w, h)) = shot.as_ref()
+                && (*w, *h) == (f.w, f.h)
+            {
+                let _ = unsafe { bitmap.CopyFromMemory(None, f.bgra.as_ptr().cast(), f.w * 4) };
+                return;
+            }
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                ..Default::default()
+            };
+            let brush_props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+            };
+            *shot = unsafe {
+                self.d2d.CreateBitmap(
+                    D2D_SIZE_U {
+                        width: f.w,
+                        height: f.h,
+                    },
+                    Some(f.bgra.as_ptr().cast()),
+                    f.w * 4,
+                    &props,
+                )
+            }
+            .ok()
+            .and_then(|b| {
+                let brush =
+                    unsafe { self.d2d.CreateBitmapBrush(&b, Some(&brush_props), None) }.ok()?;
+                Some((b, brush, f.w, f.h))
+            });
+        });
+    }
+
+    /// Mirrored, cropped to fill the shape, in a corner of what the video shows.
+    fn draw_cam(&self, c: &Cam, view: Option<View>) {
+        let shot = c.shot.borrow();
+        let Some((_, brush, fw, fh)) = shot.as_ref() else {
+            return;
+        };
+        let (fw, fh) = (*fw as f32, *fh as f32);
+        let (w, h) = self.size;
+        let margin = h * 0.025;
+        let ratio = if c.circle { 1.0 } else { 4.0 / 3.0 };
+        let side = (h * c.size / 100.0)
+            .min((w - 2.0 * margin) / ratio)
+            .min(h - 2.0 * margin);
+        let (dw, dh) = (side * ratio, side);
+        let x0 = match c.corner {
+            Corner::BottomLeft | Corner::TopLeft => margin,
+            _ => w - margin - dw,
+        };
+        let y0 = match c.corner {
+            Corner::TopLeft | Corner::TopRight => margin,
+            _ => h - margin - dh,
+        };
+        let (cw, ch) = if fw / fh > dw / dh {
+            (fh * dw / dh, fh)
+        } else {
+            (fw, fw * dh / dw)
+        };
+        let k = dw / cw;
+        let world = view.map_or_else(Matrix3x2::identity, |v| {
+            let r = view_rect(v, w as i32, h as i32);
+            Matrix3x2 {
+                M11: (r.right - r.left) as f32 / w,
+                M12: 0.0,
+                M21: 0.0,
+                M22: (r.bottom - r.top) as f32 / h,
+                M31: r.left as f32,
+                M32: r.top as f32,
+            }
+        });
+        unsafe {
+            self.d2d.SetTransform(&world);
+            brush.SetTransform(&Matrix3x2 {
+                M11: -k,
+                M12: 0.0,
+                M21: 0.0,
+                M22: k,
+                M31: x0 + dw + (fw - cw) / 2.0 * k,
+                M32: y0 - (fh - ch) / 2.0 * k,
+            });
+            if c.circle {
+                self.d2d.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2::new(x0 + dw / 2.0, y0 + dh / 2.0),
+                        radiusX: dw / 2.0,
+                        radiusY: dh / 2.0,
+                    },
+                    brush,
+                );
+            } else {
+                self.d2d.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: x0,
+                            top: y0,
+                            right: x0 + dw,
+                            bottom: y0 + dh,
+                        },
+                        radiusX: dh * 0.12,
+                        radiusY: dh * 0.12,
+                    },
+                    brush,
+                );
+            }
+            self.d2d.SetTransform(&Matrix3x2::identity());
         }
     }
 

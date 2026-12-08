@@ -123,6 +123,14 @@ zoom = false
 zoom_level = 2.0
 # Кнопка «Сжать» у готового MP4: во сколько МБ уложиться.
 share_mb = 10
+# Только MP4: картинка с веб-камеры в углу кадра. Камера включается только на время записи.
+webcam = false
+# Угол: "bottom-right", "bottom-left", "top-right", "top-left".
+webcam_corner = "bottom-right"
+# Размер по высоте кадра, % от 10 до 50.
+webcam_size = 25
+# Круглая рамка. false — скруглённый прямоугольник.
+webcam_circle = true
 
 [replay]
 # Повтор экрана: последние секунды всегда в памяти, по Ctrl+Alt+F10 уходят в MP4.
@@ -139,6 +147,10 @@ mic = false
 [app_audio]
 # Имя программы для app_audio = "only" или "except", например "chrome.exe".
 exe = ""
+
+[webcam]
+# Камера для [record] webcam: ссылка устройства, выбирается в настройках. Пусто — первая найденная.
+device = ""
 
 [history]
 # Сколько дней хранить записи галереи, 0 — всегда.
@@ -207,6 +219,7 @@ pub struct Config {
     pub record: Record,
     pub replay: ReplayCfg,
     pub app_audio: AppAudioCfg,
+    pub webcam: WebcamCfg,
     pub history: HistoryCfg,
     pub sound: SoundCfg,
     pub privacy: Privacy,
@@ -309,6 +322,46 @@ pub struct Record {
     pub zoom_level: f32,
     /// «Сжать» on a finished MP4: the size to fit, MB.
     pub share_mb: u32,
+    /// MP4 only: the webcam in a corner of the frame.
+    pub webcam: bool,
+    pub webcam_corner: Corner,
+    /// Height of the webcam picture, % of the frame, 10..50.
+    pub webcam_size: u32,
+    pub webcam_circle: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Corner {
+    #[default]
+    BottomRight,
+    BottomLeft,
+    TopRight,
+    TopLeft,
+}
+
+impl Corner {
+    pub const ALL: [Corner; 4] = [
+        Corner::BottomRight,
+        Corner::BottomLeft,
+        Corner::TopRight,
+        Corner::TopLeft,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Corner::BottomRight => "bottom-right",
+            Corner::BottomLeft => "bottom-left",
+            Corner::TopRight => "top-right",
+            Corner::TopLeft => "top-left",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebcamCfg {
+    pub device: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -396,6 +449,10 @@ impl Default for Record {
             zoom: false,
             zoom_level: 2.0,
             share_mb: 10,
+            webcam: false,
+            webcam_corner: Corner::BottomRight,
+            webcam_size: 25,
+            webcam_circle: true,
         }
     }
 }

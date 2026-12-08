@@ -70,6 +70,7 @@ pub mod spelling;
 pub mod targets;
 pub mod toast;
 pub mod uia;
+pub mod webcam;
 
 /// Top-down BGRA, alpha forced to 255. `x`/`y`: screen position of the top-left pixel.
 pub struct Image {

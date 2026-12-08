@@ -157,15 +157,15 @@ fn step(forward: bool) -> Option<usize> {
                     (from + n - d) % n
                 }
             })
-            .find(|&i| !matches!(s.rows[i], MenuRow::Line))
+            .find(|&i| !matches!(s.rows[i], MenuRow::Line | MenuRow::Head(_)))
     })
 }
 
 fn choose(hwnd: HWND, row: Option<usize>) {
     let chosen = STATE.with(|s| match s.borrow().as_ref()?.rows.get(row?)? {
-        MenuRow::Item(icon, ..) => Some(*icon),
-        MenuRow::Opt(code, ..) => Some(MenuIcon::Opt(*code)),
-        MenuRow::Line => None,
+        MenuRow::Item(icon, ..) | MenuRow::Tile(icon, ..) | MenuRow::Foot(icon) => Some(*icon),
+        MenuRow::Opt(code, ..) | MenuRow::Switch(code, ..) => Some(MenuIcon::Opt(*code)),
+        MenuRow::Line | MenuRow::Head(_) => None,
     });
     if !matches!(chosen, Some(MenuIcon::RecordOpts | MenuIcon::Opt(_))) {
         hide(hwnd);

@@ -67,23 +67,34 @@ fn render_tray_menu() {
             &keys.combo(a).replace("PrintScreen", "PrtScn"),
         )
     };
+    let tile = |i, t: &str, a: Action| {
+        MenuRow::Tile(i, t.into(), keys.combo(a).replace("PrintScreen", "PrtScn"))
+    };
     let rows = vec![
-        act(MenuIcon::Region, Action::CaptureRegion),
-        act(MenuIcon::Screen, Action::CaptureScreen),
+        MenuRow::Head("Повтор пишется".into()),
+        tile(MenuIcon::Region, "Область", Action::CaptureRegion),
+        tile(MenuIcon::Window, "Окно", Action::CaptureWindow),
+        tile(MenuIcon::Screen, "Экран", Action::CaptureScreen),
+        MenuRow::Line,
+        act(MenuIcon::Record, Action::Record),
+        item(MenuIcon::RecordOpts, "Параметры записи", "›"),
+        MenuRow::Switch(11, MenuIcon::Replay, "Повтор экрана: 60 с".into(), true),
+        act(MenuIcon::Scroll, Action::LongShot),
         act(MenuIcon::Repeat, Action::RepeatRegion),
+        act(MenuIcon::Delay, Action::DelayedRegion),
+        MenuRow::Line,
         act(MenuIcon::Text, Action::RecognizeText),
-        MenuRow::Line,
-        item(MenuIcon::History, "История", ""),
-        item(MenuIcon::Folder, "Папка снимков", ""),
-        item(MenuIcon::Settings, "Настройки", ""),
-        MenuRow::Line,
-        item(MenuIcon::Quit, "Выход", ""),
+        act(MenuIcon::Translate, Action::TranslateText),
+        MenuRow::Foot(MenuIcon::History),
+        MenuRow::Foot(MenuIcon::Folder),
+        MenuRow::Foot(MenuIcon::Settings),
+        MenuRow::Foot(MenuIcon::Quit),
     ];
     for (name, light, scale) in [("menu_dark", false, 1.0), ("menu_light", true, 1.5)] {
         let (w, h) = menu_size(&rows, scale);
         let mut pm = tiny_skia::Pixmap::new(w, h).unwrap();
         pm.fill(tiny_skia::Color::from_rgba8(26, 36, 54, 255));
-        draw_menu(&mut pm.as_mut(), &rows, scale, Some(0), light);
+        draw_menu(&mut pm.as_mut(), &rows, scale, Some(1), light);
         let path = snapling_core::storage::save_bgra(
             pm.data(),
             w,

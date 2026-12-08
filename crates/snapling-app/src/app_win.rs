@@ -348,12 +348,26 @@ fn menu_rows(cfg: &Config, recording: bool, open: bool) -> Vec<MenuRow> {
         ]);
         return rows;
     }
+    let replay = replay_running();
+    let status = if recording {
+        t("Идёт запись")
+    } else if replay && GAME_ON.get() {
+        t("Игровой режим")
+    } else if replay {
+        t("Повтор пишется")
+    } else {
+        ""
+    };
+    let tile = |i, title: &str, a: Action| {
+        let keys = cfg.hotkeys.combo(a).trim().replace("PrintScreen", "PrtScn");
+        MenuRow::Tile(i, title.to_string(), keys)
+    };
     let mut rows = vec![
-        act(MenuIcon::Region, Action::CaptureRegion),
-        act(MenuIcon::Window, Action::CaptureWindow),
-        act(MenuIcon::Screen, Action::CaptureScreen),
-        act(MenuIcon::Repeat, Action::RepeatRegion),
-        act(MenuIcon::Delay, Action::DelayedRegion),
+        MenuRow::Head(status.to_string()),
+        tile(MenuIcon::Region, t("Область"), Action::CaptureRegion),
+        tile(MenuIcon::Window, t("Окно"), Action::CaptureWindow),
+        tile(MenuIcon::Screen, t("Экран"), Action::CaptureScreen),
+        MenuRow::Line,
         act(MenuIcon::Record, Action::Record),
     ];
     if recording {
@@ -364,10 +378,10 @@ fn menu_rows(cfg: &Config, recording: bool, open: bool) -> Vec<MenuRow> {
         t("Параметры записи").to_string(),
         "›".to_string(),
     ));
-    let replay = replay_running();
-    rows.push(opt(
+    rows.push(MenuRow::Switch(
         11,
-        &tf("Повтор экрана: {s} с", &[("s", &cfg.replay.seconds)]),
+        MenuIcon::Replay,
+        tf("Повтор экрана: {s} с", &[("s", &cfg.replay.seconds)]),
         replay,
     ));
     if replay {
@@ -375,14 +389,15 @@ fn menu_rows(cfg: &Config, recording: bool, open: bool) -> Vec<MenuRow> {
     }
     rows.extend([
         act(MenuIcon::Scroll, Action::LongShot),
+        act(MenuIcon::Repeat, Action::RepeatRegion),
+        act(MenuIcon::Delay, Action::DelayedRegion),
+        MenuRow::Line,
         act(MenuIcon::Text, Action::RecognizeText),
         act(MenuIcon::Translate, Action::TranslateText),
-        MenuRow::Line,
-        item(MenuIcon::History, t("Галерея")),
-        item(MenuIcon::Folder, t("Папка снимков")),
-        item(MenuIcon::Settings, t("Настройки")),
-        MenuRow::Line,
-        item(MenuIcon::Quit, t("Выход")),
+        MenuRow::Foot(MenuIcon::History),
+        MenuRow::Foot(MenuIcon::Folder),
+        MenuRow::Foot(MenuIcon::Settings),
+        MenuRow::Foot(MenuIcon::Quit),
     ]);
     rows
 }
@@ -2352,6 +2367,7 @@ pub fn run() {
             Some(MenuIcon::Folder) => open_shots_folder(),
             Some(MenuIcon::Settings) => settings_window.open("--settings"),
             Some(MenuIcon::Quit) => unsafe { PostQuitMessage(0) },
+            Some(MenuIcon::Replay) => {}
             None => {}
         }
     }

@@ -23,6 +23,7 @@ pub fn action_flag(a: Action) -> Option<&'static str> {
         Action::DelayedRegion => "--delay",
         Action::RecognizeText => "--ocr",
         Action::TranslateText => "--ocr-translate",
+        Action::SaveReplay => "--save-replay",
         _ => return None,
     })
 }
@@ -145,6 +146,14 @@ async fn bind(p: &Proxy<'_>, h: &Hotkeys) -> zbus::Result<Vec<(Action, i32)>> {
     Ok(active)
 }
 
+fn replay_gated(cfg: &Config) -> Hotkeys {
+    let mut hk = cfg.hotkeys.clone();
+    if !cfg.replay.enabled {
+        hk.save_replay.clear();
+    }
+    hk
+}
+
 fn report(e: &str) {
     eprintln!("Snapling KDE: {e}");
     crate::notify("Snapling — горячие клавиши KDE", e);
@@ -252,9 +261,10 @@ async fn session(path: &std::path::Path, stop: &AtomicBool) -> zbus::Result<()> 
                 return Err(zbus::Error::Failure("служба KDE перезапущена".into()));
             }
             match Config::load_or_create(path) {
-                Ok(cfg) if loaded.as_ref() != Some(&cfg.hotkeys) => {
-                    active = bind(&p, &cfg.hotkeys).await?;
-                    loaded = Some(cfg.hotkeys);
+                Ok(cfg) if loaded.as_ref() != Some(&replay_gated(&cfg)) => {
+                    let hk = replay_gated(&cfg);
+                    active = bind(&p, &hk).await?;
+                    loaded = Some(hk);
                     problem.clear();
                     revoked.clear();
                 }
@@ -376,6 +386,7 @@ mod tests {
             assert!(qt_key(&Hotkey::parse(key).unwrap()).is_err());
         }
         assert_eq!(action_flag(Action::CaptureWindow), Some("--window"));
+        assert_eq!(action_flag(Action::SaveReplay), Some("--save-replay"));
         assert_eq!(action_flag(Action::RepeatRegion), None);
     }
 

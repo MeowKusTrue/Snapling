@@ -55,6 +55,7 @@ pub mod countdown;
 pub mod dup;
 pub mod export;
 mod gpu_rec;
+mod hdr;
 pub mod hide;
 mod input_fx;
 pub mod menu;

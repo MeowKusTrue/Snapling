@@ -10,7 +10,8 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION_IDENTITY,
+    DXGI_MODE_ROTATION_UNSPECIFIED,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
@@ -51,7 +52,10 @@ pub(crate) fn find_output(
 type Frame = (Vec<u8>, u32, u32, (i32, i32));
 
 /// One frame of the monitor.
-fn duplicate(monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> Result<Frame, String> {
+fn duplicate(
+    monitor: windows::Win32::Graphics::Gdi::HMONITOR,
+    hdr: Option<f32>,
+) -> Result<Frame, String> {
     let (adapter, output, desc) = find_output(monitor)?;
     if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY
         && desc.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED
@@ -84,7 +88,15 @@ fn duplicate(monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> Result<Frame, 
         output
             .cast::<IDXGIOutput5>()
             .map_err(|e| format!("IDXGIOutput5: {e}"))?
-            .DuplicateOutput1(&device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM])
+            .DuplicateOutput1(
+                &device,
+                0,
+                &[if hdr.is_some() {
+                    DXGI_FORMAT_R16G16B16A16_FLOAT
+                } else {
+                    DXGI_FORMAT_B8G8R8A8_UNORM
+                }],
+            )
     }
     .map_err(|e| format!("DuplicateOutput1: {e}"))?;
 
@@ -111,7 +123,10 @@ fn duplicate(monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> Result<Frame, 
         .map_err(|e| e.to_string())
         .and_then(|tex| copy_frame(&device, &ctx, &tex));
     let _ = unsafe { dup.ReleaseFrame() };
-    let (bgra, w, h) = copied?;
+    let (mut bgra, w, h) = copied?;
+    if let Some(scale) = hdr {
+        bgra = scrgb_to_bgra(&bgra, scale);
+    }
     Ok((bgra, w, h, origin))
 }
 
@@ -135,7 +150,12 @@ pub(crate) fn copy_frame(
     let mut map = D3D11_MAPPED_SUBRESOURCE::default();
     unsafe { ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map)) }
         .map_err(|e| format!("Map: {e}"))?;
-    let row = w as usize * 4;
+    let row = w as usize
+        * if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+            8
+        } else {
+            4
+        };
     let mut bgra = vec![0u8; row * h as usize];
     for (y, out) in bgra.chunks_exact_mut(row).enumerate() {
         let src = unsafe {
@@ -144,10 +164,26 @@ pub(crate) fn copy_frame(
         out.copy_from_slice(src);
     }
     unsafe { ctx.Unmap(&staging, 0) };
-    for px in bgra.as_chunks_mut::<4>().0 {
-        px[3] = 255;
+    if desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT {
+        for px in bgra.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
     }
     Ok((bgra, w, h))
+}
+
+/// Half-float scRGB pixels as opaque BGRA8, `scale` = `hdr::sdr_scale`.
+fn scrgb_to_bgra(raw: &[u8], scale: f32) -> Vec<u8> {
+    use snapling_core::hdr::{encode, f16_to_f32};
+    raw.as_chunks::<8>()
+        .0
+        .iter()
+        .flat_map(|p| {
+            let c = |i: usize| f16_to_f32(u16::from_le_bytes([p[i * 2], p[i * 2 + 1]]));
+            let [r, g, b] = encode([c(0), c(1), c(2)], scale);
+            [b, g, r, 255]
+        })
+        .collect()
 }
 
 /// Puts `src` of size `sw`×`sh` into `img` at the desktop point `at`; what falls outside is cut.
@@ -168,11 +204,35 @@ fn paste(img: &mut Image, src: &[u8], sw: u32, sh: u32, at: (i32, i32)) {
 }
 
 /// Replaces the monitor of the foreground window in `img` with what the graphics card shows.
-pub fn overlay_foreground_monitor(img: &mut Image) -> Result<(), String> {
+pub fn overlay_foreground_monitor(img: &mut Image, tonemap: bool) -> Result<(), String> {
     let monitor = unsafe { MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY) };
-    let (bgra, w, h, at) = duplicate(monitor)?;
+    let (bgra, w, h, at) = duplicate(monitor, hdr_scale(monitor, tonemap))?;
     paste(img, &bgra, w, h, at);
     Ok(())
+}
+
+fn hdr_scale(monitor: windows::Win32::Graphics::Gdi::HMONITOR, tonemap: bool) -> Option<f32> {
+    let hdr = crate::monitors::hdr_of(monitor);
+    (tonemap && hdr.on).then(|| snapling_core::hdr::sdr_scale(hdr.sdr_nits))
+}
+
+/// Monitors in HDR mode: GDI gives them dim colours, the graphics card's frame is tone-mapped.
+/// `skip_foreground`: that monitor is left to `overlay_foreground_monitor`.
+/// Long-capture and legacy GDI paths are not tone-mapped.
+pub fn overlay_hdr_monitors(img: &mut Image, skip_foreground: bool) -> Result<(), String> {
+    let fg = unsafe { MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY) };
+    let mut last = Ok(());
+    for (monitor, hdr) in crate::monitors::hdr_handles() {
+        if skip_foreground && monitor == fg {
+            continue;
+        }
+        let scale = snapling_core::hdr::sdr_scale(hdr.sdr_nits);
+        match duplicate(monitor, Some(scale)) {
+            Ok((bgra, w, h, at)) => paste(img, &bgra, w, h, at),
+            Err(e) => last = Err(e),
+        }
+    }
+    last
 }
 
 #[cfg(test)]
@@ -212,7 +272,7 @@ mod tests {
         crate::set_dpi_aware();
         let t0 = std::time::Instant::now();
         let mon = unsafe { MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY) };
-        let (bgra, w, h, at) = duplicate(mon).unwrap();
+        let (bgra, w, h, at) = duplicate(mon, None).unwrap();
         println!("{w}x{h} at {at:?} in {} ms", t0.elapsed().as_millis());
         assert_eq!(bgra.len(), (w * h * 4) as usize);
         assert!(bgra.as_chunks::<4>().0.iter().any(|p| p[..3] != [0, 0, 0]));

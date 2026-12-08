@@ -5,6 +5,7 @@ pub mod cut;
 pub mod export;
 pub mod fmp4;
 pub mod fonts;
+pub mod hdr;
 pub mod history;
 pub mod hotkey;
 pub mod i18n;

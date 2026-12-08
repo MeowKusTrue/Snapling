@@ -116,6 +116,8 @@ system_audio = true
 mic = false
 # Только MP4 с системным звуком и микрофоном: дорожка 1 — общий звук, 2 — система, 3 — микрофон.
 split_audio = false
+# Запись и скриншоты на мониторе с HDR: переводить в SDR, иначе цвета тусклые.
+hdr_tonemap = true
 # Звук системы: all — весь, only — только приложение exe, except — всё, кроме него.
 app_audio = "all"
 # Только MP4: подсвечивать клики мыши кольцом.
@@ -323,6 +325,8 @@ pub struct Record {
     pub mic: bool,
     /// MP4 only: speakers and microphone also on tracks of their own.
     pub split_audio: bool,
+    /// Monitor in Windows HDR mode: tone-map to SDR instead of dim colours.
+    pub hdr_tonemap: bool,
     /// MP4 only: which programs' sound goes in; the program is `[app_audio] exe`.
     pub app_audio: AppAudio,
     pub scale: Scale,
@@ -461,6 +465,7 @@ impl Default for Record {
             system_audio: true,
             mic: false,
             split_audio: false,
+            hdr_tonemap: true,
             app_audio: AppAudio::All,
             scale: Scale::Source,
             monitor: 0,

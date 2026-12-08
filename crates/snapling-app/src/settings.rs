@@ -1423,6 +1423,15 @@ impl Settings {
                     &mut rec.split_audio,
                     ("record", "split_audio"),
                 );
+                divider(ui);
+                Self::flag(
+                    ui,
+                    store,
+                    t("Тонмаппинг HDR → SDR"),
+                    t("Для мониторов с HDR в Windows: запись и скриншоты без тусклых цветов."),
+                    &mut rec.hdr_tonemap,
+                    ("record", "hdr_tonemap"),
+                );
             });
             caption(ui, t("На записи"));
             card(ui, |ui| {

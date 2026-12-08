@@ -999,19 +999,27 @@ fn capture_failed(e: String) {
     play(Sound::Error);
 }
 
+fn grab_screen() -> Result<snapling_win::Image, String> {
+    let mut img = snapling_win::capture_virtual_screen()?;
+    let tonemap = RECORD.get().hdr_tonemap;
+    let game = snapling_win::fullscreen_game();
+    if tonemap && let Err(e) = snapling_win::dup::overlay_hdr_monitors(&mut img, game) {
+        warn!("hdr capture: {e}");
+    }
+    if game && let Err(e) = snapling_win::dup::overlay_foreground_monitor(&mut img, tonemap) {
+        warn!("game capture: {e}");
+    }
+    Ok(img)
+}
+
 /// Grabs all monitors and delivers `screen_rect` of it, or everything when `None`.
 fn capture_rect(screen_rect: Option<Rect>, kind: &'static str) {
     let app = snapling_win::foreground_app_name();
     let t0 = Instant::now();
-    let mut img = match snapling_win::capture_virtual_screen() {
+    let mut img = match grab_screen() {
         Ok(img) => img,
         Err(e) => return capture_failed(e),
     };
-    if snapling_win::fullscreen_game()
-        && let Err(e) = snapling_win::dup::overlay_foreground_monitor(&mut img)
-    {
-        warn!("game capture: {e}");
-    }
     snapling_win::hide::cover(&mut img.bgra, img.width, img.height, (img.x, img.y));
     let Some(r) = screen_rect else {
         return deliver(img, t0, app, kind, false);
@@ -1038,7 +1046,7 @@ fn capture_region(auto: Option<Outcome>) {
     }
     let app = snapling_win::foreground_app_name();
     let t0 = Instant::now();
-    let img = match snapling_win::capture_virtual_screen() {
+    let img = match grab_screen() {
         Ok(img) => img,
         Err(e) => return capture_failed(e),
     };

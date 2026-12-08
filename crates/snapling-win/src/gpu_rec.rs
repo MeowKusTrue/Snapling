@@ -6,6 +6,7 @@
 use crate::Image;
 use crate::audio::Mixer;
 use crate::dup::{copy_frame, find_output};
+use crate::hdr::Tonemap;
 use crate::input_fx::{Cam, Fx, Painter, view_rect};
 use crate::record::{Finished, Flags, GRAB_TIMEOUT, Mp4, Mp4Cfg, Stats, video_type};
 use crate::studio_log::CursorLog;
@@ -80,7 +81,6 @@ pub(crate) enum Fail {
 }
 
 const FIRST_SECOND: Duration = Duration::from_secs(1);
-const PIXEL_FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 
 fn err(what: &'static str) -> impl FnOnce(windows::core::Error) -> String {
     move |e| format!("{what}: {e}")
@@ -108,9 +108,12 @@ struct Gpu {
     closed: Arc<AtomicBool>,
     views: RefCell<Vec<(usize, u32, ID3D11VideoProcessorOutputView)>>,
     painter: Option<Painter>,
+    tone: Option<Tonemap>,
+    note: Option<String>,
 }
 
 impl Gpu {
+    #[allow(clippy::too_many_arguments)]
     fn open(
         hmon: HMONITOR,
         crop: RECT,
@@ -119,6 +122,7 @@ impl Gpu {
         fps: u32,
         info_origin: (i32, i32),
         fx: Option<&Fx>,
+        hdr_scale: Option<f32>,
     ) -> Result<Self, String> {
         if !GraphicsCaptureSession::IsSupported().map_err(err("IsSupported"))? {
             return Err("Graphics.Capture is not supported".into());
@@ -186,18 +190,6 @@ impl Gpu {
             .and_then(|d| d.cast::<IDirect3DDevice>())
             .map_err(err("CreateDirect3D11DeviceFromDXGIDevice"))?;
         let size = item.Size().map_err(err("item size"))?;
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d, PIXEL_FORMAT, 2, size)
-            .map_err(err("CreateFreeThreaded"))?;
-        let session = pool
-            .CreateCaptureSession(&item)
-            .map_err(err("CreateCaptureSession"))?;
-        let _ = session.SetIsBorderRequired(false);
-        let _ = session.SetIsCursorCaptureEnabled(cursor);
-        if fps > 60 {
-            let _ = session.SetMinUpdateInterval(TimeSpan {
-                Duration: 10_000_000 / i64::from(fps),
-            });
-        }
 
         let desc = D3D11_TEXTURE2D_DESC {
             Width: w,
@@ -218,6 +210,29 @@ impl Gpu {
         unsafe { device.CreateTexture2D(&desc, None, Some(&mut held)) }
             .map_err(err("CreateTexture2D"))?;
         let held = held.ok_or("CreateTexture2D: empty")?;
+
+        let (tone, note) = match hdr_scale.map(|k| Tonemap::new(&device, &held, crop, k)) {
+            Some(Ok(t)) => (Some(t), None),
+            Some(Err(e)) => (None, Some(format!("hdr: {e}"))),
+            None => (None, None),
+        };
+        let format = if tone.is_some() {
+            DirectXPixelFormat::R16G16B16A16Float
+        } else {
+            DirectXPixelFormat::B8G8R8A8UIntNormalized
+        };
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d, format, 2, size)
+            .map_err(err("CreateFreeThreaded"))?;
+        let session = pool
+            .CreateCaptureSession(&item)
+            .map_err(err("CreateCaptureSession"))?;
+        let _ = session.SetIsBorderRequired(false);
+        let _ = session.SetIsCursorCaptureEnabled(cursor);
+        if fps > 60 {
+            let _ = session.SetMinUpdateInterval(TimeSpan {
+                Duration: 10_000_000 / i64::from(fps),
+            });
+        }
 
         let video = device
             .cast::<ID3D11VideoDevice>()
@@ -321,6 +336,8 @@ impl Gpu {
             closed,
             views: RefCell::new(Vec::new()),
             painter,
+            tone,
+            note,
         })
     }
 
@@ -367,9 +384,12 @@ impl Gpu {
                 bottom: c.bottom as u32,
                 back: 1,
             };
-            unsafe {
-                self.ctx
-                    .CopySubresourceRegion(&self.held, 0, 0, 0, 0, &tex, 0, Some(&region));
+            match &self.tone {
+                Some(t) => t.run(&self.device, &self.ctx, &tex)?,
+                None => unsafe {
+                    self.ctx
+                        .CopySubresourceRegion(&self.held, 0, 0, 0, 0, &tex, 0, Some(&region));
+                },
             }
             Ok::<_, windows::core::Error>(true)
         })();
@@ -564,6 +584,9 @@ pub(crate) fn record(
     let fps = rec.fps.clamp(1, 200).min(if hz > 0 { hz } else { 200 });
     let dst = snapling_core::fmp4::out_size(w, h, rec.scale);
     let mut fx = Fx::start(rec);
+    let hdr = crate::monitors::hdr_of(hmon);
+    let hdr_scale =
+        (rec.hdr_tonemap && hdr.on).then(|| snapling_core::hdr::sdr_scale(hdr.sdr_nits));
     let mut gpu = Gpu::open(
         hmon,
         crop,
@@ -572,6 +595,7 @@ pub(crate) fn record(
         fps,
         (m.left, m.top),
         fx.as_ref(),
+        hdr_scale,
     )
     .map_err(early)?;
     if gpu.painter.is_none() && crate::hide::active() {
@@ -686,6 +710,10 @@ pub(crate) fn record(
             stopped = Some(t("изменилось разрешение экрана").to_string());
             break;
         }
+        if rec.hdr_tonemap && crate::monitors::hdr_of(hmon).on != hdr.on {
+            stopped = Some(t("режим HDR монитора изменился").to_string());
+            break;
+        }
         if gpu.closed.load(Ordering::Relaxed) {
             stopped = Some(t("захват экрана закрыт").to_string());
             break;
@@ -798,6 +826,7 @@ pub(crate) fn record(
             .into_iter()
             .chain(cam_note)
             .chain(studio_note)
+            .chain(gpu.note.take())
             .collect(),
         last: Image {
             x: area.left,

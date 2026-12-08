@@ -288,7 +288,9 @@ mod tests {
             [
                 Action::CaptureRegion,
                 Action::RepeatRegion,
-                Action::SaveReplay
+                Action::SaveReplay,
+                Action::ShareClip,
+                Action::Mark
             ]
         );
         assert_eq!(problems.len(), 3, "{problems:?}");
@@ -300,13 +302,13 @@ mod tests {
     #[test]
     fn defaults_are_clean_and_empty_disables() {
         let (ok, problems) = check(&Hotkeys::default(), reserved_on_windows);
-        assert_eq!(ok.len(), 5);
+        assert_eq!(ok.len(), 7);
         assert!(problems.is_empty(), "{problems:?}");
         let off = Hotkeys {
             capture_screen: " ".into(),
             ..Hotkeys::default()
         };
-        assert_eq!(check(&off, reserved_on_windows).0.len(), 4);
+        assert_eq!(check(&off, reserved_on_windows).0.len(), 6);
     }
 
     #[test]

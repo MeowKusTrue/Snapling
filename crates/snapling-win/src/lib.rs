@@ -58,7 +58,7 @@ mod gpu_rec;
 mod input_fx;
 pub mod menu;
 mod monitors;
-pub use monitors::{Monitor, monitor_area, monitor_list};
+pub use monitors::{Monitor, foreground_monitor, monitor_area, monitor_list};
 pub mod ocr;
 pub mod overlay;
 pub mod pin;
@@ -1219,11 +1219,8 @@ pub fn copy_file(path: &std::path::Path) -> Result<(), String> {
     let mut head = [0u8; 20];
     head[0] = 20;
     head[16] = 1;
-    let name: Vec<u16> = path
-        .to_string_lossy()
-        .encode_utf16()
-        .chain([0, 0])
-        .collect();
+    use std::os::windows::ffi::OsStrExt;
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain([0, 0]).collect();
     let size = head.len() + name.len() * 2;
     let block = global(size, |dst| unsafe {
         std::ptr::copy_nonoverlapping(head.as_ptr(), dst, head.len());
@@ -1399,6 +1396,57 @@ mod live {
 pub fn fullscreen_game() -> bool {
     use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
     unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN)
+}
+
+/// A game in front: exclusive fullscreen, or a window over its whole monitor (borderless).
+/// Shell, browsers and Snapling itself do not count. Reads only the exe name.
+pub fn game_in_front() -> bool {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_STYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsZoomed, WS_CAPTION,
+        WS_THICKFRAME,
+    };
+    if fullscreen_game() {
+        return true;
+    }
+    let hwnd = unsafe { GetForegroundWindow() };
+    let mut r = RECT::default();
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let covers = !hwnd.0.is_null()
+        && unsafe { GetWindowRect(hwnd, &mut r) }.is_ok()
+        && unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi) }
+            .as_bool()
+        && r.left <= mi.rcMonitor.left
+        && r.top <= mi.rcMonitor.top
+        && r.right >= mi.rcMonitor.right
+        && r.bottom >= mi.rcMonitor.bottom
+        && !unsafe { IsZoomed(hwnd) }.as_bool()
+        && unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32 & (WS_CAPTION | WS_THICKFRAME).0
+            == 0;
+    let exe = exe_stem(hwnd).to_lowercase();
+    covers
+        && (exe.is_empty()
+            || ![
+                "explorer",
+                "snapling",
+                "chrome",
+                "msedge",
+                "firefox",
+                "opera",
+                "brave",
+                "browser",
+                "lockapp",
+                "searchhost",
+                "shellexperiencehost",
+                "startmenuexperiencehost",
+            ]
+            .contains(&exe.as_str()))
 }
 
 pub fn local_stamp() -> snapling_core::storage::Stamp {

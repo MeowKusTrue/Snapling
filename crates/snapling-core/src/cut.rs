@@ -42,6 +42,23 @@ impl Edit {
         out
     }
 
+    /// Marks (seconds of the source) that survive the trims, as seconds of the result.
+    pub fn map_marks(&self, marks: &[f64]) -> Vec<f64> {
+        let speed = self.speed.max(0.1);
+        let mut out = Vec::new();
+        let mut before = 0.0;
+        for (a, b) in self.keep_ranges() {
+            out.extend(
+                marks
+                    .iter()
+                    .filter(|m| **m >= a && **m <= b)
+                    .map(|m| (before + m - a) / speed),
+            );
+            before += b - a;
+        }
+        out
+    }
+
     pub fn output_seconds(&self) -> f64 {
         self.keep_ranges().iter().map(|r| r.1 - r.0).sum::<f64>() / self.speed.max(0.1)
     }
@@ -58,6 +75,15 @@ mod tests {
             removed: removed.to_vec(),
             ..Edit::new(20.0)
         }
+    }
+
+    #[test]
+    fn marks_follow_the_cuts() {
+        let e = Edit {
+            speed: 2.0,
+            ..edit(2.0, 18.0, &[(5.0, 8.0)])
+        };
+        assert_eq!(e.map_marks(&[1.0, 4.0, 6.0, 9.0, 19.0]), [1.0, 2.0]);
     }
 
     #[test]

@@ -189,13 +189,38 @@ impl Replay {
     }
 
     /// Writes what the replay holds to `path` on a thread of its own.
-    pub fn save(&self, path: PathBuf) {
+    /// `marks` are wall times; those inside the clip go to `<path>.marks`.
+    pub fn save(&self, path: PathBuf, marks: Vec<Instant>) {
         let snapshot = locked(&self.ring).snapshot();
+        let span = snapshot
+            .as_ref()
+            .and_then(|s| Some((s.frags.first()?.at, s.frags.last()?.at)));
         let (results, notify) = (self.results.clone(), self.notify);
         std::thread::spawn(move || {
             let res = write_out(snapshot, &path, Instant::now());
             if res.is_err() {
                 let _ = std::fs::remove_file(&path);
+            } else if let Some((first, last)) = span {
+                // Counted from the end; the first fragment is taken as one second long.
+                let clip = (last.saturating_duration_since(first).as_millis() as i64) + 1000;
+                let ms: Vec<u32> = marks
+                    .iter()
+                    .filter_map(|m| {
+                        let behind = if *m <= last {
+                            last.duration_since(*m).as_millis() as i64
+                        } else {
+                            -(m.duration_since(last).as_millis() as i64)
+                        };
+                        let at = clip - behind;
+                        (at >= 0).then_some(at.min(clip) as u32)
+                    })
+                    .collect();
+                if !ms.is_empty() {
+                    let _ = std::fs::write(
+                        snapling_core::studio::marks_path(&path),
+                        snapling_core::studio::marks_to_text(&ms),
+                    );
+                }
             }
             locked(&results).push(res);
             wake(notify);
@@ -399,6 +424,7 @@ mod live {
             fps,
             max_mb: 512,
             mic: false,
+            auto_games: false,
         };
         let results = Results::default();
         let path = std::env::temp_dir().join("snapling-replay-bench.mp4");
@@ -408,7 +434,7 @@ mod live {
         let used = (cpu() - before) as f64 / 1e7;
         let ring = run.bytes();
         println!("error {:?}, ring {ring} bytes", run.error());
-        run.save(path.clone());
+        run.save(path.clone(), Vec::new());
         let until = Instant::now() + Duration::from_secs(30);
         let saved = loop {
             if let Some(s) = locked(&results).pop() {

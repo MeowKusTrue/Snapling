@@ -66,6 +66,25 @@ pub fn sidecar(video: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// The marks of `video`: one millisecond value per line.
+pub fn marks_path(video: &Path) -> PathBuf {
+    let mut s = video.as_os_str().to_owned();
+    s.push(".marks");
+    PathBuf::from(s)
+}
+
+pub fn marks_to_text(ms: &[u32]) -> String {
+    ms.iter().map(|m| format!("{m}\n")).collect()
+}
+
+/// Sorted, without duplicates; bad lines are skipped.
+pub fn marks_parse(text: &str) -> Vec<u32> {
+    let mut v: Vec<u32> = text.lines().filter_map(|l| l.trim().parse().ok()).collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
 impl Track {
     pub fn to_text(&self) -> String {
         use std::fmt::Write;
@@ -445,6 +464,13 @@ mod tests {
         assert_eq!(c.len(), 2);
         assert_eq!((c[0].t, c[0].x), (0.016, 12.0));
         assert_eq!(c[1].t, 0.066);
+    }
+
+    #[test]
+    fn marks_round_trip() {
+        assert_eq!(marks_parse(&marks_to_text(&[5, 1200])), [5, 1200]);
+        assert_eq!(marks_parse("9\nx\n 3 \n9\n\n"), [3, 9]);
+        assert_eq!(marks_path(Path::new("a.mp4")), Path::new("a.mp4.marks"));
     }
 
     #[test]

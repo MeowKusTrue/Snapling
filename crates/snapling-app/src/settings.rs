@@ -1635,7 +1635,18 @@ impl Settings {
                     &mut rep.enabled,
                     ("replay", "enabled"),
                 );
-                if rep.enabled {
+                divider(ui);
+                Self::flag(
+                    ui,
+                    store,
+                    t("Включать повтор в играх"),
+                    t(
+                        "Повтор пишется, пока в фокусе полноэкранная игра, и выключается через минуту после выхода.",
+                    ),
+                    &mut rep.auto_games,
+                    ("replay", "auto_games"),
+                );
+                if rep.enabled || rep.auto_games {
                     divider(ui);
                     let hint = match replay_mb(rec, rep, &monitors) {
                         (_, Some(secs)) => tf("упрётся в лимит памяти: ≈ {n} с", &[("n", &secs)]),

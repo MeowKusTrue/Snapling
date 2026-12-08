@@ -37,6 +37,10 @@ translate = ""
 save_replay = "Ctrl+Alt+F10"
 # Записать весь монитор из [record] monitor, без выбора области
 record_screen = ""
+# Сохранить повтор, сжать до [record] share_mb и положить файл в буфер (Ctrl+V в мессенджере)
+share_clip = "Ctrl+Alt+F11"
+# Поставить метку на запись или повтор; метки видны в окне обрезки
+mark = "Ctrl+Alt+F12"
 
 [save]
 # Папка для снимков. Пусто — «Изображения\Snapling».
@@ -148,6 +152,8 @@ fps = 60
 max_mb = 512
 # Микрофон в повторе. Системный звук берётся из [record] system_audio.
 mic = false
+# Включать повтор само, пока в фокусе полноэкранная игра (через минуту после выхода выключится).
+auto_games = false
 
 [app_audio]
 # Имя программы для app_audio = "only" или "except", например "chrome.exe".
@@ -425,6 +431,7 @@ pub struct ReplayCfg {
     pub fps: u32,
     pub max_mb: u32,
     pub mic: bool,
+    pub auto_games: bool,
 }
 
 impl Default for ReplayCfg {
@@ -435,6 +442,7 @@ impl Default for ReplayCfg {
             fps: 60,
             max_mb: 512,
             mic: false,
+            auto_games: false,
         }
     }
 }
@@ -835,6 +843,8 @@ pub struct Hotkeys {
     pub translate: String,
     pub save_replay: String,
     pub record_screen: String,
+    pub share_clip: String,
+    pub mark: String,
 }
 
 impl Default for Hotkeys {
@@ -851,6 +861,8 @@ impl Default for Hotkeys {
             translate: String::new(),
             save_replay: "Ctrl+Alt+F10".into(),
             record_screen: String::new(),
+            share_clip: "Ctrl+Alt+F11".into(),
+            mark: "Ctrl+Alt+F12".into(),
         }
     }
 }
@@ -868,10 +880,12 @@ pub enum Action {
     TranslateText,
     SaveReplay,
     RecordScreen,
+    ShareClip,
+    Mark,
 }
 
 impl Action {
-    pub const ALL: [Action; 11] = [
+    pub const ALL: [Action; 13] = [
         Action::CaptureRegion,
         Action::CaptureScreen,
         Action::CaptureWindow,
@@ -883,6 +897,8 @@ impl Action {
         Action::TranslateText,
         Action::SaveReplay,
         Action::RecordScreen,
+        Action::ShareClip,
+        Action::Mark,
     ];
 
     /// Key in the `[hotkeys]` section.
@@ -899,6 +915,8 @@ impl Action {
             Action::TranslateText => "translate",
             Action::SaveReplay => "save_replay",
             Action::RecordScreen => "record_screen",
+            Action::ShareClip => "share_clip",
+            Action::Mark => "mark",
         }
     }
 
@@ -915,6 +933,8 @@ impl Action {
             Action::TranslateText => t("Текст + перевод"),
             Action::SaveReplay => t("Сохранить повтор"),
             Action::RecordScreen => t("Запись всего экрана"),
+            Action::ShareClip => t("Клип в буфер"),
+            Action::Mark => t("Метка в записи"),
         }
     }
 }
@@ -933,6 +953,8 @@ impl Hotkeys {
             Action::TranslateText => &self.translate,
             Action::SaveReplay => &self.save_replay,
             Action::RecordScreen => &self.record_screen,
+            Action::ShareClip => &self.share_clip,
+            Action::Mark => &self.mark,
         }
     }
 
@@ -949,6 +971,8 @@ impl Hotkeys {
             Action::TranslateText => &mut self.translate,
             Action::SaveReplay => &mut self.save_replay,
             Action::RecordScreen => &mut self.record_screen,
+            Action::ShareClip => &mut self.share_clip,
+            Action::Mark => &mut self.mark,
         } = combo;
     }
 }

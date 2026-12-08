@@ -56,6 +56,8 @@ struct Cutter {
     asked: f64,
     playing: bool,
     mark: Option<f64>,
+    /// Seconds of the `Ctrl+Alt+F12` marks from `<video>.marks`.
+    marks: Vec<f64>,
     studio: Option<StudioUi>,
     join: Option<PathBuf>,
     raw: Option<(f64, u32, u32, Vec<u8>)>,
@@ -92,7 +94,15 @@ impl Cutter {
         });
         let _ = ask.send(0.0);
         let studio = StudioUi::load(&src, seconds);
+        let marks = std::fs::read_to_string(snapling_core::studio::marks_path(&src))
+            .map(|s| snapling_core::studio::marks_parse(&s))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|ms| f64::from(ms) / 1000.0)
+            .filter(|s| *s <= seconds)
+            .collect();
         Self {
+            marks,
             src,
             edit: Edit::new(seconds),
             pos: 0.0,
@@ -189,6 +199,16 @@ impl Cutter {
         if hit(Key::ArrowRight) {
             self.pos = (self.pos + 1.0).min(dur);
         }
+        if hit(Key::Comma)
+            && let Some(m) = self.marks.iter().rev().find(|m| **m < self.pos - 0.05)
+        {
+            self.pos = *m;
+        }
+        if hit(Key::Period)
+            && let Some(m) = self.marks.iter().find(|m| **m > self.pos + 0.05)
+        {
+            self.pos = *m;
+        }
         if hit(Key::I) | hit(Key::OpenBracket) {
             self.edit.in_s = self.pos.min(self.edit.out_s);
         }
@@ -215,6 +235,11 @@ impl Cutter {
         let (join, duration) = (self.join.clone(), self.edit.duration);
         let dst = storage::unique(self.src.with_file_name(name));
         let (src, ranges, speed) = (self.src.clone(), self.edit.keep_ranges(), self.edit.speed);
+        let marks = if studio.is_none() {
+            self.edit.map_marks(&self.marks)
+        } else {
+            Vec::new()
+        };
         let (tx, rx) = mpsc::channel();
         let (progress, ctx) = (self.progress.clone(), ctx.clone());
         progress.store(0, Ordering::Relaxed);
@@ -243,6 +268,13 @@ impl Cutter {
                 }
             }
             .map(|bytes| (dst.clone(), bytes));
+            if done.is_ok() && !marks.is_empty() {
+                let ms: Vec<u32> = marks.iter().map(|s| (s * 1000.0) as u32).collect();
+                let _ = std::fs::write(
+                    snapling_core::studio::marks_path(&dst),
+                    snapling_core::studio::marks_to_text(&ms),
+                );
+            }
             let _ = tx.send(done);
             ctx.request_repaint();
         });
@@ -269,6 +301,14 @@ impl Cutter {
         for (a, b) in self.edit.keep_ranges() {
             let part = egui::Rect::from_x_y_ranges(x(a)..=x(b), rect.y_range());
             ui.painter().rect_filled(part, 4.0, ui::ACCENT);
+        }
+        for m in &self.marks {
+            let tick = egui::Rect::from_x_y_ranges(
+                x(*m) - 1.0..=x(*m) + 1.0,
+                rect.expand2(egui::vec2(0.0, 3.0)).y_range(),
+            );
+            ui.painter()
+                .rect_filled(tick, 1.0, egui::Color32::from_rgb(255, 196, 61));
         }
         if let Some(m) = self.mark {
             let line = egui::Rect::from_x_y_ranges(

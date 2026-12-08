@@ -169,3 +169,13 @@ pub fn monitor_area(n: u32) -> Option<Rect> {
         height: m.rect.bottom - m.rect.top,
     })
 }
+
+/// Number (`Monitor::n`) of the monitor the foreground window is on; 0 = unknown.
+pub fn foreground_monitor() -> u32 {
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let h = unsafe { MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTONEAREST) };
+    info(h)
+        .and_then(|i| wide(&i.szDevice).rsplit("DISPLAY").next()?.parse().ok())
+        .unwrap_or(0)
+}

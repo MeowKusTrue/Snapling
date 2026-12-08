@@ -19,6 +19,7 @@ pub mod selection;
 pub mod sound;
 pub mod spelling;
 pub mod storage;
+pub mod zoom;
 
 pub const APP_NAME: &str = "Snapling";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

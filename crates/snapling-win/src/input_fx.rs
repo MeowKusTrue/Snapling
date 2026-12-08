@@ -5,6 +5,7 @@
 use snapling_core::config::{KeysMode, Record};
 use snapling_core::hotkey::Hotkey;
 use snapling_core::keys::{Key, Mods, Typed};
+use snapling_core::zoom::View;
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -42,7 +43,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_USER,
 };
 use windows::core::{Interface, w};
-use windows_numerics::Vector2;
+use windows_numerics::{Matrix3x2, Vector2};
 
 const RING: Duration = Duration::from_millis(450);
 const DOT: Duration = Duration::from_millis(150);
@@ -64,6 +65,8 @@ pub(crate) struct State {
     last_key: Option<Instant>,
     mode: KeysMode,
     track_clicks: bool,
+    zoom: bool,
+    click: Option<(i32, i32)>,
     caps: bool,
 }
 
@@ -98,6 +101,9 @@ unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
         if button < 3 {
             let pt = unsafe { (*(lp.0 as *const MSLLHOOKSTRUCT)).pt };
             with_state(|s| {
+                if s.zoom {
+                    s.click = Some((pt.x, pt.y));
+                }
                 if s.track_clicks {
                     let now = Instant::now();
                     s.clicks.retain(|c| now.duration_since(c.at) < RING);
@@ -262,7 +268,7 @@ fn own_hotkeys() -> Vec<Hotkey> {
 impl Fx {
     /// `None` when the config wants neither clicks nor keys, or the hooks did not start.
     pub(crate) fn start(rec: &Record) -> Option<Self> {
-        if !rec.clicks && rec.keys == KeysMode::Off {
+        if !rec.clicks && !rec.zoom && rec.keys == KeysMode::Off {
             return None;
         }
         let state = Arc::new(Mutex::new(State {
@@ -271,6 +277,8 @@ impl Fx {
             last_key: None,
             mode: rec.keys,
             track_clicks: rec.clicks,
+            zoom: rec.zoom,
+            click: None,
             caps: unsafe { GetKeyState(0x14) } & 1 != 0,
         }));
         let mine = state.clone();
@@ -303,9 +311,26 @@ impl Fx {
     pub(crate) fn clear(&self) {
         if let Ok(mut s) = self.state.lock() {
             s.clicks.clear();
+            s.click = None;
             s.typed.reset();
             s.last_key = None;
         }
+    }
+
+    /// Painter is unavailable: keep only the clicks for the zoom camera.
+    pub(crate) fn zoom_only(&self) {
+        if let Ok(mut s) = self.state.lock() {
+            s.track_clicks = false;
+            s.mode = KeysMode::Off;
+            s.clicks.clear();
+            s.typed.reset();
+            s.last_key = None;
+        }
+    }
+
+    /// The newest click since the last call, in screen pixels.
+    pub(crate) fn take_click(&self) -> Option<(i32, i32)> {
+        self.state.lock().ok().and_then(|mut s| s.click.take())
     }
 
     pub(crate) fn shared(&self) -> Arc<Mutex<State>> {
@@ -431,7 +456,12 @@ impl Painter {
     }
 
     /// Draws what is visible now; `false` when nothing is, then `held` goes to the encoder as is.
-    pub(crate) fn apply(&self, ctx: &ID3D11DeviceContext, held: &ID3D11Texture2D) -> bool {
+    pub(crate) fn apply(
+        &self,
+        ctx: &ID3D11DeviceContext,
+        held: &ID3D11Texture2D,
+        view: Option<View>,
+    ) -> bool {
         let now = Instant::now();
         let mut rings = [None; MAX_CLICKS];
         let mut key_alpha = 0.0f32;
@@ -473,7 +503,20 @@ impl Painter {
                 self.ring(c, now);
             }
             if key_alpha > 0.0 {
+                if let Some(v) = view {
+                    let s = v.w / self.size.0;
+                    let (ax, ay) = (self.size.0 / 2.0, self.size.1 * 0.94);
+                    self.d2d.SetTransform(&Matrix3x2 {
+                        M11: s,
+                        M12: 0.0,
+                        M21: 0.0,
+                        M22: s,
+                        M31: v.x + v.w / 2.0 - s * ax,
+                        M32: v.y + v.h * 0.94 - s * ay,
+                    });
+                }
                 self.pill(key_alpha);
+                self.d2d.SetTransform(&Matrix3x2::identity());
             }
             let ok = self.d2d.EndDraw(None, None).is_ok();
             self.mt.Leave();

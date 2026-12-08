@@ -480,7 +480,7 @@ fn record(area: Rect, rec: Record, path: PathBuf, flags: &Flags) -> Result<Finis
             }
             Err(gpu_rec::Fail::Early(e)) => {
                 let _ = std::fs::remove_file(&path);
-                if rec.clicks || rec.keys != snapling_core::config::KeysMode::Off {
+                if rec.clicks || rec.zoom || rec.keys != snapling_core::config::KeysMode::Off {
                     eprintln!("click and key overlay is not drawn on the legacy path");
                 }
                 fallback = e;
@@ -764,6 +764,59 @@ mod live {
             done.sound_errors,
             path.display()
         );
+    }
+
+    /// `SNAP_ZOOM_AREA=l,t,w,h cargo test --release -p snapling-win zoom_live -- --ignored
+    /// --nocapture`: 6 s with auto-zoom, one synthetic click at 1 s inside the area.
+    #[test]
+    #[ignore]
+    fn zoom_live() {
+        use snapling_core::config::{Record, RecordFormat};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT,
+            SendInput,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
+        let v: Vec<i32> = std::env::var("SNAP_ZOOM_AREA")
+            .expect("SNAP_ZOOM_AREA=l,t,w,h")
+            .split(',')
+            .map(|s| s.trim().parse().unwrap())
+            .collect();
+        let area = snapling_core::selection::Rect {
+            left: v[0],
+            top: v[1],
+            width: v[2],
+            height: v[3],
+        };
+        let path = std::env::temp_dir().join("snapling-zoom.mp4");
+        let rec = Record {
+            format: RecordFormat::Mp4,
+            zoom: true,
+            ..Record::default()
+        };
+        let (cx, cy) = (v[0] + v[2] * 3 / 4, v[1] + v[3] * 3 / 4);
+        unsafe { SetCursorPos(cx, cy).unwrap() };
+        let run = super::Recording::start(area, rec, path.clone(), 0);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let click = |flags| INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dwFlags: flags,
+                    ..Default::default()
+                },
+            },
+        };
+        unsafe {
+            SendInput(
+                &[click(MOUSEEVENTF_LEFTDOWN), click(MOUSEEVENTF_LEFTUP)],
+                size_of::<INPUT>() as i32,
+            )
+        };
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        run.stop();
+        let done = run.join().unwrap();
+        println!("{} s, {}", done.seconds, path.display());
     }
 
     /// `cargo test --release -p snapling-win fmp4_gate -- --ignored --nocapture`: 5 s through

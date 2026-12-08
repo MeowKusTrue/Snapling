@@ -117,6 +117,10 @@ clicks = false
 # Только MP4: клавиши внизу кадра. "off" — нет, "shortcuts" — только сочетания (Ctrl+S, Esc, F5),
 # "all" — всё, что печатаете, включая пароли.
 keys = "off"
+# Только MP4: камера приближается к кликам и следует за курсором.
+zoom = false
+# Во сколько раз приближать, 1.25–4.
+zoom_level = 2.0
 # Кнопка «Сжать» у готового MP4: во сколько МБ уложиться.
 share_mb = 10
 
@@ -277,7 +281,7 @@ impl Scale {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Record {
     pub format: RecordFormat,
@@ -299,6 +303,10 @@ pub struct Record {
     pub clicks: bool,
     /// MP4 only: pressed keys in a pill at the bottom.
     pub keys: KeysMode,
+    /// MP4 only: the view zooms to clicks and follows the cursor.
+    pub zoom: bool,
+    /// How many times `zoom` magnifies, 1.25..4.
+    pub zoom_level: f32,
     /// «Сжать» on a finished MP4: the size to fit, MB.
     pub share_mb: u32,
 }
@@ -385,6 +393,8 @@ impl Default for Record {
             monitor: 0,
             clicks: false,
             keys: KeysMode::Off,
+            zoom: false,
+            zoom_level: 2.0,
             share_mb: 10,
         }
     }

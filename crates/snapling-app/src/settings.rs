@@ -1428,6 +1428,28 @@ impl Settings {
                         store.set("record", "keys", all[i].key());
                     }
                 });
+                divider(ui);
+                Self::flag(
+                    ui,
+                    store,
+                    t("Авто-зум к кликам"),
+                    t("Кадр плавно приближается к клику и следует за курсором."),
+                    &mut rec.zoom,
+                    ("record", "zoom"),
+                );
+                if rec.zoom {
+                    divider(ui);
+                    row(ui, t("Увеличение"), "", |ui| {
+                        let r = ui.add(
+                            egui::Slider::new(&mut rec.zoom_level, 1.25..=4.0)
+                                .step_by(0.25)
+                                .suffix("×"),
+                        );
+                        if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                            store.set("record", "zoom_level", f64::from(rec.zoom_level));
+                        }
+                    });
+                }
             });
         }
         caption(ui, t("Поведение"));

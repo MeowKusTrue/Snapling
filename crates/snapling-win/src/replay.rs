@@ -281,6 +281,7 @@ fn run(rec: Record, rep: ReplayCfg, (flags, ring, error): Job, notify: u32) {
         max_seconds: 0,
         mic: rep.mic,
         clicks: false,
+        zoom: false,
         keys: snapling_core::config::KeysMode::Off,
         ..rec
     };

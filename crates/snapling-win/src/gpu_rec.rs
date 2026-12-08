@@ -11,6 +11,7 @@ use crate::record::{Finished, Flags, GRAB_TIMEOUT, Mp4, Mp4Cfg, Stats, video_typ
 use snapling_core::config::Record;
 use snapling_core::i18n::t;
 use snapling_core::selection::Rect;
+use snapling_core::zoom::{Camera, View};
 use std::cell::RefCell;
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
@@ -24,7 +25,7 @@ use windows::Graphics::Capture::{
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{HMODULE, RECT};
+use windows::Win32::Foundation::{HMODULE, POINT, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX,
@@ -57,6 +58,7 @@ use windows::Win32::System::WinRT::Direct3D11::{
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 use windows::core::Interface;
 
 #[derive(Clone, Copy)]
@@ -376,7 +378,7 @@ impl Gpu {
     }
 
     /// `held` as an NV12 sample in video memory; `None` while the encoder holds all of them.
-    fn sample(&self) -> Result<Option<IMFSample>, String> {
+    fn sample(&self, view: Option<View>) -> Result<Option<IMFSample>, String> {
         let (w, h) = self.out();
         let made = (|| unsafe {
             let sample = match self.alloc.AllocateSample() {
@@ -438,7 +440,7 @@ impl Gpu {
                     match self
                         .painter
                         .as_ref()
-                        .filter(|p| p.apply(&self.ctx, &self.held))
+                        .filter(|p| p.apply(&self.ctx, &self.held, view))
                     {
                         Some(p) => p.view.clone(),
                         None => self.held_view.clone(),
@@ -446,6 +448,28 @@ impl Gpu {
                 )),
                 ..Default::default()
             };
+            if let Some(v) = view {
+                let (fw, fh) = (
+                    self.crop.right - self.crop.left,
+                    self.crop.bottom - self.crop.top,
+                );
+                let (rw, rh) = (
+                    (v.w.round() as i32).clamp(2, fw),
+                    (v.h.round() as i32).clamp(2, fh),
+                );
+                let (left, top) = (
+                    (v.x.round() as i32).min(fw - rw),
+                    (v.y.round() as i32).min(fh - rh),
+                );
+                let src = RECT {
+                    left,
+                    top,
+                    right: left + rw,
+                    bottom: top + rh,
+                };
+                self.video_ctx
+                    .VideoProcessorSetStreamSourceRect(&self.vp, 0, true, Some(&src));
+            }
             let blt =
                 self.video_ctx
                     .VideoProcessorBlt(&self.vp, &out, 0, std::slice::from_ref(&stream));
@@ -546,8 +570,16 @@ pub(crate) fn record(
     )
     .map_err(early)?;
     if gpu.painter.is_none() {
-        fx = None;
+        if rec.zoom {
+            if let Some(f) = &fx {
+                f.zoom_only();
+            }
+        } else {
+            fx = None;
+        }
     }
+    let mut cam =
+        (rec.zoom && fx.is_some()).then(|| Camera::new((w as f32, h as f32), rec.zoom_level));
     let hw = mode != "sw" && dst.0 <= 4096 && dst.1 <= 4096;
     let gop = if matches!(dest, Dest::Stream(_)) {
         fps
@@ -635,8 +667,18 @@ pub(crate) fn record(
         let n = (active.as_nanos() as u64 / step_ns).max(next);
         stats.skipped += n - next;
         let started = Instant::now();
+        let view = cam.as_mut().zip(fx.as_ref()).map(|(c, f)| {
+            let mut p = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut p) };
+            let at = |x: i32, y: i32| ((x - area.left) as f32, (y - area.top) as f32);
+            let click = f
+                .take_click()
+                .map(|(x, y)| at(x, y))
+                .filter(|c| c.0 >= 0.0 && c.0 < w as f32 && c.1 >= 0.0 && c.1 < h as f32);
+            c.update(active.as_secs_f32(), at(p.x, p.y), click)
+        });
         let made = gpu.poll().and_then(|fresh| {
-            gpu.sample()
+            gpu.sample(view)
                 .map(|s| (fresh | std::mem::take(&mut carry), s))
         });
         match made {

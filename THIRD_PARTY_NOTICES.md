@@ -72,8 +72,12 @@ full credits are in `assets/sounds/system/`.
 - dialog-warning: Ivica Bukvic, CC-BY-SA.
   http://gnome-look.org/content/show.php/%22Borealis%22+sound+theme?content=12584
 
-The changed versions of these three sounds are shared under the same licenses. The other packs are
-original to Snapling.
+The changed versions of these three sounds are shared under the same licenses. The «Bits» pack and the
+replay sounds are described below; the other packs are original to Snapling.
+
+The «Bits» pack (`bits-*.wav`) and the replay sounds (`replay-*.wav`) are exports of React Bits
+Sound Lab (Shutter, Settle, Shake, Dawn, Dusk, Summit), trimmed and leveled. They are used as part
+of Snapling only and are not offered on their own. License: `assets/sounds/LICENSE-reactbits.md`.
 
 ## rxing (QR decoding)
 

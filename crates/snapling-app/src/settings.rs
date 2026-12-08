@@ -1117,9 +1117,10 @@ impl Settings {
                     (SoundPack::Soft, "soft"),
                     (SoundPack::Real, "real"),
                     (SoundPack::System, "system"),
+                    (SoundPack::Bits, "bits"),
                 ];
                 let now = packs.iter().position(|p| p.0 == s.pack).unwrap_or(0);
-                let items = [t("Мягкий"), t("Реалистичный"), t("Системный")];
+                let items = [t("Мягкий"), t("Реалистичный"), t("Системный"), "Bits"];
                 if let Some(i) = segmented(ui, &items, now, 30.0) {
                     s.pack = packs[i].0;
                     store.set("sound", "pack", packs[i].1);
@@ -1178,7 +1179,7 @@ impl Settings {
                 let file = match event {
                     Sound::Capture => &mut s.capture_file,
                     Sound::Copy => &mut s.copy_file,
-                    Sound::Error | Sound::Select => &mut s.error_file,
+                    _ => &mut s.error_file,
                 };
                 let name = std::path::Path::new(file.as_str())
                     .file_name()

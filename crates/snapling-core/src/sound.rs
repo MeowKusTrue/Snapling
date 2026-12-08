@@ -1,5 +1,6 @@
-//! Feedback sounds: three packs of 16-bit mono WAV embedded in the program, built by
-//! `tools/sound_design.py`. System pack: freedesktop sound theme, see THIRD_PARTY_NOTICES.md.
+//! Feedback sounds: four packs of 16-bit mono WAV embedded in the program. Soft and real are built
+//! by `tools/sound_design.py`; system and bits (and the replay sounds) come from elsewhere, see
+//! THIRD_PARTY_NOTICES.md.
 
 use crate::config::{SelectSound, SoundCfg, SoundPack};
 use crate::i18n::{t, tf};
@@ -11,6 +12,9 @@ pub enum Sound {
     Error,
     /// A sample of `[sound] select`, for the settings window.
     Select,
+    ReplayOn,
+    ReplayOff,
+    ReplaySave,
 }
 
 macro_rules! pack {
@@ -31,6 +35,14 @@ macro_rules! pack {
 const SOFT: [&[u8]; 3] = pack!("soft");
 const REAL: [&[u8]; 3] = pack!("real");
 const SYSTEM: [&[u8]; 3] = pack!("system");
+const BITS: [&[u8]; 3] = pack!("bits");
+
+/// Replay sounds, the same in every pack.
+const REPLAY: [&[u8]; 3] = [
+    include_bytes!("../../../assets/sounds/packs/replay-on.wav").as_slice(),
+    include_bytes!("../../../assets/sounds/packs/replay-off.wav").as_slice(),
+    include_bytes!("../../../assets/sounds/packs/replay-save.wav").as_slice(),
+];
 
 /// Canonical RIFF header in front of the samples.
 const HEADER: usize = 44;
@@ -41,8 +53,15 @@ pub fn wav(pack: SoundPack, sound: Sound, volume: u8) -> Vec<u8> {
         SoundPack::Soft => SOFT,
         SoundPack::Real => REAL,
         SoundPack::System => SYSTEM,
+        SoundPack::Bits => BITS,
     };
-    let mut w = set[sound as usize].to_vec();
+    let mut w = match sound {
+        Sound::Capture | Sound::Copy | Sound::Error => set[sound as usize],
+        Sound::ReplayOn | Sound::Select => REPLAY[0],
+        Sound::ReplayOff => REPLAY[1],
+        Sound::ReplaySave => REPLAY[2],
+    }
+    .to_vec();
     let gain = f32::from(volume.min(100)) / 100.0;
     for s in w[HEADER..].as_chunks_mut::<2>().0 {
         *s = ((f32::from(i16::from_le_bytes(*s)) * gain) as i16).to_le_bytes();
@@ -132,6 +151,7 @@ pub fn load(cfg: &SoundCfg, sound: Sound) -> Result<Vec<u8>, String> {
         Sound::Capture => &cfg.capture_file,
         Sound::Copy => &cfg.copy_file,
         Sound::Error => &cfg.error_file,
+        Sound::ReplayOn | Sound::ReplayOff | Sound::ReplaySave => "",
     };
     let file = file.trim();
     if file.is_empty() {
@@ -231,8 +251,20 @@ fn select_sample(kind: SelectSound, volume: u8) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    const PACKS: [SoundPack; 3] = [SoundPack::Soft, SoundPack::Real, SoundPack::System];
-    const SOUNDS: [Sound; 3] = [Sound::Capture, Sound::Copy, Sound::Error];
+    const PACKS: [SoundPack; 4] = [
+        SoundPack::Soft,
+        SoundPack::Real,
+        SoundPack::System,
+        SoundPack::Bits,
+    ];
+    const SOUNDS: [Sound; 6] = [
+        Sound::Capture,
+        Sound::Copy,
+        Sound::Error,
+        Sound::ReplayOn,
+        Sound::ReplayOff,
+        Sound::ReplaySave,
+    ];
 
     fn peak(w: &[u8]) -> i16 {
         w[HEADER..]

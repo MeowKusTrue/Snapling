@@ -115,7 +115,7 @@ impl Window {
 }
 
 /// Sound settings and pre-rendered WAVs; read from the saver thread too.
-type Wavs = [&'static [u8]; 3];
+type Wavs = [&'static [u8]; 6];
 static SOUND: Mutex<Option<(SoundCfg, Wavs)>> = Mutex::new(None);
 
 thread_local! {
@@ -209,6 +209,9 @@ fn play(s: Sound) {
         Sound::Capture => 0,
         Sound::Copy => 1,
         Sound::Error => 2,
+        Sound::ReplayOn => 3,
+        Sound::ReplayOff => 4,
+        Sound::ReplaySave => 5,
         Sound::Select => return,
     };
     snapling_win::play_wav(wavs[i]);
@@ -271,7 +274,15 @@ fn apply_sound(cfg: &SoundCfg) -> Vec<String> {
         Some((_, w)) if !changed => w,
         // ponytail: leaks ~40 KB per volume change (PlaySound reads the buffer after returning);
         // free old buffers after PlaySound(NULL) if volume becomes a live slider.
-        _ => [Sound::Capture, Sound::Copy, Sound::Error].map(|s| {
+        _ => [
+            Sound::Capture,
+            Sound::Copy,
+            Sound::Error,
+            Sound::ReplayOn,
+            Sound::ReplayOff,
+            Sound::ReplaySave,
+        ]
+        .map(|s| {
             let wav = sound::load(cfg, s).unwrap_or_else(|e| {
                 problems.push(tf("Звук: {e}", &[("e", &e)]));
                 sound::wav(cfg.pack, s, cfg.volume)
@@ -1238,7 +1249,7 @@ fn save_replay() -> Option<PathBuf> {
     });
     match started {
         Some(Some(_)) => {
-            play(Sound::Capture);
+            play(Sound::ReplaySave);
             snapling_win::replay_ui::saved();
         }
         Some(None) => {}
@@ -1340,7 +1351,13 @@ fn restart_replay(cfg: &Config) {
         std::thread::spawn(move || old.stop());
     }
     if key.is_none() {
+        if was_on {
+            play(Sound::ReplayOff);
+        }
         return;
+    }
+    if !was_on {
+        play(Sound::ReplayOn);
     }
     let results = REPLAY_RESULTS.with(|r| r.clone());
     let run = Replay::start(r, cfg.replay, snapling_win::record::this_thread(), results);

@@ -201,7 +201,7 @@ delete_files = false
 
 [sound]
 enabled = true
-# Набор: "soft" (мягкий), "real" (реалистичный), "system" (системный, как в Linux).
+# Набор: "soft" (мягкий), "real" (реалистичный), "system" (системный, как в Linux), "bits" (React Bits).
 pack = "soft"
 # Свои звуки, файлы WAV. Пусто — звук из набора.
 capture_file = ''
@@ -773,6 +773,8 @@ pub enum SoundPack {
     Soft,
     Real,
     System,
+    /// React Bits Sound Lab exports, see assets/sounds/LICENSE-reactbits.md.
+    Bits,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]

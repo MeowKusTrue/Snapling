@@ -15,7 +15,7 @@ use snapling_core::annotate::{
 };
 use snapling_core::config::{Config, DrawCfg};
 use snapling_core::i18n::{n, t, tf};
-use snapling_core::{project, storage};
+use snapling_core::{beautify, project, storage};
 use std::path::{Path, PathBuf};
 
 type SaveAs = fn(&[u8], u32, u32, &str) -> Result<Option<PathBuf>, String>;
@@ -186,6 +186,10 @@ struct Editor {
     hooks: Hooks,
     history: History,
     tex: Option<TextureHandle>,
+    /// «Оформить» open: the canvas shows the styled result and the side panel its settings.
+    styling: bool,
+    /// Styled result shown while styling, and the doc it was made from.
+    styled: Option<(TextureHandle, annotate::Doc, [usize; 2])>,
     dirty: bool,
     tool: Tool,
     color: [u8; 3],
@@ -243,6 +247,8 @@ impl Editor {
             leaving: false,
             history: History::new(opened.doc),
             tex: None,
+            styling: cfg!(debug_assertions) && std::env::var_os("SNAP_STYLE").is_some(),
+            styled: None,
             dirty: true,
             tool: Tool::Arrow,
             color: COLORS[0],
@@ -647,6 +653,7 @@ impl Editor {
         let (mut copy, mut save_as, mut text, mut original) = (false, false, false, false);
         let mut hide = false;
         let mut place = false;
+        let mut style = false;
         let mut pick = None;
         let (mut undo, mut redo) = (false, false);
         let idle = self.hiding.is_none();
@@ -721,20 +728,25 @@ impl Editor {
                         } else {
                             ui::ghost_text(ui, tip, 36.0).clicked()
                         };
-                        hide = ui
-                            .add_enabled_ui(idle, |ui| {
-                                ui::ghost_icon(ui, icon::EYE_SLASH, 36.0, t("Скрыть личное"))
-                            })
-                            .inner
-                            .clicked();
-                        let tip = t("Перевести на картинке");
-                        place = ui
-                            .add_enabled_ui(idle && self.placing.is_none(), |ui| {
-                                ui::ghost_icon(ui, icon::TRANSLATE, 36.0, tip)
-                            })
-                            .inner
-                            .clicked();
-                        original = ui::ghost_icon(ui, icon::IMAGE, 36.0, t("Оригинал")).clicked();
+                        let more = ui::ghost_icon(ui, icon::DOTS_THREE, 36.0, t("Ещё"));
+                        let busy = !idle || self.placing.is_some();
+                        egui::Popup::menu(&more).show(|ui| {
+                            ui.set_min_width(220.0);
+                            let item = |ui: &mut egui::Ui, glyph: &str, name: &str, on: bool| {
+                                let label = format!("{glyph}  {name}");
+                                ui.add_enabled(on, egui::Button::new(label).frame(false))
+                                    .clicked()
+                            };
+                            hide = item(ui, icon::EYE_SLASH, t("Скрыть личное"), !busy);
+                            place = item(ui, icon::TRANSLATE, t("Перевести на картинке"), !busy);
+                            original = item(ui, icon::IMAGE, t("Сохранить оригинал…"), true);
+                        });
+                        let tip = t("Оформить");
+                        style = if self.styling {
+                            ui::rail_button(ui, icon::SPARKLE, true, true, tip).clicked()
+                        } else {
+                            ui::ghost_icon(ui, icon::SPARKLE, 36.0, tip).clicked()
+                        };
                     });
                 });
             });
@@ -768,6 +780,14 @@ impl Editor {
         if place {
             self.commit_text();
             self.translate_in_place();
+        }
+        if style {
+            self.commit_text();
+            self.styling = !self.styling;
+            if self.styling && self.history.doc.style.is_none() {
+                self.history
+                    .change(|d| d.style = Some(beautify::Style::default()));
+            }
         }
         if text {
             let (bgra, w, h) = self.export();
@@ -1117,6 +1137,181 @@ impl Editor {
     fn fit(&self, view: Rect, ppp: f32) -> f32 {
         let (iw, ih) = (self.base.width() as f32, self.base.height() as f32);
         (view.width() / iw).min(view.height() / ih).min(1.0 / ppp)
+    }
+
+    /// The exported picture as it will be copied or saved, fitted into the view.
+    fn styled_view(&mut self, ui: &mut egui::Ui) {
+        let doc = &self.history.doc;
+        if self.styled.as_ref().is_none_or(|s| s.1 != *doc) {
+            let (bgra, w, h) = annotate::export(&self.base, doc);
+            let mut rgba = bgra;
+            for p in rgba.as_chunks_mut::<4>().0 {
+                p.swap(0, 2);
+            }
+            let size = [w as usize, h as usize];
+            let img = ColorImage::from_rgba_unmultiplied(size, &rgba);
+            let tex = match self.styled.take() {
+                Some((mut t, ..)) => {
+                    t.set(img, TextureOptions::LINEAR);
+                    t
+                }
+                None => ui.ctx().load_texture("styled", img, TextureOptions::LINEAR),
+            };
+            self.styled = Some((tex, doc.clone(), size));
+        }
+        let Some((tex, _, [w, h])) = &self.styled else {
+            return;
+        };
+        let all = ui.max_rect().shrink(32.0);
+        let ppp = ui.ctx().pixels_per_point();
+        let k = (all.width() / *w as f32)
+            .min(all.height() / *h as f32)
+            .min(1.0 / ppp);
+        let rect = Rect::from_center_size(all.center(), vec2(*w as f32 * k, *h as f32 * k));
+        egui::Image::new((tex.id(), rect.size())).paint_at(ui, rect);
+        let p = ui::pal(ui.ctx());
+        ui.painter().text(
+            Pos2::new(all.center().x, all.bottom() + 12.0),
+            egui::Align2::CENTER_CENTER,
+            format!("{w} × {h}"),
+            ui::mono(ui::TEXT_XS),
+            p.muted,
+        );
+    }
+
+    fn style_panel(&mut self, ui: &mut egui::Ui) {
+        let p = ui::pal(ui.ctx());
+        if self.history.doc.style.is_none() {
+            self.history.doc.style = Some(beautify::Style::default());
+        }
+        let Some(mut st) = self.history.doc.style else {
+            self.styling = false;
+            return;
+        };
+        let before = st;
+        let mut dragging = false;
+        let mut started = false;
+        let mut done = false;
+        let mut remove = false;
+        egui::Panel::right("style")
+            .exact_size(248.0)
+            .frame(
+                Frame::new()
+                    .fill(p.bg)
+                    .inner_margin(Margin::symmetric(16, 20)),
+            )
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.set_width(216.0);
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    ui.spacing_mut().slider_width = 216.0;
+                    let label = |ui: &mut egui::Ui, s: &str| {
+                        ui.add_space(10.0);
+                        ui.label(RichText::new(s).size(ui::TEXT_XS).color(p.muted));
+                    };
+                    ui.label(RichText::new(t("Оформление")).font(ui::semi(ui::TEXT_M)));
+                    label(ui, t("Готовые"));
+                    let names = [t("Для Twitter"), t("Для презентации"), t("Минимал")];
+                    for (name, (_, look)) in names.into_iter().zip(beautify::presets()) {
+                        if preset_row(ui, name, look == st).clicked() {
+                            st = look;
+                        }
+                    }
+                    label(ui, t("Фон"));
+                    let kind = match st.back {
+                        beautify::Back::Gradient(..) => 0,
+                        beautify::Back::Solid(_) => 1,
+                        beautify::Back::Blur => 2,
+                    };
+                    let items = [t("Градиент"), t("Цвет"), t("Размытие")];
+                    if let Some(i) = ui::segmented_w(ui, &items, kind, 30.0, Some(216.0)) {
+                        st.back = match i {
+                            0 => beautify::Back::Gradient(
+                                beautify::GRADIENTS[0].0,
+                                beautify::GRADIENTS[0].1,
+                            ),
+                            1 => beautify::Back::Solid(beautify::SOLIDS[0]),
+                            _ => beautify::Back::Blur,
+                        };
+                    }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        match st.back {
+                            beautify::Back::Gradient(a, b) => {
+                                for (ga, gb) in beautify::GRADIENTS {
+                                    if gradient_swatch(ui, ga, gb, (a, b) == (ga, gb)).clicked() {
+                                        st.back = beautify::Back::Gradient(ga, gb);
+                                    }
+                                }
+                            }
+                            beautify::Back::Solid(c) => {
+                                for s in beautify::SOLIDS {
+                                    if swatch(ui, s, s == c).clicked() {
+                                        st.back = beautify::Back::Solid(s);
+                                    }
+                                }
+                            }
+                            beautify::Back::Blur => {}
+                        }
+                    });
+                    let mut slider = |ui: &mut egui::Ui, name: &str, v: &mut u32, max: u32| {
+                        label(ui, &format!("{name} · {v}"));
+                        let r = ui.add(egui::Slider::new(v, 0..=max).show_value(false));
+                        started |= r.drag_started();
+                        dragging |= r.dragged();
+                    };
+                    slider(ui, t("Отступ, %"), &mut st.pad, 20);
+                    slider(ui, t("Скругление"), &mut st.radius, 40);
+                    slider(ui, t("Тень"), &mut st.shadow, 100);
+                    label(ui, t("Рамка окна"));
+                    let now = match st.chrome {
+                        beautify::Chrome::None => 0,
+                        beautify::Chrome::Mac => 1,
+                        beautify::Chrome::Windows => 2,
+                    };
+                    let items = [t("Нет"), "macOS", "Windows"];
+                    if let Some(i) = ui::segmented_w(ui, &items, now, 30.0, Some(216.0)) {
+                        st.chrome = [
+                            beautify::Chrome::None,
+                            beautify::Chrome::Mac,
+                            beautify::Chrome::Windows,
+                        ][i];
+                    }
+                    label(ui, t("Формат"));
+                    let now = match st.ratio {
+                        beautify::Ratio::Auto => 0,
+                        beautify::Ratio::Wide => 1,
+                        beautify::Ratio::Square => 2,
+                    };
+                    let items = [t("Как есть"), "16:9", "1:1"];
+                    if let Some(i) = ui::segmented_w(ui, &items, now, 30.0, Some(216.0)) {
+                        st.ratio = [
+                            beautify::Ratio::Auto,
+                            beautify::Ratio::Wide,
+                            beautify::Ratio::Square,
+                        ][i];
+                    }
+                    ui.add_space(20.0);
+                    done = ui::primary(ui, t("Готово"), Some(216.0), 34.0).clicked();
+                    remove = ui::ghost_text_w(ui, t("Убрать оформление"), 216.0, 34.0).clicked();
+                });
+            });
+        if started {
+            self.history.snapshot();
+        }
+        if remove {
+            self.history.change(|d| d.style = None);
+            self.styling = false;
+        } else if st != before {
+            if dragging || started {
+                self.history.doc.style = Some(st);
+            } else {
+                self.history.change(|d| d.style = Some(st));
+            }
+        }
+        if done {
+            self.styling = false;
+        }
     }
 
     fn canvas(&mut self, ui: &mut egui::Ui) -> f32 {
@@ -1505,6 +1700,70 @@ fn color_name(c: [u8; 3]) -> String {
     format!("{name} #{:02X}{:02X}{:02X}", c[0], c[1], c[2])
 }
 
+/// A ready look in the «Оформление» panel: full width, the current one highlighted.
+fn preset_row(ui: &mut egui::Ui, name: &str, on: bool) -> egui::Response {
+    let p = ui::pal(ui.ctx());
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+    let fill = if on {
+        p.tone
+    } else if r.hovered() {
+        p.tone.gamma_multiply(0.6)
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, 8.0, fill);
+    if on {
+        let bar = Rect::from_center_size(
+            Pos2::new(rect.left() + 1.5, rect.center().y),
+            vec2(3.0, 14.0),
+        );
+        ui.painter().rect_filled(bar, 1.5, ACCENT);
+    }
+    let color = if on { p.tone_text } else { p.soft };
+    ui.painter().text(
+        Pos2::new(rect.left() + 12.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        name,
+        egui::FontId::proportional(ui::TEXT_S),
+        color,
+    );
+    ui::focus_ring(ui, &r, rect, 8.0);
+    r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, name));
+    r
+}
+
+fn gradient_swatch(ui: &mut egui::Ui, a: [u8; 3], b: [u8; 3], on: bool) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+    let paint = ui.painter();
+    let n = 8;
+    for i in 0..n {
+        let t0 = i as f32 / n as f32;
+        let mix = |c: usize| (f32::from(a[c]) + (f32::from(b[c]) - f32::from(a[c])) * t0) as u8;
+        let x0 = rect.left() + rect.width() * t0;
+        let strip = Rect::from_min_max(
+            Pos2::new(x0, rect.top()),
+            Pos2::new(x0 + rect.width() / n as f32 + 0.5, rect.bottom()),
+        );
+        paint.rect_filled(strip, 0.0, Color32::from_rgb(mix(0), mix(1), mix(2)));
+    }
+    let ring = if on {
+        ACCENT
+    } else {
+        Color32::from_white_alpha(40)
+    };
+    paint.rect_stroke(
+        rect,
+        6.0,
+        Stroke::new(if on { 2.0 } else { 1.0 }, ring),
+        StrokeKind::Outside,
+    );
+    ui::focus_ring(ui, &r, rect, 6.0);
+    r.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, "gradient")
+    });
+    r
+}
+
 fn swatch(ui: &mut egui::Ui, c: [u8; 3], on: bool) -> egui::Response {
     let (rect, r) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
     let name = color_name(c);
@@ -1543,11 +1802,18 @@ impl eframe::App for Editor {
         };
         let mut k = 1.0;
         self.top_bar(ui);
-        self.inspector(ui);
-        egui::CentralPanel::default()
-            .frame(Frame::new().fill(fill))
-            .show(ui, |ui| k = self.canvas(ui));
-        self.zoom_pill(&ctx, k);
+        if self.styling {
+            self.style_panel(ui);
+            egui::CentralPanel::default()
+                .frame(Frame::new().fill(fill))
+                .show(ui, |ui| self.styled_view(ui));
+        } else {
+            self.inspector(ui);
+            egui::CentralPanel::default()
+                .frame(Frame::new().fill(fill))
+                .show(ui, |ui| k = self.canvas(ui));
+            self.zoom_pill(&ctx, k);
+        }
         self.close_modal(&ctx);
     }
 

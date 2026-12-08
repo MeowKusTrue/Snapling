@@ -203,6 +203,9 @@ pub struct Doc {
     pub elements: Vec<Element>,
     /// Applied on export; elements outside are cut.
     pub crop: Option<(Pt, Pt)>,
+    /// «Оформить»: background, padding and frame around the exported shot.
+    #[serde(default)]
+    pub style: Option<crate::beautify::Style>,
 }
 
 /// Snapshot undo like EiSen's store: a doc is a few KB, so cloning is cheap.
@@ -1240,7 +1243,7 @@ pub fn compose(base: &Pixmap, doc: &Doc) -> Pixmap {
     pm
 }
 
-/// Final image as BGRA, cropped: (bgra, width, height).
+/// Final image as BGRA, cropped and styled: (bgra, width, height).
 pub fn export(base: &Pixmap, doc: &Doc) -> (Vec<u8>, u32, u32) {
     let pm = compose(base, doc);
     let (w, h) = (pm.width(), pm.height());
@@ -1257,6 +1260,27 @@ pub fn export(base: &Pixmap, doc: &Doc) -> (Vec<u8>, u32, u32) {
         }
         None => (0, 0, w, h),
     };
+    let styled = doc.style.and_then(|st| {
+        let mut cut = Pixmap::new(x1 - x0, y1 - y0)?;
+        let t = Transform::from_translate(-(x0 as f32), -(y0 as f32));
+        cut.draw_pixmap(
+            0,
+            0,
+            pm.as_ref(),
+            &tiny_skia::PixmapPaint::default(),
+            t,
+            None,
+        );
+        crate::beautify::apply(&cut, &st)
+    });
+    let (pm, x0, y0, x1, y1) = match styled {
+        Some(p) => {
+            let (w, h) = (p.width(), p.height());
+            (p, 0, 0, w, h)
+        }
+        None => (pm, x0, y0, x1, y1),
+    };
+    let w = pm.width();
     let mut out = Vec::with_capacity(((x1 - x0) * (y1 - y0) * 4) as usize);
     let data = pm.data();
     for y in y0..y1 {
@@ -1382,6 +1406,7 @@ mod tests {
                 size: 4.0,
             }],
             crop: None,
+            style: None,
         };
         let (out, w, h) = export(&a, &doc);
         assert_eq!((w, h), (20, 20));

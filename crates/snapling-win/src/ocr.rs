@@ -119,6 +119,7 @@ mod tests {
                 size: 6.0,
             }],
             crop: None,
+            style: None,
         };
         annotate::export(&base, &doc)
     }

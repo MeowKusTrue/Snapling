@@ -89,6 +89,7 @@ pub fn save(image: &Path, base: &Pixmap, app: &str, doc: &Doc) -> Result<PathBuf
         flattened = crate::annotate::compose(base, doc);
         flattened_doc = Doc {
             crop: doc.crop,
+            style: doc.style,
             ..Doc::default()
         };
         (&flattened, &flattened_doc)
@@ -216,6 +217,7 @@ mod tests {
                 size: 1.0,
             }],
             crop: None,
+            style: None,
         };
         let path = save(&image, &base, "app", &doc).unwrap();
         let loaded = load(&path).unwrap();
@@ -268,6 +270,7 @@ mod tests {
                 },
             ],
             crop: Some((pt(0.0, 0.0), pt(2.0, 2.0))),
+            style: Some(crate::beautify::Style::default()),
         };
         let path = save(&image, &base, "app", &doc).unwrap();
         assert_eq!(path, dir.join("shot.png.snapling.json"));

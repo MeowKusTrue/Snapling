@@ -779,6 +779,14 @@ pub fn style_window(hwnd: isize) {
     }
 }
 
+/// Keeps a window out of screen sharing, recordings and screenshots.
+pub fn exclude_from_capture(hwnd: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+    };
+    let _ = unsafe { SetWindowDisplayAffinity(HWND(hwnd as _), WDA_EXCLUDEFROMCAPTURE) };
+}
+
 pub fn warn(text: &str) {
     unsafe { MessageBoxW(None, &HSTRING::from(text), w!("Snapling"), MB_ICONWARNING) };
 }

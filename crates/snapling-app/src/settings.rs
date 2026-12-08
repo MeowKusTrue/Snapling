@@ -7,8 +7,8 @@ use eframe::egui::{self, Align, Color32, Frame, Layout, Margin, RichText, Sense,
 use egui_phosphor::regular as icon;
 use snapling_core::color::ColorFormat;
 use snapling_core::config::{
-    Action, AppAudio, Config, Corner, Engine, Format, Hotkeys, KeysMode, Online, PanelSide,
-    RecordFormat, Scale, SelectSound, SoundCfg, SoundPack, Theme, TrayIcon,
+    Action, AppAudio, Config, Corner, Encoder, Engine, Format, Hotkeys, KeysMode, Online,
+    PanelSide, RecordFormat, Scale, SelectSound, SoundCfg, SoundPack, Theme, TrayIcon,
 };
 use snapling_core::hotkey::{self, Hotkey};
 use snapling_core::i18n;
@@ -48,7 +48,11 @@ fn replay_mb(
     let (w, h) = snapling_core::fmp4::out_size(size.0, size.1, rec.scale);
     let busy = u64::from(rep.fps.min(60) + rep.fps.saturating_sub(60) / 2);
     let bits = ((u64::from(w) * u64::from(h) * busy) << rec.quality.min(2)) / 10;
-    let per_second = bits.clamp(500_000, 80_000_000) / 8;
+    let per_second = if rec.video_mbps > 0 {
+        u64::from(rec.video_mbps.min(200)) * 125_000
+    } else {
+        bits.clamp(500_000, 80_000_000) / 8
+    };
     let total = per_second * u64::from(rep.seconds);
     let cap = u64::from(rep.max_mb) * 1_000_000;
     if total > cap {
@@ -56,6 +60,45 @@ fn replay_mb(
     } else {
         (total / 1_000_000, None)
     }
+}
+
+type Devices = Vec<(String, String)>;
+
+fn device_row(
+    ui: &mut egui::Ui,
+    store: &mut Store,
+    (title, hint, salt, key): (&str, &str, &str, &str),
+    list: &[(String, String)],
+    now: &mut String,
+) {
+    row(ui, title, hint, |ui| {
+        let shown = list.iter().find(|d| d.1 == *now).map_or(
+            if now.is_empty() {
+                t("По умолчанию")
+            } else {
+                t("Не найдено")
+            },
+            |d| d.0.as_str(),
+        );
+        egui::ComboBox::from_id_salt(salt)
+            .selected_text(shown)
+            .width(300.0)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(now.is_empty(), t("По умолчанию"))
+                    .clicked()
+                {
+                    now.clear();
+                    store.set("audio", key, "");
+                }
+                for (name, id) in list {
+                    if ui.selectable_label(*now == *id, name).clicked() {
+                        *now = id.clone();
+                        store.set("audio", key, id.as_str());
+                    }
+                }
+            });
+    });
 }
 
 pub struct Hooks {
@@ -98,6 +141,8 @@ pub struct Hooks {
     pub window_apps: fn() -> Vec<String>,
     /// Cameras as (name, symbolic link).
     pub webcams: fn() -> Vec<(String, String)>,
+    /// Active sound endpoints as (name, id); `true` = speakers, `false` = microphones.
+    pub audio_devices: fn(bool) -> Vec<(String, String)>,
 }
 
 /// What the app window opens on.
@@ -110,11 +155,14 @@ pub enum Page {
     Update,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Tab {
     General,
     Capture,
     Record,
+    Audio,
+    Effects,
+    Replay,
     Hotkeys,
     Text,
     Models,
@@ -122,14 +170,17 @@ enum Tab {
     About,
 }
 
-const TABS: [(Tab, &str, &str); 8] = [
+const TABS: [(Tab, &str, &str); 11] = [
     (Tab::General, icon::GEAR_SIX, n("Основные")),
     (Tab::Capture, icon::CORNERS_OUT, n("Снимки")),
     (Tab::Record, icon::VIDEO_CAMERA, n("Запись")),
+    (Tab::Audio, icon::SPEAKER_HIGH, n("Звук")),
+    (Tab::Effects, icon::SPARKLE, n("Эффекты")),
+    (Tab::Replay, icon::GAME_CONTROLLER, n("Повтор и игры")),
     (Tab::Hotkeys, icon::KEYBOARD, n("Горячие клавиши")),
     (Tab::Text, icon::TRANSLATE, n("Текст и перевод")),
     (Tab::Models, icon::DOWNLOAD_SIMPLE, n("Модели")),
-    (Tab::Privacy, icon::SHIELD_CHECK, n("Приватность и сеть")),
+    (Tab::Privacy, icon::SHIELD_CHECK, n("Приватность")),
     (Tab::About, icon::INFO, n("О программе")),
 ];
 
@@ -206,20 +257,20 @@ pub fn run(hooks: Hooks, page: Page) {
 
 #[cfg(windows)]
 pub fn open_record_tab() {
-    if let Some(i) = TABS.iter().position(|t| t.0 == Tab::Record) {
-        ui::state_set("settings_tab", &[i as f32]);
-    }
+    ui::state_set_str("settings_tab_key", &format!("{:?}", Tab::Record));
 }
 
-/// `SNAP_TAB=<0-7>` opens that tab in debug builds, for `ui::preview`.
+/// `SNAP_TAB=<0-10>` opens that tab in debug builds, for `ui::preview`.
 fn first_tab() -> Tab {
-    let wanted = cfg!(debug_assertions)
+    let preview = cfg!(debug_assertions)
         .then(|| std::env::var("SNAP_TAB").ok()?.parse::<usize>().ok())
         .flatten()
-        .or_else(|| ui::state_get("settings_tab").first().map(|v| *v as usize));
-    wanted
-        .and_then(|i| TABS.get(i))
-        .map_or(Tab::General, |t| t.0)
+        .and_then(|i| TABS.get(i));
+    let saved = || {
+        let key = ui::state_get_str("settings_tab_key")?;
+        TABS.iter().find(|t| format!("{:?}", t.0) == key)
+    };
+    preview.or_else(saved).map_or(Tab::General, |t| t.0)
 }
 
 /// Writes keys and remembers the last failure for the status line.
@@ -268,6 +319,7 @@ struct Settings {
     window_apps: Option<Vec<String>>,
     /// Cameras, listed once when the options first show.
     webcams: Option<(Vec<(String, String)>, std::time::Instant)>,
+    audio_devs: Option<(Devices, Devices, std::time::Instant)>,
     /// Row of the model being downloaded and its result.
     fetching: Option<(String, Receiver<Result<(), String>>)>,
     fetched: Arc<Progress>,
@@ -300,6 +352,7 @@ impl Settings {
             audio_apps: None,
             window_apps: None,
             webcams: None,
+            audio_devs: None,
             hooks,
             tab: if page == Page::Update {
                 Tab::About
@@ -416,10 +469,10 @@ impl Settings {
             self.close_panel();
         }
         ui.add_space(6.0);
-        for (i, (tab, glyph, label)) in TABS.into_iter().enumerate() {
+        for (tab, glyph, label) in TABS {
             if Self::nav_row(ui, glyph, t(label), self.tab == tab) {
                 self.tab = tab;
-                ui::state_set("settings_tab", &[i as f32]);
+                ui::state_set_str("settings_tab_key", &format!("{tab:?}"));
                 self.stop_recording();
             }
         }
@@ -436,7 +489,9 @@ impl Settings {
                     match self.tab {
                         Tab::General => self.general(ui),
                         Tab::Capture => self.capture(ui),
-                        Tab::Record => self.record_tab(ui),
+                        Tab::Record | Tab::Audio | Tab::Effects | Tab::Replay => {
+                            self.record_tab(ui)
+                        }
                         Tab::Hotkeys => self.hotkeys(ui),
                         Tab::Text => self.text(ui),
                         Tab::Models => self.models_tab(ui),
@@ -1214,128 +1269,176 @@ impl Settings {
         let cam = &mut self.cfg.webcam;
         let (cams_hook, cams) = (self.hooks.webcams, &mut self.webcams);
         let (list_hook, apps) = (self.hooks.audio_apps, &mut self.audio_apps);
-        ui::heading(ui, t("Запись"), ui::TEXT_XL);
-        caption(ui, t("Пресеты"));
-        card(ui, |ui| {
-            row(
-                ui,
-                t("Быстрая настройка"),
-                t("Формат, звук, клики и качество одним нажатием."),
-                |ui| {
-                    let titles: Vec<&str> = Preset::ALL.iter().map(|p| p.title()).collect();
-                    let now = Preset::ALL.iter().position(|p| p.matches(rec));
-                    if let Some(i) = segmented(ui, &titles, now.unwrap_or(usize::MAX), 30.0) {
-                        store.set_many("record", &Preset::ALL[i].pairs(*rec));
-                        Preset::ALL[i].apply(rec);
-                    }
-                },
-            );
-        });
-        caption(ui, t("Видео"));
-        card(ui, |ui| {
-            let hint = if rec.format == RecordFormat::Gif {
-                t("Можно вставить куда угодно, но файл больше и цветов меньше. До 960 пикселей.")
-            } else {
-                t("Меньше весит и чётче, запись в полном размере. Подходит для длинных роликов.")
-            };
-            row(ui, t("Формат"), hint, |ui| {
-                let now = usize::from(rec.format == RecordFormat::Mp4);
-                if let Some(i) = segmented(ui, &["GIF", "MP4"], now, 30.0) {
-                    rec.format = [RecordFormat::Gif, RecordFormat::Mp4][i];
-                    store.set("record", "format", rec.format.extension());
-                }
-            });
-            divider(ui);
-            row(
-                ui,
-                t("Кадров в секунду"),
-                t("Больше — плавнее, но файл тяжелее."),
-                |ui| {
-                    let all: &[u32] = if rec.format == RecordFormat::Gif {
-                        &[10, 15, 30]
-                    } else {
-                        &[15, 30, 60, 90, 120, 144, 165, 200]
-                    };
-                    let names: Vec<String> = all.iter().map(u32::to_string).collect();
-                    let names: Vec<&str> = names.iter().map(String::as_str).collect();
-                    let now = all.iter().position(|v| *v == rec.fps).unwrap_or(1);
-                    if let Some(i) = segmented(ui, &names, now, 30.0) {
-                        rec.fps = all[i];
-                        store.set("record", "fps", i64::from(all[i]));
-                    }
-                },
-            );
-            if rec.format == RecordFormat::Mp4 {
-                divider(ui);
+        let (devs_hook, devs) = (self.hooks.audio_devices, &mut self.audio_devs);
+        let audio = &mut self.cfg.audio;
+        let tab = self.tab;
+        let title = TABS.iter().find(|x| x.0 == tab).map_or("", |x| t(x.2));
+        ui::heading(ui, title, ui::TEXT_XL);
+        if tab == Tab::Record {
+            caption(ui, t("Пресеты"));
+            card(ui, |ui| {
                 row(
                     ui,
-                    t("Качество"),
-                    t("Выше — чётче мелкий текст, но файл больше."),
+                    t("Быстрая настройка"),
+                    t("Формат, звук, клики и качество одним нажатием."),
                     |ui| {
-                        let items = [t("Низкое"), t("Среднее"), t("Высокое")];
-                        let now = usize::from(rec.quality.min(2));
-                        if let Some(i) = segmented(ui, &items, now, 30.0) {
-                            rec.quality = i as u8;
-                            store.set("record", "quality", i as i64);
+                        let titles: Vec<&str> = Preset::ALL.iter().map(|p| p.title()).collect();
+                        let now = Preset::ALL.iter().position(|p| p.matches(rec));
+                        if let Some(i) = segmented(ui, &titles, now.unwrap_or(usize::MAX), 30.0) {
+                            store.set_many("record", &Preset::ALL[i].pairs(*rec));
+                            Preset::ALL[i].apply(rec);
                         }
                     },
                 );
+            });
+            caption(ui, t("Видео"));
+            card(ui, |ui| {
+                let hint = if rec.format == RecordFormat::Gif {
+                    t(
+                        "Можно вставить куда угодно, но файл больше и цветов меньше. До 960 пикселей.",
+                    )
+                } else {
+                    t(
+                        "Меньше весит и чётче, запись в полном размере. Подходит для длинных роликов.",
+                    )
+                };
+                row(ui, t("Формат"), hint, |ui| {
+                    let now = usize::from(rec.format == RecordFormat::Mp4);
+                    if let Some(i) = segmented(ui, &["GIF", "MP4"], now, 30.0) {
+                        rec.format = [RecordFormat::Gif, RecordFormat::Mp4][i];
+                        store.set("record", "format", rec.format.extension());
+                    }
+                });
                 divider(ui);
                 row(
                     ui,
-                    t("Разрешение"),
-                    t("Больше исходного не растягивается."),
+                    t("Кадров в секунду"),
+                    t("Больше — плавнее, но файл тяжелее."),
                     |ui| {
-                        egui::ComboBox::from_id_salt("record_scale")
-                            .selected_text(rec.scale.title())
-                            .width(190.0)
-                            .show_ui(ui, |ui| {
-                                for s in Scale::ALL {
-                                    if ui.selectable_label(rec.scale == s, s.title()).clicked() {
-                                        rec.scale = s;
-                                        store.set("record", "scale", s.key());
-                                    }
-                                }
-                            });
+                        let all: &[u32] = if rec.format == RecordFormat::Gif {
+                            &[10, 15, 30]
+                        } else {
+                            &[15, 30, 60, 90, 120, 144, 165, 200]
+                        };
+                        let names: Vec<String> = all.iter().map(u32::to_string).collect();
+                        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                        let now = all.iter().position(|v| *v == rec.fps).unwrap_or(1);
+                        if let Some(i) = segmented(ui, &names, now, 30.0) {
+                            rec.fps = all[i];
+                            store.set("record", "fps", i64::from(all[i]));
+                        }
                     },
+                );
+                if rec.format == RecordFormat::Mp4 {
+                    divider(ui);
+                    row(
+                        ui,
+                        t("Качество"),
+                        t("Выше — чётче мелкий текст, но файл больше."),
+                        |ui| {
+                            let items = [t("Низкое"), t("Среднее"), t("Высокое")];
+                            let now = usize::from(rec.quality.min(2));
+                            if let Some(i) = segmented(ui, &items, now, 30.0) {
+                                rec.quality = i as u8;
+                                store.set("record", "quality", i as i64);
+                            }
+                        },
+                    );
+                    divider(ui);
+                    row(
+                        ui,
+                        t("Разрешение"),
+                        t("Больше исходного не растягивается."),
+                        |ui| {
+                            egui::ComboBox::from_id_salt("record_scale")
+                                .selected_text(rec.scale.title())
+                                .width(190.0)
+                                .show_ui(ui, |ui| {
+                                    for s in Scale::ALL {
+                                        if ui.selectable_label(rec.scale == s, s.title()).clicked()
+                                        {
+                                            rec.scale = s;
+                                            store.set("record", "scale", s.key());
+                                        }
+                                    }
+                                });
+                        },
+                    );
+                    divider(ui);
+                    row(
+                        ui,
+                        t("Монитор"),
+                        t("Для записи всего экрана."),
+                        |ui| {
+                            let mut all = vec![(0, t("Основной").to_string())];
+                            all.extend(monitors.iter().map(|m| (m.n, m.label.clone())));
+                            let shown = all
+                                .iter()
+                                .find(|m| m.0 == rec.monitor)
+                                .map_or(t("Основной"), |m| m.1.as_str());
+                            egui::ComboBox::from_id_salt("record_monitor")
+                                .selected_text(shown)
+                                .width(300.0)
+                                .show_ui(ui, |ui| {
+                                    for (n, name) in &all {
+                                        if ui.selectable_label(rec.monitor == *n, name).clicked() {
+                                            rec.monitor = *n;
+                                            store.set("record", "monitor", i64::from(*n));
+                                        }
+                                    }
+                                });
+                        },
+                    );
+                }
+                divider(ui);
+                Self::flag(
+                    ui,
+                    store,
+                    t("Показывать курсор"),
+                    "",
+                    &mut rec.cursor,
+                    ("record", "cursor"),
                 );
                 divider(ui);
-                row(
+                Self::flag(
                     ui,
-                    t("Монитор"),
-                    t("Для записи всего экрана."),
-                    |ui| {
-                        let mut all = vec![(0, t("Основной").to_string())];
-                        all.extend(monitors.iter().map(|m| (m.n, m.label.clone())));
-                        let shown = all
-                            .iter()
-                            .find(|m| m.0 == rec.monitor)
-                            .map_or(t("Основной"), |m| m.1.as_str());
-                        egui::ComboBox::from_id_salt("record_monitor")
-                            .selected_text(shown)
-                            .width(300.0)
-                            .show_ui(ui, |ui| {
-                                for (n, name) in &all {
-                                    if ui.selectable_label(rec.monitor == *n, name).clicked() {
-                                        rec.monitor = *n;
-                                        store.set("record", "monitor", i64::from(*n));
-                                    }
-                                }
-                            });
-                    },
+                    store,
+                    t("Тонмаппинг HDR → SDR"),
+                    t("Для мониторов с HDR в Windows: запись и скриншоты без тусклых цветов."),
+                    &mut rec.hdr_tonemap,
+                    ("record", "hdr_tonemap"),
                 );
+            });
+        }
+        if tab == Tab::Audio && cfg!(windows) {
+            if devs
+                .as_ref()
+                .is_none_or(|d| d.2.elapsed() > std::time::Duration::from_secs(3))
+            {
+                *devs = Some((devs_hook(true), devs_hook(false), std::time::Instant::now()));
             }
-            divider(ui);
-            Self::flag(
-                ui,
-                store,
-                t("Показывать курсор"),
-                "",
-                &mut rec.cursor,
-                ("record", "cursor"),
-            );
-        });
-        if rec.format == RecordFormat::Mp4 {
+            let (outs, ins) = devs
+                .as_ref()
+                .map_or((&[][..], &[][..]), |d| (&d.0[..], &d.1[..]));
+            caption(ui, t("Устройства"));
+            card(ui, |ui| {
+                let hint = t("Не влияет на звук отдельной программы: он берётся напрямую у неё.");
+                let names = (t("Вывод (системный звук)"), hint, "audio_output", "output");
+                device_row(ui, store, names, outs, &mut audio.output);
+                divider(ui);
+                let names = (
+                    t("Микрофон"),
+                    t("Для записи и повтора."),
+                    "audio_input",
+                    "input",
+                );
+                device_row(ui, store, names, ins, &mut audio.input);
+            });
+        }
+        if tab == Tab::Audio && rec.format != RecordFormat::Mp4 {
+            ui.label(t("Звук пишется только в MP4."));
+        }
+        if tab == Tab::Audio && rec.format == RecordFormat::Mp4 {
             caption(ui, t("Звук"));
             card(ui, |ui| {
                 Self::flag(
@@ -1423,16 +1526,12 @@ impl Settings {
                     &mut rec.split_audio,
                     ("record", "split_audio"),
                 );
-                divider(ui);
-                Self::flag(
-                    ui,
-                    store,
-                    t("Тонмаппинг HDR → SDR"),
-                    t("Для мониторов с HDR в Windows: запись и скриншоты без тусклых цветов."),
-                    &mut rec.hdr_tonemap,
-                    ("record", "hdr_tonemap"),
-                );
             });
+        }
+        if tab == Tab::Effects && rec.format != RecordFormat::Mp4 {
+            ui.label(t("Эффекты работают только в MP4."));
+        }
+        if tab == Tab::Effects && rec.format == RecordFormat::Mp4 {
             caption(ui, t("На записи"));
             card(ui, |ui| {
                 Self::flag(
@@ -1587,39 +1686,112 @@ impl Settings {
                 }
             });
         }
-        caption(ui, t("Поведение"));
-        card(ui, |ui| {
-            let hint = if rec.max_seconds == 0 {
-                t("Запись идёт, пока не нажмёшь стоп.")
-            } else {
-                t("Запись закончится сама.")
-            };
-            row(ui, t("Останавливать"), hint, |ui| {
-                let all = [0, 60, 120, 300];
-                let now = all.iter().position(|v| *v == rec.max_seconds).unwrap_or(0);
-                let items = [t("Вручную"), t("1 мин"), t("2 мин"), t("5 мин")];
-                if let Some(i) = segmented(ui, &items, now, 30.0) {
-                    rec.max_seconds = all[i];
-                    store.set("record", "max_seconds", i64::from(all[i]));
-                }
-            });
-            divider(ui);
-            row(
-                ui,
-                t("Отсчёт перед началом"),
-                t("Успеть открыть нужное окно."),
-                |ui| {
-                    let all = [0, 3, 5];
-                    let now = all.iter().position(|v| *v == rec.countdown).unwrap_or(0);
-                    let items = [t("Нет"), t("3 с"), t("5 с")];
+        if tab == Tab::Record {
+            caption(ui, t("Поведение"));
+            card(ui, |ui| {
+                let hint = if rec.max_seconds == 0 {
+                    t("Запись идёт, пока не нажмёшь стоп.")
+                } else {
+                    t("Запись закончится сама.")
+                };
+                row(ui, t("Останавливать"), hint, |ui| {
+                    let all = [0, 60, 120, 300];
+                    let now = all.iter().position(|v| *v == rec.max_seconds).unwrap_or(0);
+                    let items = [t("Вручную"), t("1 мин"), t("2 мин"), t("5 мин")];
                     if let Some(i) = segmented(ui, &items, now, 30.0) {
-                        rec.countdown = all[i];
-                        store.set("record", "countdown", i64::from(all[i]));
+                        rec.max_seconds = all[i];
+                        store.set("record", "max_seconds", i64::from(all[i]));
                     }
-                },
-            );
-            if cfg!(windows) {
+                });
                 divider(ui);
+                row(
+                    ui,
+                    t("Отсчёт перед началом"),
+                    t("Успеть открыть нужное окно."),
+                    |ui| {
+                        let all = [0, 3, 5];
+                        let now = all.iter().position(|v| *v == rec.countdown).unwrap_or(0);
+                        let items = [t("Нет"), t("3 с"), t("5 с")];
+                        if let Some(i) = segmented(ui, &items, now, 30.0) {
+                            rec.countdown = all[i];
+                            store.set("record", "countdown", i64::from(all[i]));
+                        }
+                    },
+                );
+            });
+        }
+        if tab == Tab::Record && cfg!(windows) && rec.format == RecordFormat::Mp4 {
+            egui::CollapsingHeader::new(t("Расширенные"))
+                .default_open(false)
+                .show(ui, |ui| {
+                    card(ui, |ui| {
+                        row(
+                            ui,
+                            t("Битрейт видео, Мбит/с"),
+                            t("Авто — по качеству. Повтор тоже использует его."),
+                            |ui| {
+                                let all = [0, 5, 10, 20, 40, 80];
+                                let now = all.iter().position(|v| *v == rec.video_mbps);
+                                let items = [t("Авто"), "5", "10", "20", "40", "80"];
+                                if let Some(i) =
+                                    segmented(ui, &items, now.unwrap_or(usize::MAX), 30.0)
+                                {
+                                    rec.video_mbps = all[i];
+                                    store.set("record", "video_mbps", i64::from(all[i]));
+                                }
+                            },
+                        );
+                        divider(ui);
+                        row(
+                            ui,
+                            t("Ключевой кадр раз в, с"),
+                            t("Чаще — точнее перемотка, но файл больше. В повторе не действует."),
+                            |ui| {
+                                let all = [0, 1, 2, 5, 10];
+                                let now = all.iter().position(|v| *v == rec.keyframe_secs);
+                                let items = [t("Авто"), "1", "2", "5", "10"];
+                                if let Some(i) =
+                                    segmented(ui, &items, now.unwrap_or(usize::MAX), 30.0)
+                                {
+                                    rec.keyframe_secs = all[i];
+                                    store.set("record", "keyframe_secs", i64::from(all[i]));
+                                }
+                            },
+                        );
+                        divider(ui);
+                        row(ui, t("Битрейт звука, кбит/с"), "", |ui| {
+                            let all = [96, 128, 160, 192];
+                            let now = all.iter().position(|v| *v == rec.audio_kbps);
+                            let items = ["96", "128", "160", "192"];
+                            if let Some(i) = segmented(ui, &items, now.unwrap_or(usize::MAX), 30.0)
+                            {
+                                rec.audio_kbps = all[i];
+                                store.set("record", "audio_kbps", i64::from(all[i]));
+                            }
+                        });
+                        divider(ui);
+                        row(
+                            ui,
+                            t("Кодировщик"),
+                            t("«Видеокарта»: без неё запись не начнётся."),
+                            |ui| {
+                                let now = Encoder::ALL
+                                    .iter()
+                                    .position(|e| *e == rec.encoder)
+                                    .unwrap_or(0);
+                                let items = [t("Авто"), t("Видеокарта"), t("Процессор")];
+                                if let Some(i) = segmented(ui, &items, now, 30.0) {
+                                    rec.encoder = Encoder::ALL[i];
+                                    store.set("record", "encoder", rec.encoder.key());
+                                }
+                            },
+                        );
+                    });
+                });
+        }
+        if tab == Tab::Replay && cfg!(windows) {
+            caption(ui, t("Сохранение"));
+            card(ui, |ui| {
                 row(
                     ui,
                     t("Сжать до, МБ"),
@@ -1634,9 +1806,9 @@ impl Settings {
                         }
                     },
                 );
-            }
-        });
-        if cfg!(windows) {
+            });
+        }
+        if tab == Tab::Replay {
             caption(ui, t("Повтор"));
             card(ui, |ui| {
                 Self::flag(
@@ -1649,32 +1821,67 @@ impl Settings {
                     &mut rep.enabled,
                     ("replay", "enabled"),
                 );
-                divider(ui);
-                Self::flag(
-                    ui,
-                    store,
-                    t("Включать повтор в играх"),
-                    t(
-                        "Повтор пишется, пока в фокусе полноэкранная игра, и выключается через минуту после выхода.",
-                    ),
-                    &mut rep.auto_games,
-                    ("replay", "auto_games"),
-                );
-                if rep.enabled || rep.auto_games {
+                if cfg!(windows) {
                     divider(ui);
-                    let hint = match replay_mb(rec, rep, &monitors) {
-                        (_, Some(secs)) => tf("упрётся в лимит памяти: ≈ {n} с", &[("n", &secs)]),
-                        (mb, None) => tf("≈ {n} МБ памяти", &[("n", &mb)]),
+                    Self::flag(
+                        ui,
+                        store,
+                        t("Включать повтор в играх"),
+                        t(
+                            "Повтор пишется, пока в фокусе полноэкранная игра, и выключается через минуту после выхода.",
+                        ),
+                        &mut rep.auto_games,
+                        ("replay", "auto_games"),
+                    );
+                }
+                if rep.enabled || (cfg!(windows) && rep.auto_games) {
+                    divider(ui);
+                    let hint = if cfg!(windows) {
+                        match replay_mb(rec, rep, &monitors) {
+                            (_, Some(secs)) => {
+                                tf("упрётся в лимит памяти: ≈ {n} с", &[("n", &secs)])
+                            }
+                            (mb, None) => tf("≈ {n} МБ памяти", &[("n", &mb)]),
+                        }
+                    } else {
+                        String::new()
                     };
                     row(ui, t("Длина"), &hint, |ui| {
-                        let all = [15, 30, 60, 120, 300];
+                        let all = [15, 30, 60, 120, 300, 600, 1800];
                         let now = all.iter().position(|v| *v == rep.seconds).unwrap_or(2);
-                        let items = [t("15 с"), t("30 с"), t("1 мин"), t("2 мин"), t("5 мин")];
+                        let items = [
+                            t("15 с"),
+                            t("30 с"),
+                            t("1 мин"),
+                            t("2 мин"),
+                            t("5 мин"),
+                            t("10 мин"),
+                            t("30 мин"),
+                        ];
                         if let Some(i) = segmented(ui, &items, now, 30.0) {
                             rep.seconds = all[i];
                             store.set("replay", "seconds", i64::from(all[i]));
                         }
                     });
+                    if cfg!(windows) {
+                        divider(ui);
+                        row(
+                            ui,
+                            t("Лимит памяти"),
+                            t("Кольцо не растёт выше; старое вытесняется."),
+                            |ui| {
+                                let all = [256, 512, 1024, 2048, 4096];
+                                let now = all.iter().position(|v| *v == rep.max_mb);
+                                let items = ["256", "512", "1024", "2048", "4096"];
+                                if let Some(i) =
+                                    segmented(ui, &items, now.unwrap_or(usize::MAX), 30.0)
+                                {
+                                    rep.max_mb = all[i];
+                                    store.set("replay", "max_mb", i64::from(all[i]));
+                                }
+                            },
+                        );
+                    }
                     divider(ui);
                     row(ui, t("Кадров в секунду"), "", |ui| {
                         let all = [15, 30, 60, 90, 120, 144, 165, 200];
@@ -1698,14 +1905,16 @@ impl Settings {
                 }
             });
         }
-        ui.label(
-            RichText::new(t(
-                "Звук пишется только в MP4. Рамка, время и окна Snapling в файл не попадают. \
+        if tab == Tab::Record {
+            ui.label(
+                RichText::new(t(
+                    "Звук пишется только в MP4. Рамка, время и окна Snapling в файл не попадают. \
                  Пауза и отмена — кнопки рядом со временем; при отмене файл не сохранится.",
-            ))
-            .size(ui::TEXT_S)
-            .color(ui::pal(ui.ctx()).muted),
-        );
+                ))
+                .size(ui::TEXT_S)
+                .color(ui::pal(ui.ctx()).muted),
+            );
+        }
     }
 
     fn hotkey_pressed(&mut self, click: Option<Action>, set: Option<(Action, String)>) {
@@ -2043,8 +2252,10 @@ impl Settings {
                 Self::flag(ui, store, title, hint, v, ("history", "delete_files"));
             }
             divider(ui);
-            let title = t("Скрывать выделение в демонстрации экрана");
-            let hint = t("Discord, OBS и Teams не увидят окно выделения.");
+            let title = t("Скрывать окна Snapling на снимках и записи");
+            let hint = t(
+                "Выделение, редактор, настройки и другие окна не попадут в Discord, OBS, Teams и записи. Окна, уже открытые, обновятся после перезапуска.",
+            );
             Self::flag(ui, store, title, hint, v, ("privacy", "hide_from_capture"));
             divider(ui);
             let (list_hook, pick) = (self.hooks.window_apps, &mut self.window_apps);

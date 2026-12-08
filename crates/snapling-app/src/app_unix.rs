@@ -733,6 +733,7 @@ pub fn settings_hooks() -> crate::settings::Hooks {
         audio_apps: Vec::new,
         window_apps: Vec::new,
         webcams: Vec::new,
+        audio_devices: |_| Vec::new(),
     }
 }
 

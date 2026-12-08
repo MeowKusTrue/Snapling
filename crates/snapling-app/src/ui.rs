@@ -272,6 +272,9 @@ pub fn init(cc: &eframe::CreationContext<'_>) {
             && let RawWindowHandle::Win32(w) = h.as_raw()
         {
             snapling_win::style_window(w.hwnd.get());
+            if cfg.privacy.hide_from_capture {
+                snapling_win::exclude_from_capture(w.hwnd.get());
+            }
         }
     }
 }
@@ -388,7 +391,19 @@ fn on_screen(_: f32, _: f32, _: f32) -> bool {
     false
 }
 
+pub fn state_get_str(key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(state_path()).unwrap_or_default();
+    text.lines()
+        .find_map(|l| l.strip_prefix(key)?.strip_prefix(' '))
+        .map(str::to_string)
+}
+
 pub fn state_set(key: &str, values: &[f32]) {
+    let nums: Vec<String> = values.iter().map(|v| v.to_string()).collect();
+    state_set_str(key, &nums.join(" "));
+}
+
+pub fn state_set_str(key: &str, value: &str) {
     let path = state_path();
     let old = std::fs::read_to_string(&path).unwrap_or_default();
     let mut out: String = old
@@ -396,8 +411,7 @@ pub fn state_set(key: &str, values: &[f32]) {
         .filter(|l| !l.starts_with(&format!("{key} ")))
         .map(|l| format!("{l}\n"))
         .collect();
-    let nums: Vec<String> = values.iter().map(|v| v.to_string()).collect();
-    out.push_str(&format!("{key} {}\n", nums.join(" ")));
+    out.push_str(&format!("{key} {value}\n"));
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }

@@ -68,8 +68,8 @@ pub(crate) struct Mp4 {
     heard: u64,
 }
 
-/// 16-bit PCM in, or AAC out at 192 kbit/s.
-pub(crate) fn audio_type(aac: bool) -> windows::core::Result<IMFMediaType> {
+/// 16-bit PCM in, or AAC out at `kbps` (0 is 192).
+pub(crate) fn audio_type(aac: bool, kbps: u32) -> windows::core::Result<IMFMediaType> {
     unsafe {
         let t = MFCreateMediaType()?;
         t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
@@ -83,7 +83,12 @@ pub(crate) fn audio_type(aac: bool) -> windows::core::Result<IMFMediaType> {
         t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, audio::RATE)?;
         t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, audio::CHANNELS)?;
         let bytes = if aac {
-            24_000
+            match kbps {
+                1..=96 => 12_000,
+                97..=128 => 16_000,
+                129..=160 => 20_000,
+                _ => 24_000,
+            }
         } else {
             audio::RATE * audio::CHANNELS * 2
         };
@@ -126,6 +131,7 @@ pub(crate) struct Mp4Cfg<'a> {
     pub gop: u32,
     /// Video bits per second; 0 picks one from `quality`.
     pub bitrate: u32,
+    pub audio_kbps: u32,
 }
 
 impl Mp4 {
@@ -143,6 +149,7 @@ impl Mp4 {
             gpu,
             gop,
             bitrate,
+            audio_kbps,
         } = c;
         unsafe {
             // Fragmented MP4: what is written stays playable if Snapling or Windows goes down.
@@ -189,12 +196,21 @@ impl Mp4 {
             } else {
                 let input = video_type(&MFVideoFormat_RGB32, width, height, fps)?;
                 input.SetUINT32(&MF_MT_DEFAULT_STRIDE, width * 4)?;
+                if gop > 0 {
+                    let mut p = None;
+                    if MFCreateAttributes(&mut p, 1).is_ok()
+                        && let Some(a) = &p
+                        && a.SetUINT32(&CODECAPI_AVEncMPVGOPSize, gop).is_ok()
+                    {
+                        params = p;
+                    }
+                }
                 input
             };
             writer.SetInputMediaType(stream, &input, params.as_ref())?;
             let add = || -> windows::core::Result<u32> {
-                let track = writer.AddStream(&audio_type(true)?)?;
-                writer.SetInputMediaType(track, &audio_type(false)?, None)?;
+                let track = writer.AddStream(&audio_type(true, audio_kbps)?)?;
+                writer.SetInputMediaType(track, &audio_type(false, 0)?, None)?;
                 Ok(track)
             };
             let sound_track = if sound { Some(add()?) } else { None };
@@ -515,6 +531,9 @@ fn record(area: Rect, rec: Record, path: PathBuf, flags: &Flags) -> Result<Finis
             }
             Err(gpu_rec::Fail::Early(e)) => {
                 let _ = std::fs::remove_file(&path);
+                if rec.encoder == snapling_core::config::Encoder::Hardware {
+                    return Err(e);
+                }
                 if rec.clicks
                     || rec.zoom
                     || rec.webcam
@@ -545,8 +564,9 @@ fn record(area: Rect, rec: Record, path: PathBuf, flags: &Flags) -> Result<Finis
                 sound: !mix.is_empty(),
                 split: rec.split_audio && mix.both(),
                 gpu: None,
-                gop: 0,
-                bitrate: 0,
+                gop: fps * rec.keyframe_secs.min(10),
+                bitrate: rec.video_mbps.min(200) * 1_000_000,
+                audio_kbps: rec.audio_kbps,
             });
             Sink::Mp4(made.map_err(|e| e.to_string())?)
         }
@@ -750,6 +770,7 @@ mod tests {
             gpu: None,
             gop: 0,
             bitrate: 0,
+            audio_kbps: 0,
         })
         .unwrap();
         for i in 0..150u8 {

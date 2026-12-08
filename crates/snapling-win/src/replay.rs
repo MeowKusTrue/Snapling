@@ -172,8 +172,8 @@ impl Replay {
     /// `rep`. `notify` is the thread that gets `WM_JOB_DONE` when a save ends or the replay gives
     /// up; save results land in `results`, which the caller owns and drains.
     pub fn start(rec: Record, rep: ReplayCfg, notify: u32, results: Results) -> Self {
-        let max = (rep.max_mb.max(16) as usize) << 20;
-        let ring = Arc::new(Mutex::new(Ring::new(rep.seconds.clamp(15, 300), max)));
+        let max = (rep.max_mb.clamp(16, 4096) as usize) << 20;
+        let ring = Arc::new(Mutex::new(Ring::new(rep.seconds.clamp(15, 1800), max)));
         let flags = Arc::new(Flags::default());
         let error = Arc::new(Mutex::new(None));
         let job = (flags.clone(), ring.clone(), error.clone());

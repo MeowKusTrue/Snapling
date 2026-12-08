@@ -7,25 +7,25 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Foundation::{CloseHandle, PROPERTYKEY};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
     AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
     AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
-    ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
+    ActivateAudioInterfaceAsync, DEVICE_STATE_ACTIVE, IActivateAudioInterfaceAsyncOperation,
     IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
-    IAudioCaptureClient, IAudioClient, IAudioSessionControl2, IAudioSessionManager2,
+    IAudioCaptureClient, IAudioClient, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
     IMMDeviceEnumerator, MMDeviceEnumerator, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
     PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
     WAVEFORMATEX, eCapture, eConsole, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::{
-    PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
+    PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0, PropVariantToStringAlloc,
 };
 use windows::Win32::System::Com::{
     BLOB, CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-    IAgileObject, IAgileObject_Impl,
+    IAgileObject, IAgileObject_Impl, STGM_READ,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -33,7 +33,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::System::Variant::VT_BLOB;
-use windows::core::{Interface, implement};
+use windows::core::{HSTRING, Interface, implement};
 
 pub const RATE: u32 = 48_000;
 pub const CHANNELS: u32 = 2;
@@ -78,6 +78,80 @@ enum Kind {
 }
 
 static APP_EXE: Mutex<String> = Mutex::new(String::new());
+static DEVICES: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
+
+/// Endpoint ids for speakers and microphone; empty means the Windows default.
+pub fn set_devices(output: &str, input: &str) {
+    if let Ok(mut g) = DEVICES.lock() {
+        *g = (output.trim().to_string(), input.trim().to_string());
+    }
+}
+
+/// Active endpoints as (name, id).
+pub fn audio_devices(output: bool) -> Vec<(String, String)> {
+    unsafe { list_devices(output) }.unwrap_or_default()
+}
+
+unsafe fn list_devices(output: bool) -> windows::core::Result<Vec<(String, String)>> {
+    const NAME: PROPERTYKEY = PROPERTYKEY {
+        fmtid: windows::core::GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
+        pid: 14,
+    };
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let flow = if output { eRender } else { eCapture };
+        let all = devices.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?;
+        let mut out = Vec::new();
+        for i in 0..all.GetCount()? {
+            let device = all.Item(i)?;
+            let raw = device.GetId()?;
+            let id = raw.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(raw.0 as *const _));
+            let name = device
+                .OpenPropertyStore(STGM_READ)
+                .and_then(|s| s.GetValue(&NAME))
+                .ok()
+                .and_then(|pv| {
+                    let p = PropVariantToStringAlloc(&pv).ok()?;
+                    let name = p.to_string().ok();
+                    CoTaskMemFree(Some(p.0 as *const _));
+                    name
+                })
+                .unwrap_or_else(|| id.clone());
+            out.push((name, id));
+        }
+        Ok(out)
+    }
+}
+
+/// The chosen endpoint, or the Windows default when none is chosen or it is gone.
+unsafe fn endpoint(
+    devices: &IMMDeviceEnumerator,
+    loopback: bool,
+) -> windows::core::Result<IMMDevice> {
+    unsafe {
+        let chosen = DEVICES
+            .lock()
+            .map(|g| if loopback { g.0.clone() } else { g.1.clone() })
+            .unwrap_or_default();
+        if !chosen.is_empty() {
+            match devices.GetDevice(&HSTRING::from(chosen.as_str())) {
+                Ok(d) if d.GetState().is_ok_and(|s| s == DEVICE_STATE_ACTIVE) => return Ok(d),
+                _ => {
+                    static LOGGED: Mutex<String> = Mutex::new(String::new());
+                    if let Ok(mut l) = LOGGED.lock()
+                        && *l != chosen
+                    {
+                        eprintln!("audio device {chosen} not found, using the default");
+                        *l = chosen;
+                    }
+                }
+            }
+        }
+        devices.GetDefaultAudioEndpoint(if loopback { eRender } else { eCapture }, eConsole)
+    }
+}
 
 /// The program `[app_audio] exe` names, for `system_sound`.
 pub fn set_app_exe(exe: &str) {
@@ -454,8 +528,7 @@ impl Source {
 unsafe fn default_id(loopback: bool) -> windows::core::Result<String> {
     unsafe {
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let flow = if loopback { eRender } else { eCapture };
-        let id = devices.GetDefaultAudioEndpoint(flow, eConsole)?.GetId()?;
+        let id = endpoint(&devices, loopback)?.GetId()?;
         let text = id.to_string().unwrap_or_default();
         CoTaskMemFree(Some(id.0 as *const _));
         Ok(text)
@@ -553,10 +626,7 @@ unsafe fn default_client_named(
     unsafe {
         let devices: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| e.to_string())?;
-        let flow = if loopback { eRender } else { eCapture };
-        let device = devices
-            .GetDefaultAudioEndpoint(flow, eConsole)
-            .map_err(|e| e.to_string())?;
+        let device = endpoint(&devices, loopback).map_err(|e| e.to_string())?;
         let id = device.GetId().map_err(|e| e.to_string())?;
         let name = id.to_string().unwrap_or_default();
         CoTaskMemFree(Some(id.0 as *const _));

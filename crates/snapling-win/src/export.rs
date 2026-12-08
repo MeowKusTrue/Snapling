@@ -109,7 +109,7 @@ impl Source {
             let audio = audio.filter(|&a| {
                 let ok = sound
                     && reader.SetStreamSelection(a, true).is_ok()
-                    && audio_type(false)
+                    && audio_type(false, 0)
                         .and_then(|ty| reader.SetCurrentMediaType(a, None, &ty))
                         .is_ok();
                 if !ok {
@@ -317,6 +317,7 @@ fn encode(src: &Path, dst: &Path, share_mb: u32) -> Result<(), String> {
         gpu: None,
         gop: 0,
         bitrate: plan.video_bps,
+        audio_kbps: 0,
     })
     .map_err(err)?;
     s.scale_to(plan.width, plan.height);
@@ -519,6 +520,7 @@ fn trim(
         gpu: None,
         gop: 0,
         bitrate,
+        audio_kbps: 0,
     })
     .map_err(err)?;
     let scaled = |t: i64| (t as f64 / speed) as i64;

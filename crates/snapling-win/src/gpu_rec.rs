@@ -626,9 +626,13 @@ pub(crate) fn record(
     }
     let mut cam =
         (rec.zoom && fx.is_some()).then(|| Camera::new((w as f32, h as f32), rec.zoom_level));
-    let hw = mode != "sw" && dst.0 <= 4096 && dst.1 <= 4096;
+    use snapling_core::config::Encoder;
+    let hw = mode != "sw" && rec.encoder != Encoder::Software && dst.0 <= 4096 && dst.1 <= 4096;
+    let need_hw = (need_hw && rec.encoder != Encoder::Software) || rec.encoder == Encoder::Hardware;
     let gop = if matches!(dest, Dest::Stream(_)) {
         fps
+    } else if rec.keyframe_secs > 0 {
+        fps * rec.keyframe_secs.min(10)
     } else {
         gop
     };
@@ -642,7 +646,8 @@ pub(crate) fn record(
         split: rec.split_audio && mix.both() && matches!(dest, Dest::File(_)),
         gpu: Some((&gpu.manager, hw)),
         gop,
-        bitrate: 0,
+        bitrate: rec.video_mbps.min(200) * 1_000_000,
+        audio_kbps: rec.audio_kbps,
     })
     .map_err(|e| Fail::Early(e.to_string()))?;
     let (encoder, on_card) = mp4.encoder();

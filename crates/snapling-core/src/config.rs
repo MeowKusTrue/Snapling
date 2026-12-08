@@ -134,6 +134,14 @@ zoom_level = 2.0
 studio = false
 # Кнопка «Сжать» у готового MP4: во сколько МБ уложиться.
 share_mb = 10
+# Только MP4: битрейт видео, Мбит/с. 0 — по quality.
+video_mbps = 0
+# Только MP4: ключевой кадр раз в столько секунд, 1–10. 0 — по умолчанию (2 с). В повторе не действует.
+keyframe_secs = 0
+# Только MP4: битрейт звука, кбит/с: 96, 128, 160, 192.
+audio_kbps = 192
+# Кодировщик H.264: "auto", "hardware" (без видеокарты запись не начнётся) или "software".
+encoder = "auto"
 # Только MP4: картинка с веб-камеры в углу кадра. Камера включается только на время записи.
 webcam = false
 # Угол: "bottom-right", "bottom-left", "top-right", "top-left".
@@ -146,11 +154,11 @@ webcam_circle = true
 [replay]
 # Повтор экрана: последние секунды всегда в памяти, по Ctrl+Alt+F10 уходят в MP4.
 enabled = false
-# Сколько секунд хранить, 15–300.
+# Сколько секунд хранить, 15–1800.
 seconds = 60
 # Кадров в секунду повтора.
 fps = 60
-# Потолок памяти, МБ.
+# Потолок памяти, 16–4096 МБ.
 max_mb = 512
 # Микрофон в повторе. Системный звук берётся из [record] system_audio.
 mic = false
@@ -160,6 +168,11 @@ auto_games = false
 [app_audio]
 # Имя программы для app_audio = "only" или "except", например "chrome.exe".
 exe = ""
+
+[audio]
+# Устройства звука: id из настроек. Пусто — по умолчанию в Windows. Звук отдельной программы от выбора не зависит.
+output = ""
+input = ""
 
 [webcam]
 # Камера для [record] webcam: ссылка устройства, выбирается в настройках. Пусто — первая найденная.
@@ -235,6 +248,7 @@ pub struct Config {
     pub replay: ReplayCfg,
     pub app_audio: AppAudioCfg,
     pub webcam: WebcamCfg,
+    pub audio: AudioCfg,
     pub history: HistoryCfg,
     pub sound: SoundCfg,
     pub privacy: Privacy,
@@ -258,6 +272,27 @@ impl RecordFormat {
         match self {
             RecordFormat::Gif => "gif",
             RecordFormat::Mp4 => "mp4",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Encoder {
+    #[default]
+    Auto,
+    Hardware,
+    Software,
+}
+
+impl Encoder {
+    pub const ALL: [Encoder; 3] = [Encoder::Auto, Encoder::Hardware, Encoder::Software];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Encoder::Auto => "auto",
+            Encoder::Hardware => "hardware",
+            Encoder::Software => "software",
         }
     }
 }
@@ -343,6 +378,13 @@ pub struct Record {
     pub studio: bool,
     /// «Сжать» on a finished MP4: the size to fit, MB.
     pub share_mb: u32,
+    /// MP4 only: video Mbit/s; 0 picks one from `quality`.
+    pub video_mbps: u32,
+    /// MP4 only: seconds between key frames, 1..10; 0 is 2 s.
+    pub keyframe_secs: u32,
+    /// MP4 only: AAC kbit/s, 96..192.
+    pub audio_kbps: u32,
+    pub encoder: Encoder,
     /// MP4 only: the webcam in a corner of the frame.
     pub webcam: bool,
     pub webcam_corner: Corner,
@@ -377,6 +419,13 @@ impl Corner {
             Corner::TopLeft => "top-left",
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AudioCfg {
+    pub output: String,
+    pub input: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
@@ -475,6 +524,10 @@ impl Default for Record {
             zoom_level: 2.0,
             studio: false,
             share_mb: 10,
+            video_mbps: 0,
+            keyframe_secs: 0,
+            audio_kbps: 192,
+            encoder: Encoder::Auto,
             webcam: false,
             webcam_corner: Corner::BottomRight,
             webcam_size: 25,

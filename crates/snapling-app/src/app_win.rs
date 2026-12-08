@@ -191,6 +191,7 @@ type ReplayKey = (
     String,
     Scale,
     u32,
+    (u32, u32, snapling_core::config::Encoder, String, String),
     ReplayCfg,
     bool,
 );
@@ -913,6 +914,7 @@ pub fn settings_hooks() -> crate::settings::Hooks {
         audio_apps: snapling_win::audio::audio_apps,
         window_apps: snapling_win::hide::running_apps,
         webcams: snapling_win::webcam::cameras,
+        audio_devices: snapling_win::audio::audio_devices,
         monitors: || {
             snapling_win::monitor_list()
                 .into_iter()
@@ -1272,6 +1274,7 @@ fn apply_replay(cfg: &Config) {
         r.monitor = GAME_MON.get();
     }
     snapling_win::audio::set_app_exe(&cfg.app_audio.exe);
+    snapling_win::audio::set_devices(&cfg.audio.output, &cfg.audio.input);
     snapling_win::webcam::set_device(&cfg.webcam.device);
     snapling_win::hide::set_apps(&cfg.privacy.hide_apps);
     let key = (cfg.replay.enabled || GAME_ON.get()).then_some((
@@ -1282,6 +1285,13 @@ fn apply_replay(cfg: &Config) {
         cfg.app_audio.exe.clone(),
         r.scale,
         r.monitor,
+        (
+            r.video_mbps,
+            r.audio_kbps,
+            r.encoder,
+            cfg.audio.output.clone(),
+            cfg.audio.input.clone(),
+        ),
         cfg.replay,
         !cfg.privacy.hide_apps.is_empty(),
     ));

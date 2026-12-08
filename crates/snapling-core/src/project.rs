@@ -1,4 +1,4 @@
-//! Editable project next to a saved shot: `shot.png` → `shot.snapling.json`. Holds the
+//! Editable project next to a saved shot: `shot.png` → `shot.png.snapling.json`. Holds the
 //! original pixels and the annotations, so the editor can move or change them later.
 
 use crate::annotate::{Doc, Pixmap};
@@ -33,8 +33,30 @@ pub struct Project {
 }
 
 pub fn path_for(image: &Path) -> PathBuf {
-    let stem = image.file_stem().unwrap_or_default().to_string_lossy();
-    image.with_file_name(format!("{stem}{EXT}"))
+    let name = image.file_name().unwrap_or_default().to_string_lossy();
+    image.with_file_name(format!("{name}{EXT}"))
+}
+
+/// The project of `image`; the older `shot.snapling.json` counts only if it names this file.
+pub fn find(image: &Path) -> Option<PathBuf> {
+    let path = path_for(image);
+    if path.exists() {
+        return Some(path);
+    }
+    let stem = image.file_stem()?.to_string_lossy();
+    let old = image.with_file_name(format!("{stem}{EXT}"));
+    #[derive(Deserialize)]
+    struct Head {
+        image: String,
+    }
+    let head: Head = serde_json::from_slice(&std::fs::read(&old).ok()?).ok()?;
+    let name = image.file_name()?.to_str()?;
+    let same = if cfg!(windows) {
+        head.image.eq_ignore_ascii_case(name)
+    } else {
+        head.image == name
+    };
+    same.then_some(old)
 }
 
 pub fn is_project(path: &Path) -> bool {
@@ -54,14 +76,16 @@ pub fn format_of(image: &Path) -> Format {
 /// Writes the project for `image`; returns its path.
 pub fn save(image: &Path, base: &Pixmap, app: &str, doc: &Doc) -> Result<PathBuf, String> {
     use image::ImageEncoder;
-    // A redacted project must not retain the source pixels in its embedded original.
+    // A project must not retain source pixels that an element hides.
     let flattened;
     let flattened_doc;
-    let (base, doc) = if doc
-        .elements
-        .iter()
-        .any(|e| matches!(e.kind, crate::annotate::Kind::Redact(..)))
-    {
+    let (base, doc) = if doc.elements.iter().any(|e| {
+        use crate::annotate::Kind;
+        matches!(
+            e.kind,
+            Kind::Redact(..) | Kind::Pixelate(..) | Kind::Blur(..)
+        )
+    }) {
         flattened = crate::annotate::compose(base, doc);
         flattened_doc = Doc {
             crop: doc.crop,
@@ -91,10 +115,13 @@ pub fn save(image: &Path, base: &Pixmap, app: &str, doc: &Doc) -> Result<PathBuf
     };
     let json = serde_json::to_vec(&file).map_err(|e| e.to_string())?;
     let path = path_for(image);
-    let part = path.with_extension("json.part");
+    let part = path.with_extension(format!("json.{}.part", std::process::id()));
     std::fs::write(&part, json)
         .and_then(|()| std::fs::rename(&part, &path))
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&part);
+            format!("{}: {e}", path.display())
+        })?;
     Ok(path)
 }
 
@@ -243,7 +270,9 @@ mod tests {
             crop: Some((pt(0.0, 0.0), pt(2.0, 2.0))),
         };
         let path = save(&image, &base, "app", &doc).unwrap();
-        assert_eq!(path, dir.join("shot.snapling.json"));
+        assert_eq!(path, dir.join("shot.png.snapling.json"));
+        assert_ne!(path_for(&dir.join("shot.mp4")), path);
+        assert_eq!(find(&image), Some(path.clone()));
         assert!(is_project(&path));
         let p = load(&path).unwrap();
         assert_eq!(p.doc, doc);
@@ -263,6 +292,12 @@ mod tests {
             .into();
         std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
         assert!(load(&path).is_err(), "accepted an absolute image path");
+        let old = dir.join("shot.snapling.json");
+        json["image"] = "shot.png".into();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&old, serde_json::to_vec(&json).unwrap()).unwrap();
+        assert_eq!(find(&image), Some(old.clone()));
+        assert_eq!(find(&dir.join("shot.jpg")), None);
         std::fs::write(&path, b"{\"snapling_project\":1").unwrap();
         assert!(load(&path).is_err());
         std::fs::remove_dir_all(&dir).unwrap();

@@ -2,13 +2,13 @@
 //! time. Both stay out of the capture; a click on the pill stops the recording.
 
 use crate::lparam_point;
-use crate::toast::{blit, helper_window, under_cursor};
+use crate::toast::{blit, helper_window, under_point};
 use snapling_core::i18n::{t, tf};
 use snapling_core::selection::Rect;
 use snapling_scene::{PILL_SIZE, draw_pill, draw_rec_frame, pill_button};
 use std::cell::Cell;
 use std::time::Instant;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, HWND_TOPMOST, KillTimer, MA_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SetTimer, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
@@ -102,7 +102,11 @@ pub fn show(area: Rect, scrolling: bool) {
     if frame.is_invalid() || pill.is_invalid() {
         return;
     }
-    let (_, work, s) = under_cursor();
+    let centre = POINT {
+        x: area.left + area.width / 2,
+        y: area.top + area.height / 2,
+    };
+    let (work, s) = under_point(centre);
     ASKED.set(None);
     SCROLLING.set(scrolling);
     SCALE.set(s);

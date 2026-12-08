@@ -53,12 +53,17 @@ use windows::core::{HSTRING, PCWSTR, w};
 pub mod audio;
 pub mod countdown;
 pub mod dup;
+mod gpu_rec;
+mod input_fx;
 pub mod menu;
+mod monitors;
+pub use monitors::{Monitor, monitor_area, monitor_list};
 pub mod ocr;
 pub mod overlay;
 pub mod pin;
 pub mod rec_ui;
 pub mod record;
+pub mod replay;
 pub mod secret;
 pub mod spelling;
 pub mod targets;
@@ -219,6 +224,7 @@ pub fn watch_show() {
 static RECORD_THREAD: AtomicU32 = AtomicU32::new(0);
 static RECORD_MODS: AtomicU8 = AtomicU8::new(0);
 static RECORDED: Mutex<Option<String>> = Mutex::new(None);
+static RECORD_SESSION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Bit of a modifier key in `RECORD_MODS`.
 fn modifier_bit(vk: u32) -> Option<u8> {
@@ -319,6 +325,7 @@ pub fn record_keys(on: bool) {
         let _ = child.kill();
         let _ = child.wait();
     }
+    let session = RECORD_SESSION.fetch_add(1, Ordering::SeqCst) + 1;
     if let Ok(mut slot) = RECORDED.lock() {
         *slot = None;
     }
@@ -343,6 +350,7 @@ pub fn record_keys(on: bool) {
             if std::io::BufReader::new(out).read_line(&mut line).is_ok()
                 && !line.trim().is_empty()
                 && let Ok(mut slot) = RECORDED.lock()
+                && RECORD_SESSION.load(Ordering::SeqCst) == session
             {
                 *slot = Some(line.trim().to_string());
             }

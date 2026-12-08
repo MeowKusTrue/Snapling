@@ -83,7 +83,7 @@ pub fn run(file: &Path, hooks: Hooks) {
         project::load(file)
     } else {
         let raw = annotate::read_raw(file);
-        let _ = std::fs::remove_file(file);
+        crate::remove_handoff(file);
         raw.and_then(|raw| {
             let base = annotate::pixmap_from_bgra(&raw.bgra, raw.width, raw.height)
                 .ok_or_else(|| t("неверный размер").to_string())?;
@@ -161,6 +161,11 @@ struct Editor {
     status: String,
     /// A save running on its thread.
     saving: Option<std::thread::JoinHandle<Result<PathBuf, String>>>,
+    /// The doc as last saved or copied; `None` after a failed save.
+    saved: Option<annotate::Doc>,
+    confirm_close: bool,
+    close_after_save: bool,
+    leaving: bool,
     ctx: egui::Context,
 }
 
@@ -169,12 +174,18 @@ impl Editor {
         let cfg = Config::load_or_create(&ui::config_path()).unwrap_or_default();
         // The font list is slow to build the first time: not on the frame that opens the panel.
         std::thread::spawn(snapling_core::fonts::families);
+        let saved = (cfg.save.auto_save || !opened.image.as_os_str().is_empty())
+            .then(|| opened.doc.clone());
         Self {
             base: opened.base,
             app: opened.app,
             image: opened.image,
             save_cfg: cfg.save.clone(),
             hooks,
+            saved,
+            confirm_close: false,
+            close_after_save: false,
+            leaving: false,
             history: History::new(opened.doc),
             tex: None,
             dirty: true,
@@ -273,6 +284,7 @@ impl Editor {
         let (bgra, w, h) = self.export();
         match (self.hooks.copy)(&bgra, w, h) {
             Ok(()) => {
+                self.saved = Some(self.history.doc.clone());
                 self.status = tf("Скопировано в буфер · {w}×{h}", &[("w", &w), ("h", &h)]);
                 true
             }
@@ -289,6 +301,7 @@ impl Editor {
             return;
         }
         let (bgra, w, h) = self.export();
+        self.saved = Some(self.history.doc.clone());
         let (save, app, ctx) = (self.hooks.save, self.app.clone(), self.ctx.clone());
         let (image, quality) = (self.image.clone(), self.save_cfg.jpeg_quality);
         let keep = self.keep_project();
@@ -308,13 +321,69 @@ impl Editor {
     fn poll_save(&mut self) {
         if self.saving.as_ref().is_some_and(|h| h.is_finished()) {
             self.status = self.save_result();
+            if std::mem::take(&mut self.close_after_save) && self.saved.is_some() {
+                if self.unsaved() {
+                    self.save();
+                    self.close_after_save = true;
+                } else {
+                    self.leaving = true;
+                    self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    fn unsaved(&self) -> bool {
+        self.typing.is_some() || self.saved.as_ref() != Some(&self.history.doc)
+    }
+
+    fn close_modal(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.leaving && self.unsaved() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm_close = true;
+        }
+        if !self.confirm_close {
+            return;
+        }
+        let (mut save, mut discard) = (false, false);
+        let resp = egui::Modal::new(egui::Id::new("close-confirm")).show(ctx, |ui| {
+            ui.set_width(320.0);
+            ui.heading(t("Сохранить изменения?"));
+            ui.horizontal(|ui| {
+                save = ui.button(t("Сохранить")).clicked();
+                discard = ui.button(t("Не сохранять")).clicked();
+                if ui.button(t("Отмена")).clicked() {
+                    ui.close();
+                }
+            });
+        });
+        if save {
+            self.confirm_close = false;
+            self.close_after_save = true;
+            self.save();
+        } else if discard {
+            self.confirm_close = false;
+            self.leaving = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if resp.should_close() {
+            self.confirm_close = false;
         }
     }
 
     /// Waits for the running save: what it says for the status line.
     fn save_result(&mut self) -> String {
-        match self.saving.take().map(std::thread::JoinHandle::join) {
-            Some(Ok(Ok(p))) => tf("Сохранено: {0}", &[("0", &p.display())]),
+        let done = self.saving.take().map(std::thread::JoinHandle::join);
+        if matches!(done, Some(Ok(Err(_)) | Err(_))) {
+            self.saved = None;
+        }
+        match done {
+            Some(Ok(Ok(p))) => {
+                let said = tf("Сохранено: {0}", &[("0", &p.display())]);
+                if self.image.as_os_str().is_empty() {
+                    self.image = p;
+                }
+                said
+            }
             Some(Ok(Err(e))) => tf("Не удалось сохранить: {e}", &[("e", &e)]),
             Some(Err(_)) => tf("Не удалось сохранить: {e}", &[("e", &"panic")]),
             None => String::new(),
@@ -325,7 +394,9 @@ impl Editor {
         let (bgra, w, h) = self.export();
         self.status = match (self.hooks.save_as)(&bgra, w, h, &self.app) {
             Ok(Some(p)) => {
+                self.saved = Some(self.history.doc.clone());
                 self.keep_project()(&p);
+                self.image = p.clone();
                 tf("Сохранено: {0}", &[("0", &p.display())])
             }
             Ok(None) => String::new(),
@@ -463,9 +534,12 @@ impl Editor {
                                     } else {
                                         tf("Снимок · {0}", &[("0", &self.app)])
                                     };
-                                    ui::short(ui, RichText::new(name).font(ui::semi(14.0)));
+                                    ui::short(ui, RichText::new(name).font(ui::semi(ui::TEXT_S)));
                                     let sub = format!("{w} × {h}");
-                                    ui::short(ui, RichText::new(sub).size(12.0).color(p.muted));
+                                    ui::short(
+                                        ui,
+                                        RichText::new(sub).size(ui::TEXT_XS).color(p.muted),
+                                    );
                                 });
                             });
                         });
@@ -612,7 +686,7 @@ impl Editor {
                 Self::panel(ctx, 16, Margin::same(16)).show(ui, |ui| {
                     ui.set_width(216.0);
                     ui.spacing_mut().item_spacing.y = 8.0;
-                    ui.label(RichText::new(title).font(ui::semi(15.0)));
+                    ui.label(RichText::new(title).font(ui::semi(ui::TEXT_M)));
                     if self.tool == Tool::Redact || picked.is_some_and(|e| matches!(e.kind, Kind::Redact(..))) {
                         ui.label(t("Сплошная заливка удаляет пиксели под рамкой из сохранённого изображения. При сохранении проекта все пометки закрепляются: скрытый оригинал в проект не попадёт."));
                     }
@@ -622,12 +696,12 @@ impl Editor {
                         } else {
                             t("Кликни по фигуре: двигай, меняй цвет и толщину, Delete — удалить.")
                         };
-                        ui.label(RichText::new(hint).size(12.5).color(p.muted));
+                        ui.label(RichText::new(hint).size(ui::TEXT_XS).color(p.muted));
                         return;
                     }
                     if !blur {
                         ui.add_space(6.0);
-                        ui.label(RichText::new(t("Цвет")).size(12.5).color(p.muted));
+                        ui.label(RichText::new(t("Цвет")).size(ui::TEXT_XS).color(p.muted));
                         for row in COLORS.chunks(4) {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 16.0;
@@ -640,7 +714,7 @@ impl Editor {
                         }
                     } else {
                         ui.add_space(6.0);
-                        ui.label(RichText::new(t("Вид")).size(12.5).color(p.muted));
+                        ui.label(RichText::new(t("Вид")).size(ui::TEXT_XS).color(p.muted));
                         let items = [t("Кубики"), t("Гаусс")];
                         let now = usize::from(self.blur.gauss);
                         if let Some(i) = ui::segmented_w(ui, &items, now, 30.0, Some(216.0)) {
@@ -649,7 +723,7 @@ impl Editor {
                                 ..self.blur
                             });
                         }
-                        ui.label(RichText::new(t("Сила")).size(12.5).color(p.muted));
+                        ui.label(RichText::new(t("Сила")).size(ui::TEXT_XS).color(p.muted));
                         let items = [t("Слабая"), t("Средняя"), t("Сильная")];
                         let now = usize::from(self.blur.strength);
                         if let Some(i) = ui::segmented_w(ui, &items, now, 30.0, Some(216.0)) {
@@ -660,7 +734,7 @@ impl Editor {
                         }
                     }
                     ui.add_space(6.0);
-                    ui.label(RichText::new(t("Толщина")).size(12.5).color(p.muted));
+                    ui.label(RichText::new(t("Толщина")).size(ui::TEXT_XS).color(p.muted));
                     ui.spacing_mut().slider_width = 216.0;
                     let r = ui.add(egui::Slider::new(&mut size, 1.0..=16.0).show_value(false));
                     if r.drag_started() || r.clicked() {
@@ -670,7 +744,7 @@ impl Editor {
                     }
                     if arrow {
                         ui.add_space(6.0);
-                        ui.label(RichText::new(t("Наконечник")).size(12.5).color(p.muted));
+                        ui.label(RichText::new(t("Наконечник")).size(ui::TEXT_XS).color(p.muted));
                         let now = Head::ALL.iter().position(|h| *h == arrow_now.head);
                         let items = [t("Острый"), t("Мягкий"), t("Двойной")];
                         if let Some(i) =
@@ -681,7 +755,7 @@ impl Editor {
                                 ..arrow_now
                             });
                         }
-                        ui.label(RichText::new(t("Указывает")).size(12.5).color(p.muted));
+                        ui.label(RichText::new(t("Указывает")).size(ui::TEXT_XS).color(p.muted));
                         let items = [t("Куда дотянул"), t("Откуда начал")];
                         let now = usize::from(arrow_now.to_start);
                         if let Some(i) = ui::segmented_w(ui, &items, now, 30.0, Some(216.0)) {
@@ -691,7 +765,7 @@ impl Editor {
                             });
                         }
                         if drawing_new {
-                            ui.label(RichText::new(t("Форма")).size(12.5).color(p.muted));
+                            ui.label(RichText::new(t("Форма")).size(ui::TEXT_XS).color(p.muted));
                             let items = [t("Прямая"), t("От руки")];
                             let now = usize::from(self.style.free);
                             if let Some(i) = ui::segmented_w(ui, &items, now, 30.0, Some(216.0)) {
@@ -701,7 +775,7 @@ impl Editor {
                     }
                     if step {
                         ui.add_space(6.0);
-                        ui.label(RichText::new(t("Вид")).size(12.5).color(p.muted));
+                        ui.label(RichText::new(t("Вид")).size(ui::TEXT_XS).color(p.muted));
                         egui::Grid::new("numbering styles").num_columns(4).spacing([6.0, 6.0]).show(ui, |ui| {
                             for (i, style) in StepStyle::ALL.into_iter().enumerate() {
                                 if step_swatch(ui, style, color, style == step_now).clicked() { new_step = Some(style); }
@@ -713,7 +787,7 @@ impl Editor {
                     }
                     if text {
                         ui.add_space(6.0);
-                        ui.label(RichText::new(t("Шрифт")).size(12.5).color(p.muted));
+                        ui.label(RichText::new(t("Шрифт")).size(ui::TEXT_XS).color(p.muted));
                         let bundled = t("Встроенный");
                         let shown = if font_now.is_empty() {
                             bundled
@@ -825,7 +899,7 @@ impl Editor {
                         ui.spacing_mut().item_spacing.x = 2.0;
                         out = ui::ghost_icon(ui, icon::MINUS, 30.0, t("Уменьшить")).clicked();
                         let label = RichText::new(format!("{percent}%"))
-                            .font(ui::mono(13.0))
+                            .font(ui::mono(ui::TEXT_S))
                             .color(p.soft);
                         let b = egui::Button::new(label)
                             .frame(false)
@@ -850,7 +924,7 @@ impl Editor {
                 .interactable(false)
                 .show(ctx, |ui| {
                     Self::panel(ctx, 12, Margin::symmetric(14, 8)).show(ui, |ui| {
-                        let t = RichText::new(&self.status).size(13.0).color(p.soft);
+                        let t = RichText::new(&self.status).size(ui::TEXT_S).color(p.soft);
                         ui.add(egui::Label::new(t).extend());
                     });
                 });
@@ -1246,9 +1320,27 @@ fn step_swatch(
     .on_hover_text(style.label())
 }
 
+fn color_name(c: [u8; 3]) -> String {
+    let name = match COLORS.iter().position(|x| *x == c) {
+        Some(0) => t("Красный"),
+        Some(1) => t("Оранжевый"),
+        Some(2) => t("Жёлтый"),
+        Some(3) => t("Зелёный"),
+        Some(4) => t("Синий"),
+        Some(5) => t("Фиолетовый"),
+        Some(6) => t("Чёрный"),
+        Some(7) => t("Белый"),
+        _ => t("Цвет"),
+    };
+    format!("{name} #{:02X}{:02X}{:02X}", c[0], c[1], c[2])
+}
+
 /// Round color button, 32 px; the selected one gets a ring.
 fn swatch(ui: &mut egui::Ui, c: [u8; 3], on: bool) -> egui::Response {
     let (rect, r) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::click());
+    let name = color_name(c);
+    r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, &name));
+    ui::focus_ring(ui, &r, rect.shrink(2.0), 19.0);
     let center = rect.center();
     ui.painter().circle_filled(center, 16.0, rgb(c));
     if on {
@@ -1258,7 +1350,7 @@ fn swatch(ui: &mut egui::Ui, c: [u8; 3], on: bool) -> egui::Response {
         let ring = Stroke::new(1.5, ui::pal(ui.ctx()).soft);
         ui.painter().circle_stroke(center, 18.0, ring);
     }
-    r
+    r.on_hover_text(name)
 }
 
 impl eframe::App for Editor {
@@ -1277,6 +1369,7 @@ impl eframe::App for Editor {
         self.rail(&ctx);
         self.inspector(&ctx);
         self.zoom_pill(&ctx, k);
+        self.close_modal(&ctx);
     }
 
     /// A save still running would lose its file with the process.

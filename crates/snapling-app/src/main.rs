@@ -30,6 +30,20 @@ fn app_dir(env: &str) -> std::path::PathBuf {
         .unwrap_or_else(|| system_dir(env))
 }
 
+fn remove_handoff(file: &std::path::Path) {
+    let env = if cfg!(windows) {
+        "LOCALAPPDATA"
+    } else {
+        "CACHE"
+    };
+    let dir = app_dir(env).join("edit");
+    if let (Ok(dir), Ok(file)) = (dir.canonicalize(), file.canonicalize())
+        && file.starts_with(dir)
+    {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
 #[cfg(windows)]
 fn system_dir(env: &str) -> std::path::PathBuf {
     std::env::var_os(env)
@@ -100,6 +114,7 @@ Usage: snapling [OPTION] [FILE]
       --delay            Select after the configured delay (Linux/macOS)
       --settings         Open settings
       --gallery          Open the gallery
+      --folder           Open the screenshots folder (Linux/macOS)
       --welcome          Open the welcome screen
       --edit FILE        Edit an image
       --text FILE        Open recognized text
@@ -122,7 +137,7 @@ fn validate_args(args: &[std::ffi::OsString]) -> Result<(), String> {
         flag,
         "--edit" | "--translate" | "--pin" | "--text" | "--qr-result"
     );
-    let window = matches!(flag, "--settings" | "--welcome" | "--gallery");
+    let window = matches!(flag, "--settings" | "--welcome" | "--gallery") || flag == "--update";
     let window = window || flag == "--print-paths";
     #[cfg(not(windows))]
     let action = app_unix::ACTIONS.contains(&flag);
@@ -224,6 +239,9 @@ fn main() {
     }
     if args.len() == 2 && args[1] == "--settings" {
         return settings::run(settings_hooks(), settings::Page::Settings);
+    }
+    if args.len() == 2 && args[1] == "--update" {
+        return settings::run(settings_hooks(), settings::Page::Update);
     }
     if args.len() == 2 && args[1] == "--welcome" {
         return settings::run(settings_hooks(), settings::Page::Welcome);

@@ -6,7 +6,7 @@ use crate::toast::{blit, helper_window, under_cursor};
 use snapling_scene::{MENU_SHADOW, MenuIcon, MenuRow, draw_menu, menu_at, menu_size};
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
@@ -34,6 +34,7 @@ thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
     static PICKED: Cell<Option<MenuIcon>> = const { Cell::new(None) };
     static CLOSED: Cell<Option<Instant>> = const { Cell::new(None) };
+    static ANCHOR: Cell<Option<POINT>> = const { Cell::new(None) };
 }
 
 pub fn init() -> Result<(), String> {
@@ -48,12 +49,26 @@ pub fn picked() -> Option<MenuIcon> {
 }
 
 pub fn show(rows: Vec<MenuRow>, light: bool) {
+    open(rows, light, false);
+}
+
+/// The menu again after a choice that keeps it open, where it was.
+pub fn reshow(rows: Vec<MenuRow>, light: bool) {
+    open(rows, light, true);
+}
+
+fn open(rows: Vec<MenuRow>, light: bool, keep: bool) {
     let hwnd = HWND_MENU.get();
-    let reopened = CLOSED.get().is_some_and(|t| t.elapsed() < REOPEN);
+    let reopened = !keep && CLOSED.get().is_some_and(|t| t.elapsed() < REOPEN);
     if hwnd.is_invalid() || reopened {
         return;
     }
-    let (cursor, work, scale) = under_cursor();
+    let (here, work, scale) = under_cursor();
+    let cursor = match ANCHOR.get() {
+        Some(a) if keep => a,
+        _ => here,
+    };
+    ANCHOR.set(Some(cursor));
     let (w, h) = menu_size(&rows, scale);
     let (w, h) = (w as i32, h as i32);
     let gap = (GAP * scale) as i32 - (MENU_SHADOW * scale) as i32;
@@ -62,13 +77,19 @@ pub fn show(rows: Vec<MenuRow>, light: bool) {
         work.bottom - gap - h
     } else {
         work.top + gap
+    }
+    .max(work.top + gap);
+    let hover = if keep {
+        STATE.with(|s| s.borrow().as_ref().and_then(|s| s.hover))
+    } else {
+        None
     };
     STATE.with(|s| {
         *s.borrow_mut() = Some(State {
             rows,
             scale,
             light,
-            hover: None,
+            hover,
         })
     });
     unsafe {
@@ -136,16 +157,19 @@ fn step(forward: bool) -> Option<usize> {
                     (from + n - d) % n
                 }
             })
-            .find(|&i| matches!(s.rows[i], MenuRow::Item(..)))
+            .find(|&i| !matches!(s.rows[i], MenuRow::Line))
     })
 }
 
 fn choose(hwnd: HWND, row: Option<usize>) {
     let chosen = STATE.with(|s| match s.borrow().as_ref()?.rows.get(row?)? {
         MenuRow::Item(icon, ..) => Some(*icon),
+        MenuRow::Opt(code, ..) => Some(MenuIcon::Opt(*code)),
         MenuRow::Line => None,
     });
-    hide(hwnd);
+    if !matches!(chosen, Some(MenuIcon::RecordOpts | MenuIcon::Opt(_))) {
+        hide(hwnd);
+    }
     PICKED.set(chosen);
 }
 

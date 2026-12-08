@@ -3,28 +3,34 @@
 //! the window under the area with the wheel and stitch what passes.
 
 use crate::audio::{self, Mixer};
+use crate::gpu_rec::{self, Dest};
 use crate::{Image, grab};
 use snapling_core::config::{Record, RecordFormat};
 use snapling_core::i18n::t;
 use snapling_core::record::{Added, GifWriter, Stitcher};
 use snapling_core::selection::Rect;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
 use windows::Win32::Media::MediaFoundation::{
-    IMFMediaType, IMFSinkWriter, MF_API_VERSION, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+    CODECAPI_AVEncMPVGOPSize, CODECAPI_AVLowLatencyMode, IMFDXGIDeviceManager, IMFMediaType,
+    IMFSample, IMFSinkWriter, IMFSinkWriterEx, MF_API_VERSION, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
     MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
     MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
     MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO,
-    MF_MT_SUBTYPE, MF_SDK_VERSION, MF_TRANSCODE_CONTAINERTYPE, MFAudioFormat_AAC,
+    MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX,
+    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SDK_VERSION, MF_SINK_WRITER_D3D_MANAGER,
+    MF_SINK_WRITER_DISABLE_THROTTLING, MF_TRANSCODE_CONTAINERTYPE, MFAudioFormat_AAC,
     MFAudioFormat_PCM, MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video, MFSTARTUP_LITE, MFStartup,
-    MFTranscodeContainerType_FMPEG4, MFVideoFormat_H264, MFVideoFormat_RGB32,
-    MFVideoInterlace_Progressive,
+    MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video, MFNominalRange_16_235,
+    MFSTARTUP_LITE, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_ENCODER,
+    MFT_ENUM_HARDWARE_URL_Attribute, MFT_FRIENDLY_NAME_Attribute, MFTranscodeContainerType_FMPEG4,
+    MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoFormat_RGB32, MFVideoInterlace_Progressive,
+    MFVideoTransferMatrix_BT709,
 };
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
@@ -33,7 +39,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, PostThreadMessageW, SetCursorPos, WM_APP,
 };
-use windows::core::HSTRING;
+use windows::core::{HSTRING, Interface, PCWSTR};
 
 /// Sent to the tray thread when a recording or a long shot has something to hand over.
 pub const WM_JOB_DONE: u32 = WM_APP + 21;
@@ -43,13 +49,13 @@ pub fn this_thread() -> u32 {
     unsafe { GetCurrentThreadId() }
 }
 
-fn wake(thread: u32) {
+pub(crate) fn wake(thread: u32) {
     let _ = unsafe { PostThreadMessageW(thread, WM_JOB_DONE, WPARAM(0), LPARAM(0)) };
 }
 
 const MF_VERSION: u32 = (MF_SDK_VERSION << 16) | MF_API_VERSION;
 
-struct Mp4 {
+pub(crate) struct Mp4 {
     writer: IMFSinkWriter,
     stream: u32,
     width: u32,
@@ -87,7 +93,7 @@ fn audio_type(aac: bool) -> windows::core::Result<IMFMediaType> {
     }
 }
 
-fn video_type(
+pub(crate) fn video_type(
     subtype: &windows::core::GUID,
     w: u32,
     h: u32,
@@ -105,35 +111,78 @@ fn video_type(
     }
 }
 
+pub(crate) struct Mp4Cfg<'a> {
+    pub dest: Dest<'a>,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub quality: u8,
+    pub sound: bool,
+    pub gpu: Option<(&'a IMFDXGIDeviceManager, bool)>,
+    pub gop: u32,
+}
+
 impl Mp4 {
-    /// H.264 takes even sizes only; the caller crops to `width`×`height`.
-    fn new(
-        path: &Path,
-        width: u32,
-        height: u32,
-        fps: u32,
-        quality: u8,
-        sound: bool,
-    ) -> windows::core::Result<Self> {
+    /// H.264 takes even sizes only; the caller crops to `width`×`height`. With `gpu` the input
+    /// is NV12 in video memory and `hw` lets the card encode it.
+    pub(crate) fn new(c: Mp4Cfg) -> windows::core::Result<Self> {
+        let Mp4Cfg {
+            dest,
+            width,
+            height,
+            fps,
+            quality,
+            sound,
+            gpu,
+            gop,
+        } = c;
         unsafe {
             // Fragmented MP4: what is written stays playable if Snapling or Windows goes down.
             let mut attrs = None;
-            MFCreateAttributes(&mut attrs, 1)?;
+            MFCreateAttributes(&mut attrs, 5)?;
             let attrs = attrs.ok_or_else(windows::core::Error::empty)?;
             attrs.SetGUID(
                 &MF_TRANSCODE_CONTAINERTYPE,
                 &MFTranscodeContainerType_FMPEG4,
             )?;
-            let writer = MFCreateSinkWriterFromURL(&HSTRING::from(path), None, &attrs)?;
+            if let Some((manager, hw)) = gpu {
+                attrs.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, manager)?;
+                attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, u32::from(hw))?;
+                attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
+            }
+            let writer = match dest {
+                Dest::File(path) => MFCreateSinkWriterFromURL(&HSTRING::from(path), None, &attrs)?,
+                Dest::Stream(stream) => MFCreateSinkWriterFromURL(PCWSTR::null(), stream, &attrs)?,
+            };
             let out = video_type(&MFVideoFormat_H264, width, height, fps)?;
             // Bits per pixel per frame: 0.1, 0.2, 0.4.
-            let pixels = u64::from(width) * u64::from(height) * u64::from(fps);
+            let busy = u64::from(fps.min(60) + fps.saturating_sub(60) / 2);
+            let pixels = u64::from(width) * u64::from(height) * busy;
             let bits = (pixels << quality.min(2)) / 10;
-            out.SetUINT32(&MF_MT_AVG_BITRATE, bits.clamp(500_000, 60_000_000) as u32)?;
+            out.SetUINT32(&MF_MT_AVG_BITRATE, bits.clamp(500_000, 80_000_000) as u32)?;
             let stream = writer.AddStream(&out)?;
-            let input = video_type(&MFVideoFormat_RGB32, width, height, fps)?;
-            input.SetUINT32(&MF_MT_DEFAULT_STRIDE, width * 4)?;
-            writer.SetInputMediaType(stream, &input, None)?;
+            let mut params = None;
+            let input = if gpu.is_some() {
+                let input = video_type(&MFVideoFormat_NV12, width, height, fps)?;
+                input.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+                input.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
+                let mut p = None;
+                MFCreateAttributes(&mut p, 2)?;
+                if let Some(p) = &p {
+                    p.SetUINT32(
+                        &CODECAPI_AVEncMPVGOPSize,
+                        if gop > 0 { gop } else { fps * 2 },
+                    )?;
+                    p.SetUINT32(&CODECAPI_AVLowLatencyMode, 1)?;
+                }
+                params = p;
+                input
+            } else {
+                let input = video_type(&MFVideoFormat_RGB32, width, height, fps)?;
+                input.SetUINT32(&MF_MT_DEFAULT_STRIDE, width * 4)?;
+                input
+            };
+            writer.SetInputMediaType(stream, &input, params.as_ref())?;
             let sound = if sound {
                 let track = writer.AddStream(&audio_type(true)?)?;
                 writer.SetInputMediaType(track, &audio_type(false)?, None)?;
@@ -182,8 +231,58 @@ impl Mp4 {
         }
     }
 
+    /// A sample made on the card, taken `at` into the recording (100 ns), shown for `span`.
+    pub(crate) fn push_sample(
+        &mut self,
+        sample: &IMFSample,
+        at: i64,
+        span: i64,
+    ) -> windows::core::Result<()> {
+        unsafe {
+            sample.SetSampleTime(at)?;
+            sample.SetSampleDuration(span)?;
+            self.writer.WriteSample(self.stream, sample)
+        }
+    }
+
+    /// Name of the H.264 encoder the writer picked and whether it runs on the card.
+    pub(crate) fn encoder(&self) -> (String, bool) {
+        let Ok(ex) = self.writer.cast::<IMFSinkWriterEx>() else {
+            return (String::new(), false);
+        };
+        let (mut hw, mut name) = (false, None);
+        for i in 0.. {
+            let mut category = windows::core::GUID::default();
+            let mut mft = None;
+            if unsafe { ex.GetTransformForStream(self.stream, i, Some(&mut category), &mut mft) }
+                .is_err()
+            {
+                break;
+            }
+            if category == MFT_CATEGORY_VIDEO_ENCODER {
+                let attrs = mft.and_then(|m| unsafe { m.GetAttributes() }.ok());
+                hw = attrs.as_ref().is_some_and(|a| {
+                    unsafe { a.GetStringLength(&MFT_ENUM_HARDWARE_URL_Attribute) }.is_ok()
+                });
+                name = attrs.and_then(|a| unsafe {
+                    let mut raw = windows::core::PWSTR::null();
+                    a.GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut raw, &mut 0)
+                        .ok()?;
+                    let name = raw.to_string().ok();
+                    CoTaskMemFree(Some(raw.0.cast_const().cast()));
+                    name
+                });
+                break;
+            }
+        }
+        (
+            name.unwrap_or_else(|| (if hw { "hardware" } else { "software" }).into()),
+            hw,
+        )
+    }
+
     /// Interleaved float sound, right after what was written before.
-    fn push_sound(&mut self, samples: &[f32]) -> windows::core::Result<()> {
+    pub(crate) fn push_sound(&mut self, samples: &[f32]) -> windows::core::Result<()> {
         let Some(track) = self.sound else {
             return Ok(());
         };
@@ -213,14 +312,19 @@ impl Mp4 {
     }
 
     /// Brings the sound up to `active` of recording, keeping `lag` for late packets.
-    fn catch_up(&mut self, mix: &Mixer, active: Duration, lag: Duration) -> Result<(), String> {
+    pub(crate) fn catch_up(
+        &mut self,
+        mix: &Mixer,
+        active: Duration,
+        lag: Duration,
+    ) -> Result<(), String> {
         let want = (active.saturating_sub(lag).as_secs_f64() * f64::from(audio::RATE)) as u64;
         let frames = want.saturating_sub(self.heard) as usize;
         self.push_sound(&mix.take(frames * audio::CHANNELS as usize))
             .map_err(|e| e.to_string())
     }
 
-    fn finish(self) -> windows::core::Result<()> {
+    pub(crate) fn finish(self) -> windows::core::Result<()> {
         unsafe { self.writer.Finalize() }
     }
 }
@@ -230,27 +334,53 @@ enum Sink {
     Mp4(Mp4),
 }
 
-fn start_media() -> Result<(), String> {
+pub(crate) struct MediaGuard;
+
+impl Drop for MediaGuard {
+    fn drop(&mut self) {
+        let _ = unsafe { MFShutdown() };
+    }
+}
+
+pub(crate) fn start_media() -> Result<(), String> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         MFStartup(MF_VERSION, MFSTARTUP_LITE).map_err(|e| e.to_string())
     }
 }
 
+pub(crate) const GRAB_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How a recording went: which path took it, the encoder and the frame counts.
+#[derive(Clone, Debug, Default)]
+pub struct Stats {
+    pub path: &'static str,
+    pub encoder: String,
+    pub written: u64,
+    pub skipped: u64,
+    pub duplicated: u64,
+    /// Mean time spent per frame before it went to the encoder.
+    pub frame_us: u64,
+}
+
 pub struct Finished {
+    /// Why the recording ended on its own before the user stopped it.
+    pub stopped: Option<String>,
     pub path: PathBuf,
     /// Sound sources that could not be opened.
     pub sound_errors: Vec<String>,
     /// The last frame, for the notification.
     pub last: Image,
     pub seconds: u32,
+    pub stats: Stats,
 }
 
 /// What the tray asks of the recording thread.
 #[derive(Default)]
-struct Flags {
-    stop: AtomicBool,
-    paused: AtomicBool,
+pub(crate) struct Flags {
+    pub(crate) stop: AtomicBool,
+    pub(crate) paused: AtomicBool,
+    done: AtomicBool,
 }
 
 pub struct Recording {
@@ -268,7 +398,12 @@ impl Recording {
         let flags = Arc::new(Flags::default());
         let shared = flags.clone();
         let thread = std::thread::spawn(move || {
+            let file = path.clone();
             let res = record(area, rec, path, &shared);
+            if res.is_err() {
+                let _ = std::fs::remove_file(file);
+            }
+            shared.done.store(true, Ordering::Release);
             wake(notify);
             res
         });
@@ -300,7 +435,7 @@ impl Recording {
     }
 
     pub fn finished(&self) -> bool {
-        self.thread.is_finished()
+        self.flags.done.load(Ordering::Acquire) || self.thread.is_finished()
     }
 
     pub fn join(self) -> Result<Finished, String> {
@@ -312,16 +447,53 @@ impl Recording {
 
 fn record(area: Rect, rec: Record, path: PathBuf, flags: &Flags) -> Result<Finished, String> {
     let (stop, paused) = (&flags.stop, &flags.paused);
-    let (fps, cursor) = (rec.fps.clamp(1, 60), rec.cursor);
+    let top = if rec.format == RecordFormat::Mp4 {
+        60
+    } else {
+        30
+    };
+    let (fps, cursor) = (rec.fps.clamp(1, top), rec.cursor);
     let (w, h) = (area.width as u32, area.height as u32);
     let mp4 = rec.format == RecordFormat::Mp4;
     // Opened before the start: a device takes a moment to begin.
-    let (mix, sound_errors) = Mixer::start(mp4 && rec.system_audio, mp4 && rec.mic);
+    let (mix, mut sound_errors) = Mixer::start(mp4 && rec.system_audio, mp4 && rec.mic);
+    let _media = if mp4 {
+        start_media()?;
+        Some(MediaGuard)
+    } else {
+        None
+    };
+    let mut fallback = String::new();
+    if mp4 {
+        match gpu_rec::record(area, &rec, Dest::File(&path), flags, &mix, 0, false) {
+            Ok(mut done) => {
+                sound_errors.append(&mut done.sound_errors);
+                done.sound_errors = sound_errors;
+                return Ok(done);
+            }
+            Err(gpu_rec::Fail::Early(e)) => {
+                let _ = std::fs::remove_file(&path);
+                if rec.clicks || rec.keys != snapling_core::config::KeysMode::Off {
+                    eprintln!("click and key overlay is not drawn on the legacy path");
+                }
+                fallback = e;
+            }
+            Err(gpu_rec::Fail::Late(e)) => return Err(e),
+        }
+    }
     let mut sink = match rec.format {
         RecordFormat::Gif => Sink::Gif(GifWriter::new(&path, w, h)?),
         RecordFormat::Mp4 => {
-            start_media()?;
-            let made = Mp4::new(&path, w & !1, h & !1, fps, rec.quality, !mix.is_empty());
+            let made = Mp4::new(Mp4Cfg {
+                dest: Dest::File(&path),
+                width: w & !1,
+                height: h & !1,
+                fps,
+                quality: rec.quality,
+                sound: !mix.is_empty(),
+                gpu: None,
+                gop: 0,
+            });
             Sink::Mp4(made.map_err(|e| e.to_string())?)
         }
     };
@@ -337,6 +509,10 @@ fn record(area: Rect, rec: Record, path: PathBuf, flags: &Flags) -> Result<Finis
     let mut prev = begin;
     // Time spent paused: left out of frame lengths, the limit and the length.
     let mut held = Duration::ZERO;
+    let mut last_grab = begin;
+    let mut stopped = None;
+    let mut fault = None;
+    let (mut written, mut spent) = (0u64, Duration::ZERO);
     while !stop.load(Ordering::Relaxed) && limit.is_none_or(|l| begin.elapsed() - held < l) {
         if paused.load(Ordering::Relaxed) {
             let from = Instant::now();
@@ -346,30 +522,64 @@ fn record(area: Rect, rec: Record, path: PathBuf, flags: &Flags) -> Result<Finis
             }
             held += from.elapsed();
             prev += from.elapsed();
+            last_grab = Instant::now();
             continue;
         }
         let tick = Instant::now();
-        let frame = grab(area.left, area.top, area.width, area.height, cursor)?;
+        let frame = match grab(area.left, area.top, area.width, area.height, cursor) {
+            Ok(f) => f,
+            Err(e) => {
+                if last_grab.elapsed() >= GRAB_TIMEOUT {
+                    stopped = Some(format!("no frames for {} s: {e}", GRAB_TIMEOUT.as_secs()));
+                    break;
+                }
+                std::thread::sleep(step);
+                continue;
+            }
+        };
+        last_grab = tick;
         // From the last frame's start to this one's: the grab itself is not counted twice.
         let ms = tick.duration_since(prev).as_millis().max(1) as u32;
         prev = tick;
-        match &mut sink {
-            Sink::Gif(g) => g.push(&frame, ms)?,
-            Sink::Mp4(m) => {
-                let at = tick - begin - held;
-                m.push(&frame, w, at, step).map_err(|e| e.to_string())?;
-                m.catch_up(&mix, begin.elapsed() - held, lag)?;
-            }
+        let pushed = match &mut sink {
+            Sink::Gif(g) => g.push(&frame, ms),
+            Sink::Mp4(m) => m
+                .push(&frame, w, tick - begin - held, step)
+                .map_err(|e| e.to_string())
+                .and_then(|()| m.catch_up(&mix, begin.elapsed() - held, lag)),
+        };
+        if let Err(e) = pushed {
+            fault = Some(e);
+            break;
         }
         last = Some(frame);
+        written += 1;
+        spent += tick.elapsed();
         std::thread::sleep(step.saturating_sub(tick.elapsed()));
     }
-    if let Sink::Mp4(mut m) = sink {
-        m.catch_up(&mix, begin.elapsed() - held, Duration::ZERO)?;
-        m.finish().map_err(|e| e.to_string())?;
+    let closed = match sink {
+        Sink::Gif(g) => g.finish(),
+        Sink::Mp4(mut m) => {
+            let sound = if fault.is_some() {
+                Ok(())
+            } else {
+                m.catch_up(&mix, begin.elapsed() - held, Duration::ZERO)
+            };
+            sound.and(m.finish().map_err(|e| e.to_string()))
+        }
+    };
+    if let Some(e) = fault {
+        return Err(e);
     }
-    let bgra = last.ok_or(t("запись оборвалась"))?;
+    closed?;
+    let bgra = last.ok_or_else(|| {
+        stopped
+            .clone()
+            .unwrap_or_else(|| t("запись оборвалась").to_string())
+    })?;
+    sound_errors.extend(mix.errors());
     Ok(Finished {
+        stopped,
         path,
         sound_errors,
         last: Image {
@@ -380,6 +590,13 @@ fn record(area: Rect, rec: Record, path: PathBuf, flags: &Flags) -> Result<Finis
             bgra,
         },
         seconds: (begin.elapsed() - held).as_secs() as u32,
+        stats: Stats {
+            path: "legacy",
+            encoder: fallback,
+            written,
+            frame_us: spent.as_micros() as u64 / written.max(1),
+            ..Stats::default()
+        },
     })
 }
 
@@ -468,7 +685,17 @@ mod tests {
         let path = dir.join("a.mp4");
         start_media().unwrap();
         let (w, h) = (320u32, 240u32);
-        let mut mp4 = Mp4::new(&path, w, h, 15, 1, true).unwrap();
+        let mut mp4 = Mp4::new(Mp4Cfg {
+            dest: Dest::File(&path),
+            width: w,
+            height: h,
+            fps: 15,
+            quality: 1,
+            sound: true,
+            gpu: None,
+            gop: 0,
+        })
+        .unwrap();
         for i in 0..150u8 {
             let frame = [i.wrapping_mul(16), 80, 200, 255].repeat((w * h) as usize);
             let at = Duration::from_millis(66 * u64::from(i));
@@ -527,6 +754,177 @@ mod live {
             bytes.windows(4).any(|w| w == b"mp4a"),
             done.sound_errors,
             path.display()
+        );
+    }
+
+    /// `cargo test --release -p snapling-win fmp4_gate -- --ignored --nocapture`: 5 s through
+    /// `gpu_rec` with GOP = fps and one coded sequence per fragment; prints every fragment.
+    #[test]
+    #[ignore]
+    fn fmp4_gate() {
+        use crate::gpu_rec::Fail;
+        use snapling_core::config::{Record, RecordFormat};
+        use snapling_core::fmp4::{self, Ring};
+        let path = std::env::temp_dir().join("snapling-gate.mp4");
+        let fps = 60;
+        let rec = Record {
+            format: RecordFormat::Mp4,
+            fps,
+            max_seconds: 5,
+            system_audio: true,
+            mic: false,
+            ..Record::default()
+        };
+        let area = snapling_core::selection::Rect {
+            left: 0,
+            top: 0,
+            width: 1280,
+            height: 720,
+        };
+        super::start_media().unwrap();
+        let _media = super::MediaGuard;
+        let (mix, _) = crate::audio::Mixer::start(true, false);
+        let flags = super::Flags::default();
+        if let Err(Fail::Early(e) | Fail::Late(e)) = crate::gpu_rec::record(
+            area,
+            &rec,
+            crate::gpu_rec::Dest::File(&path),
+            &flags,
+            &mix,
+            fps,
+            false,
+        ) {
+            panic!("record failed: {e}");
+        }
+        let d = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let top = fmp4::boxes(&d, 0, d.len());
+        let first = top
+            .iter()
+            .position(|b| &b.kind == b"moof")
+            .expect("no moof in file");
+        let tracks = fmp4::parse_init(&d[..top[first].start]);
+        println!("init {} bytes, tracks {tracks:?}", top[first].start);
+        let (mut n, mut videos, mut keys, mut tfdts) = (0, 0, 0, 0);
+        for (i, b) in top.iter().enumerate().skip(first) {
+            if &b.kind != b"moof" {
+                if &b.kind != b"mdat" {
+                    println!("other box {}", String::from_utf8_lossy(&b.kind));
+                }
+                continue;
+            }
+            let mdat = top
+                .get(i + 1)
+                .filter(|m| &m.kind == b"mdat")
+                .map_or(0, |m| m.end - m.start);
+            let inf = fmp4::info(&d[b.start..b.end], &tracks);
+            println!(
+                "#{n}: {} bytes, {} ms, video {}, video_key {}, tfdt {}, traf {} ids {:?}, tfhd {:x?}, trun {:x?}",
+                b.end - b.start + mdat,
+                inf.ms,
+                inf.video,
+                inf.key,
+                inf.tfdt,
+                inf.traf,
+                inf.ids,
+                inf.tfhd,
+                inf.trun
+            );
+            n += 1;
+            videos += usize::from(inf.video);
+            keys += usize::from(inf.key);
+            tfdts += usize::from(inf.tfdt);
+        }
+        let mut ring = Ring::new(60, 512 << 20);
+        ring.write(0, &d, std::time::Instant::now());
+        let out = std::env::temp_dir().join("snapling-gate-snapshot.mp4");
+        let snap = ring.snapshot().expect("no snapshot");
+        println!(
+            "ring {} bytes, snapshot fragments {}",
+            ring.bytes(),
+            snap.frags.len()
+        );
+        let written = snap
+            .write_to(&mut std::fs::File::create(&out).unwrap())
+            .unwrap();
+        println!("snapshot {written} bytes: {}", out.display());
+        let t0 = std::time::Instant::now();
+        let mut tail = Ring::new(2, 512 << 20);
+        tail.write(0, &d[..top[first].start], t0);
+        let mut ms = 0u64;
+        for (i, b) in top.iter().enumerate().skip(first) {
+            let Some(m) = top
+                .get(i + 1)
+                .filter(|m| &b.kind == b"moof" && &m.kind == b"mdat")
+            else {
+                continue;
+            };
+            ms += fmp4::info(&d[b.start..b.end], &tracks).ms;
+            let at = t0 + std::time::Duration::from_millis(ms);
+            tail.write(b.start as u64, &d[b.start..m.end], at);
+        }
+        let out = std::env::temp_dir().join("snapling-gate-tail.mp4");
+        let snap = tail.snapshot().expect("no tail snapshot");
+        let frags = snap.frags.len();
+        let written = snap
+            .write_to(&mut std::fs::File::create(&out).unwrap())
+            .unwrap();
+        println!("tail {frags} fragments, {written} bytes: {}", out.display());
+        println!(
+            "GATE {}: {n} moof, {videos} with video, {keys} with video_key, {tfdts} with tfdt",
+            if keys >= 4 { "ok" } else { "FAIL" }
+        );
+    }
+
+    /// `SNAP_REC_PATH=legacy|sw cargo test --release -p snapling-win record_bench -- --ignored
+    /// --nocapture`: 1920x1080 at 60 fps for 10 s, no sound; prints CPU use and the stats.
+    #[test]
+    #[ignore]
+    fn record_bench() {
+        use snapling_core::config::{Record, RecordFormat};
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        let cpu = || {
+            let (mut c, mut e, mut k, mut u) = (
+                FILETIME::default(),
+                FILETIME::default(),
+                FILETIME::default(),
+                FILETIME::default(),
+            );
+            unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) }
+                .unwrap();
+            let ticks =
+                |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
+            ticks(k) + ticks(u)
+        };
+        let path = std::env::temp_dir().join("snapling-bench.mp4");
+        let rec = Record {
+            format: RecordFormat::Mp4,
+            fps: 60,
+            system_audio: false,
+            mic: false,
+            ..Record::default()
+        };
+        let area = snapling_core::selection::Rect {
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let before = cpu();
+        let run = super::Recording::start(area, rec, path.clone(), 0);
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        run.stop();
+        let done = run.join().unwrap();
+        let used = (cpu() - before) as f64 / 1e7;
+        let wall = f64::from(done.seconds.max(1));
+        println!(
+            "cpu {:.1}% of one core, {:.2}% of 16 threads, {} bytes, {} s, {:?}",
+            used / wall * 100.0,
+            used / wall * 100.0 / 16.0,
+            std::fs::metadata(&path).map_or(0, |m| m.len()),
+            done.seconds,
+            done.stats
         );
     }
 }

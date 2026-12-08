@@ -57,12 +57,21 @@ fn render_loupe() {
 #[ignore]
 fn render_tray_menu() {
     let dir = std::path::PathBuf::from(std::env::var("SNAP_PREVIEW").expect("SNAP_PREVIEW"));
+    use snapling_core::config::{Action, Hotkeys};
+    let keys = Hotkeys::default();
     let item = |i, a: &str, b: &str| MenuRow::Item(i, a.into(), b.into());
+    let act = |i, a: Action| {
+        item(
+            i,
+            a.title(),
+            &keys.combo(a).replace("PrintScreen", "PrtScn"),
+        )
+    };
     let rows = vec![
-        item(MenuIcon::Region, "Выделить область", "PrtScn"),
-        item(MenuIcon::Screen, "Весь экран", "Shift+PrtScn"),
-        item(MenuIcon::Repeat, "Повторить область", "Ctrl+PrtScn"),
-        item(MenuIcon::Text, "Распознать текст", "Ctrl+Shift+O"),
+        act(MenuIcon::Region, Action::CaptureRegion),
+        act(MenuIcon::Screen, Action::CaptureScreen),
+        act(MenuIcon::Repeat, Action::RepeatRegion),
+        act(MenuIcon::Text, Action::RecognizeText),
         MenuRow::Line,
         item(MenuIcon::History, "История", ""),
         item(MenuIcon::Folder, "Папка снимков", ""),

@@ -22,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows::core::Interface;
 
 /// The monitor's adapter and output: a device must come from the adapter that owns the output.
-fn find_output(
+pub(crate) fn find_output(
     monitor: windows::Win32::Graphics::Gdi::HMONITOR,
 ) -> Result<(IDXGIAdapter1, IDXGIOutput, DXGI_OUTPUT_DESC), String> {
     let factory: IDXGIFactory1 =
@@ -106,18 +106,20 @@ fn duplicate(monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> Result<Frame, 
         }
     }
     let frame = frame.ok_or("DXGI: no frame")?;
-    let copied = copy_frame(&device, &ctx, &frame);
+    let copied = frame
+        .cast::<ID3D11Texture2D>()
+        .map_err(|e| e.to_string())
+        .and_then(|tex| copy_frame(&device, &ctx, &tex));
     let _ = unsafe { dup.ReleaseFrame() };
     let (bgra, w, h) = copied?;
     Ok((bgra, w, h, origin))
 }
 
-fn copy_frame(
+pub(crate) fn copy_frame(
     device: &ID3D11Device,
     ctx: &ID3D11DeviceContext,
-    frame: &IDXGIResource,
+    tex: &ID3D11Texture2D,
 ) -> Result<(Vec<u8>, u32, u32), String> {
-    let tex: ID3D11Texture2D = frame.cast().map_err(|e| e.to_string())?;
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     unsafe { tex.GetDesc(&mut desc) };
     let (w, h) = (desc.Width, desc.Height);
@@ -129,7 +131,7 @@ fn copy_frame(
     unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging)) }
         .map_err(|e| format!("CreateTexture2D: {e}"))?;
     let staging = staging.ok_or("CreateTexture2D: empty")?;
-    unsafe { ctx.CopyResource(&staging, &tex) };
+    unsafe { ctx.CopyResource(&staging, tex) };
     let mut map = D3D11_MAPPED_SUBRESOURCE::default();
     unsafe { ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map)) }
         .map_err(|e| format!("Map: {e}"))?;

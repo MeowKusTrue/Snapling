@@ -11,7 +11,21 @@ on:
 permissions:
   contents: read
 jobs:
+  version:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Tag must match Cargo.toml version
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          want=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          [ "$TAG" = "v$want" ] || { echo "tag $TAG does not match Cargo.toml version $want"; exit 1; }
   windows:
+    needs: version
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -31,6 +45,7 @@ jobs:
             target/dist/Snapling-portable.zip
           if-no-files-found: error
   linux:
+    needs: version
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

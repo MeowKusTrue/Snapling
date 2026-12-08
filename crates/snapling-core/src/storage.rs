@@ -142,27 +142,36 @@ pub fn render_name(template: &str, t: Stamp, app: &str) -> PathBuf {
     out
 }
 
+/// `path` with `.ext` added to the whole name: dots inside it stay (`a.b` → `a.b.png`).
+pub fn with_ext(path: &Path, ext: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(".");
+    s.push(ext);
+    PathBuf::from(s)
+}
+
 /// `name.png`, then `name (2).png`, … until free.
 pub fn unique(path: PathBuf) -> PathBuf {
-    if !path.exists() {
-        return path;
+    (1..)
+        .map(|n| numbered(&path, n))
+        .find(|p| !p.exists())
+        .unwrap_or_default()
+}
+
+/// `path` for 1, `name (n).ext` after.
+fn numbered(path: &Path, n: u32) -> PathBuf {
+    if n == 1 {
+        return path.to_path_buf();
     }
     let stem = path
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
-    let ext = path.extension().map(|s| s.to_string_lossy().to_string());
-    for n in 2.. {
-        let name = match &ext {
-            Some(e) => format!("{stem} ({n}).{e}"),
-            None => format!("{stem} ({n})"),
-        };
-        let candidate = path.with_file_name(name);
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    unreachable!()
+    let name = match path.extension() {
+        Some(e) => format!("{stem} ({n}).{}", e.to_string_lossy()),
+        None => format!("{stem} ({n})"),
+    };
+    path.with_file_name(name)
 }
 
 #[cfg(test)]
@@ -311,8 +320,36 @@ pub fn save_bgra(
     format: crate::config::Format,
     jpeg_quality: u8,
 ) -> Result<PathBuf, String> {
-    let path = unique(dir.join(name).with_extension(format.ext()));
-    write_bgra(bgra, width, height, &path, format, jpeg_quality)?;
+    let wanted = with_ext(&dir.join(name), format.ext());
+    if let Some(parent) = wanted.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let mut claimed = None;
+    for n in 1..=10_000 {
+        let p = numbered(&wanted, n);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&p)
+        {
+            Ok(_) => {
+                claimed = Some(p);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("{}: {e}", p.display())),
+        }
+    }
+    let path = claimed.ok_or_else(|| {
+        crate::i18n::tf(
+            "{0}: слишком много файлов с таким именем",
+            &[("0", &wanted.display())],
+        )
+    })?;
+    if let Err(e) = write_bgra(bgra, width, height, &path, format, jpeg_quality) {
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
+    }
     Ok(path)
 }
 
@@ -347,30 +384,37 @@ pub fn write_bgra(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
-    let part = path.with_extension(format!("{}.part", format.ext()));
+    let part = with_ext(path, "part");
     let file = std::fs::File::create(&part).map_err(|e| format!("{}: {e}", part.display()))?;
-    let out = std::io::BufWriter::new(file);
+    let mut out = std::io::BufWriter::new(file);
     let color = if cut {
         image::ExtendedColorType::Rgba8
     } else {
         image::ExtendedColorType::Rgb8
     };
     let encoded = match format {
-        Format::Png => {
-            image::codecs::png::PngEncoder::new(out).write_image(&pixels, width, height, color)
-        }
-        Format::Webp => image::codecs::webp::WebPEncoder::new_lossless(out)
-            .write_image(&pixels, width, height, color),
+        Format::Png => image::codecs::png::PngEncoder::new(&mut out)
+            .write_image(&pixels, width, height, color)
+            .map_err(|e| e.to_string()),
+        Format::Webp => image::codecs::webp::WebPEncoder::new_lossless(&mut out)
+            .write_image(&pixels, width, height, color)
+            .map_err(|e| e.to_string()),
         Format::Jpeg => {
-            image::codecs::jpeg::JpegEncoder::new_with_quality(out, jpeg_quality.clamp(1, 100))
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, jpeg_quality.clamp(1, 100))
                 .write_image(&pixels, width, height, color)
+                .map_err(|e| e.to_string())
         }
-    };
+    }
+    .and_then(|()| out.into_inner().map_err(|e| e.to_string()))
+    .and_then(|f| f.sync_all().map_err(|e| e.to_string()));
     if let Err(e) = encoded {
         let _ = std::fs::remove_file(&part);
         return Err(format!("{}: {e}", path.display()));
     }
-    std::fs::rename(&part, path).map_err(|e| format!("{}: {e}", path.display()))
+    std::fs::rename(&part, path).map_err(|e| {
+        let _ = std::fs::remove_file(&part);
+        format!("{}: {e}", path.display())
+    })
 }
 
 #[cfg(test)]

@@ -235,6 +235,9 @@ pub fn reserved_on_windows(hk: &Hotkey) -> Option<&'static str> {
         (false, false, true, true, "S") => t("занято «Ножницами» Windows"),
         (false, false, false, true, "PrintScreen") => t("снимок экрана Windows в «Изображения»"),
         (false, true, false, true, "PrintScreen" | "R") => t("занято Xbox Game Bar"),
+        (false, true, _, false, "F1" | "F9" | "F10" | "Z") => {
+            t("занято оверлеем NVIDIA (ShadowPlay)")
+        }
         (_, _, _, true, _) => t("сочетания с Win часто заняты Windows"),
         (true, true, false, false, "Delete") => t("системное сочетание Windows"),
         (true, false, true, false, "Escape") => t("открывает диспетчер задач"),
@@ -280,7 +283,14 @@ mod tests {
         };
         let (ok, problems) = check(&hk, reserved_on_windows);
         let actions: Vec<Action> = ok.iter().map(|(a, _)| *a).collect();
-        assert_eq!(actions, [Action::CaptureRegion, Action::RepeatRegion]);
+        assert_eq!(
+            actions,
+            [
+                Action::CaptureRegion,
+                Action::RepeatRegion,
+                Action::SaveReplay
+            ]
+        );
         assert_eq!(problems.len(), 3, "{problems:?}");
         assert!(problems[0].contains("уже назначено на «Выделить область»"));
         assert!(problems[1].contains("неизвестная клавиша"));
@@ -290,13 +300,13 @@ mod tests {
     #[test]
     fn defaults_are_clean_and_empty_disables() {
         let (ok, problems) = check(&Hotkeys::default(), reserved_on_windows);
-        assert_eq!(ok.len(), 4);
+        assert_eq!(ok.len(), 5);
         assert!(problems.is_empty(), "{problems:?}");
         let off = Hotkeys {
             capture_screen: " ".into(),
             ..Hotkeys::default()
         };
-        assert_eq!(check(&off, reserved_on_windows).0.len(), 3);
+        assert_eq!(check(&off, reserved_on_windows).0.len(), 4);
     }
 
     #[test]

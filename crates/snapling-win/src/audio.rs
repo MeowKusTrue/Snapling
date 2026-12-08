@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient,
@@ -12,7 +12,7 @@ use windows::Win32::Media::Audio::{
     eRender,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
 };
 
 pub const RATE: u32 = 48_000;
@@ -25,8 +25,12 @@ type Queue = Arc<Mutex<VecDeque<f32>>>;
 struct Source {
     queue: Queue,
     stop: Arc<AtomicBool>,
+    /// Set while the device is gone and not yet back.
+    lost: Arc<Mutex<Option<String>>>,
     thread: std::thread::JoinHandle<()>,
 }
+
+type Device = (IAudioClient, IAudioCaptureClient, String);
 
 /// The sound sources of one recording; dropping it stops them.
 pub struct Mixer {
@@ -48,6 +52,14 @@ impl Mixer {
             }
         }
         (Self { sources }, failed)
+    }
+
+    /// Sources that lost their device and did not get it back.
+    pub fn errors(&self) -> Vec<String> {
+        self.sources
+            .iter()
+            .filter_map(|s| s.lost.lock().ok()?.clone())
+            .collect()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -94,25 +106,48 @@ impl Source {
         let queue = Queue::default();
         let stop = Arc::new(AtomicBool::new(false));
         let (q, flag) = (queue.clone(), stop.clone());
-        let (tx, rx) = std::sync::mpsc::channel();
-        let thread = std::thread::spawn(move || {
-            let opened = unsafe { open(loopback) };
-            let ok = opened.as_ref().map(|_| ()).map_err(|e| e.to_string());
-            let _ = tx.send(ok);
-            if let Ok((client, capture)) = opened {
-                pump(&capture, &q, &flag);
-                let _ = unsafe { client.Stop() };
-            }
-        });
+        let lost = Arc::new(Mutex::new(None));
+        let gone = lost.clone();
         let what = if loopback {
             snapling_core::i18n::t("системный звук")
         } else {
             snapling_core::i18n::t("микрофон")
         };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let opened = unsafe { open(loopback) };
+            let ok = opened.as_ref().map(|_| ()).map_err(|e| e.to_string());
+            let _ = tx.send(ok);
+            if let Ok(mut device) = opened {
+                loop {
+                    let ended = pump(&device, loopback, &q, &flag);
+                    let _ = unsafe { device.0.Stop() };
+                    if ended {
+                        break;
+                    }
+                    if let Ok(mut g) = gone.lock() {
+                        *g = Some(format!(
+                            "{what}: {}",
+                            snapling_core::i18n::t("устройство пропало")
+                        ));
+                    }
+                    match reopen(loopback, &flag) {
+                        Some(d) => {
+                            device = d;
+                            if let Ok(mut g) = gone.lock() {
+                                *g = None;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            }
+        });
         match rx.recv() {
             Ok(Ok(())) => Ok(Self {
                 queue,
                 stop,
+                lost,
                 thread,
             }),
             Ok(Err(e)) => Err(format!("{what}: {e}")),
@@ -121,12 +156,26 @@ impl Source {
     }
 }
 
-unsafe fn open(loopback: bool) -> windows::core::Result<(IAudioClient, IAudioCaptureClient)> {
+unsafe fn default_id(loopback: bool) -> windows::core::Result<String> {
+    unsafe {
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let flow = if loopback { eRender } else { eCapture };
+        let id = devices.GetDefaultAudioEndpoint(flow, eConsole)?.GetId()?;
+        let text = id.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(id.0 as *const _));
+        Ok(text)
+    }
+}
+
+unsafe fn open(loopback: bool) -> windows::core::Result<Device> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let flow = if loopback { eRender } else { eCapture };
         let device = devices.GetDefaultAudioEndpoint(flow, eConsole)?;
+        let id = device.GetId()?;
+        let name = id.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(id.0 as *const _));
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
         let format = WAVEFORMATEX {
             wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
@@ -146,20 +195,43 @@ unsafe fn open(loopback: bool) -> windows::core::Result<(IAudioClient, IAudioCap
         client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &format, None)?;
         let capture: IAudioCaptureClient = client.GetService()?;
         client.Start()?;
-        Ok((client, capture))
+        Ok((client, capture, name))
     }
 }
 
-/// Moves packets into the queue every 10 ms until stopped.
-fn pump(capture: &IAudioCaptureClient, queue: &Queue, stop: &AtomicBool) {
+/// The default device again, every 0.5 s, after the old one went away; `None` once stopped.
+fn reopen(loopback: bool, stop: &AtomicBool) -> Option<Device> {
     while !stop.load(Ordering::Relaxed) {
-        while let Ok(n) = unsafe { capture.GetNextPacketSize() }
-            && n > 0
-        {
+        std::thread::sleep(Duration::from_millis(500));
+        if let Ok(device) = unsafe { open(loopback) } {
+            return Some(device);
+        }
+    }
+    None
+}
+
+/// Moves packets into the queue every 10 ms; `true` when stopped, `false` when the device failed
+/// or is no longer the default one.
+fn pump(device: &Device, loopback: bool, queue: &Queue, stop: &AtomicBool) -> bool {
+    let capture = &device.1;
+    let mut checked = Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        if checked.elapsed() >= Duration::from_secs(1) {
+            checked = Instant::now();
+            if unsafe { default_id(loopback) }.is_ok_and(|now| now != device.2) {
+                return false;
+            }
+        }
+        loop {
+            match unsafe { capture.GetNextPacketSize() } {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
             let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0u32, 0u32);
             if unsafe { capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None) }.is_err()
             {
-                break;
+                return false;
             }
             let len = (frames * CHANNELS) as usize;
             let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
@@ -177,6 +249,7 @@ fn pump(capture: &IAudioCaptureClient, queue: &Queue, stop: &AtomicBool) {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    true
 }
 
 #[cfg(test)]

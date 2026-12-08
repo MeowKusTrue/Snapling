@@ -54,6 +54,12 @@ impl GifWriter {
         frame.delay = ((ms + 5) / 10).clamp(2, u32::from(u16::MAX)) as u16;
         self.enc.write_frame(&frame).map_err(|e| e.to_string())
     }
+
+    pub fn finish(self) -> Result<(), String> {
+        let out = self.enc.into_inner().map_err(|e| e.to_string())?;
+        let file = out.into_inner().map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())
+    }
 }
 
 /// Rows at least this many must line up, or two frames are not the same page.
@@ -231,7 +237,7 @@ mod tests {
         for i in 0..3u8 {
             g.push(&[i * 40, 10, 200, 255].repeat(64 * 32), 66).unwrap();
         }
-        drop(g);
+        g.finish().unwrap();
         let img = image::open(&path).unwrap();
         assert_eq!((img.width(), img.height()), (64, 32));
         let _ = std::fs::remove_dir_all(&dir);

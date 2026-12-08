@@ -126,33 +126,48 @@ pub(crate) fn tool_icon(t: Tool) -> &'static [&'static str] {
         Tool::Ellipse => &[
             "M 12 5 C 15.9 5 19 8.1 19 12 C 19 15.9 15.9 19 12 19 C 8.1 19 5 15.9 5 12 C 5 8.1 8.1 5 12 5 Z",
         ],
-        Tool::Pen => &["M 4 20 L 8 19 L 19 8 L 16 5 L 5 16 L 4 20 Z"],
-        Tool::Marker => &["M 4 20 H 9", "M 7 17 L 16 8 L 19 11 L 10 20 Z"],
+        Tool::Pen => &[
+            "M 4 20 L 8 19 L 19 8 L 16 5 L 5 16 L 4 20 Z",
+            "M 14 7 L 17 10",
+        ],
+        Tool::Marker => &[
+            "M 4 21 H 20",
+            "M 6 18 L 7.5 13.5 L 15 6 L 19 10 L 11.5 17.5 Z",
+            "M 11 9.5 L 15 13.5",
+        ],
         Tool::Text => &["M 6 6 H 18", "M 12 6 V 19", "M 9 19 H 15"],
         Tool::Step => &[
             "M 12 4 C 16.4 4 20 7.6 20 12 C 20 16.4 16.4 20 12 20 C 7.6 20 4 16.4 4 12 C 4 7.6 7.6 4 12 4 Z",
             "M 10.5 9.5 L 12.5 8 V 16",
         ],
         Tool::Blur => &CUBES,
-        Tool::Redact => &["M 4 7 H 20 V 17 H 4 Z", "M 6 10 H 18", "M 6 14 H 18"],
+        Tool::Redact => &[
+            "M 3 8 H 21 V 16 H 3 Z",
+            "M 7 16 L 11 8",
+            "M 12 16 L 16 8",
+            "M 17 16 L 20 10",
+        ],
     }
 }
 
 pub(crate) fn icon_data(b: Button) -> &'static [&'static str] {
     match b {
         Button::Draw => &[
-            "M 14 3 L 21 10 L 12 19 L 5 12 Z",
-            "M 5 12 L 3 21 L 12 19",
-            "M 7 14 L 10 17",
+            "M 3 19 C 6 14 8 22 11 17",
+            "M 13 15 L 20 8 L 17 5 L 10 12 L 9.5 15.5 Z",
         ],
         Button::Qr => &[
-            "M 3 3 H 9 V 9 H 3 Z",
-            "M 6 5 V 7",
-            "M 15 3 H 21 V 9 H 15 Z",
-            "M 18 5 V 7",
-            "M 3 15 H 9 V 21 H 3 Z",
-            "M 6 17 V 19",
-            "M 15 15 H 18 V 18 H 21 V 21 H 15 Z",
+            "M 3 3 H 10 V 10 H 3 Z",
+            "M 6 6 H 7 V 7 H 6 Z",
+            "M 14 3 H 21 V 10 H 14 Z",
+            "M 17 6 H 18 V 7 H 17 Z",
+            "M 3 14 H 10 V 21 H 3 Z",
+            "M 6 17 H 7 V 18 H 6 Z",
+            "M 14 14 H 16",
+            "M 19 14 H 21 V 16",
+            "M 17 17 H 18",
+            "M 14 18 V 21 H 17",
+            "M 20 19 V 21",
         ],
         Button::Copy => &[
             "M 10.5 8 H 17.5 Q 20 8 20 10.5 V 17.5 Q 20 20 17.5 20 H 10.5 Q 8 20 8 17.5 V 10.5 Q 8 8 10.5 8 Z",
@@ -163,22 +178,26 @@ pub(crate) fn icon_data(b: Button) -> &'static [&'static str] {
             "M 7 3 V 9 H 16 V 3",
             "M 7 21 V 14 H 17 V 21",
         ],
-        Button::Edit => &["M 4 20 L 8 19 L 19 8 L 16 5 L 5 16 L 4 20 Z"],
+        Button::Edit => &[
+            "M 11 4 H 6 Q 4 4 4 6 V 18 Q 4 20 6 20 H 18 Q 20 20 20 18 V 13",
+            "M 18 3 L 21 6 L 13 14 L 9.5 14.5 L 10 11 Z",
+        ],
         Button::Text => &[
             "M 4 8 V 5 H 7",
             "M 17 5 H 20 V 8",
             "M 20 16 V 19 H 17",
             "M 7 19 H 4 V 16",
-            "M 9 9 H 15",
-            "M 12 9 V 15",
+            "M 8 9 H 16",
+            "M 8 12 H 16",
+            "M 8 15 H 13",
         ],
         Button::Translate => &[
-            "M 4 6 H 13",
-            "M 8.5 4 V 6",
-            "M 6 6 C 6 10 9 13 12 14",
-            "M 11 6 C 11 9 9 12 5 14",
-            "M 13 20 L 17 11 L 21 20",
-            "M 14.5 17 H 19.5",
+            "M 3 5 H 11",
+            "M 7 3 V 5",
+            "M 9 5 Q 8.5 10 3.5 12.5",
+            "M 5 7.5 Q 7 11 11 12.5",
+            "M 13 21 L 17 11 L 21 21",
+            "M 14.5 17.5 H 19.5",
         ],
         Button::Pin => &[
             "M 15 3 L 21 9",
@@ -187,11 +206,19 @@ pub(crate) fn icon_data(b: Button) -> &'static [&'static str] {
         ],
         Button::Record => &["M 3 6 H 15 V 18 H 3 Z", "M 15 10 L 22 6 V 18 L 15 14"],
         Button::Scroll => &[
-            "M 7 3 H 17 Q 19 3 19 5 V 13 Q 19 15 17 15 H 7 Q 5 15 5 13 V 5 Q 5 3 7 3 Z",
-            "M 12 18 V 22",
-            "M 9 19 L 12 22 L 15 19",
+            "M 8 3 H 16 Q 18 3 18 5 V 19 Q 18 21 16 21 H 8 Q 6 21 6 19 V 5 Q 6 3 8 3 Z",
+            "M 12 7 V 17",
+            "M 9 14 L 12 17 L 15 14",
         ],
-        Button::Blur => &CUBES,
+        Button::Blur => &[
+            "M 12 4 C 16.4 4 20 7.6 20 12 C 20 16.4 16.4 20 12 20 Z",
+            "M 12 4 V 20",
+            "M 7.5 7.5 H 8.5",
+            "M 5 12 H 6",
+            "M 7.5 16.5 H 8.5",
+            "M 9.5 10 H 10",
+            "M 9.5 14 H 10",
+        ],
         Button::Cancel => &["M 6 6 L 18 18", "M 18 6 L 6 18"],
     }
 }

@@ -162,6 +162,7 @@ fn agent_for(proxy: Option<ureq::Proxy>, limit: Option<std::time::Duration>) -> 
     ureq::Agent::new_with_config(
         ureq::config::Config::builder()
             .proxy(proxy)
+            .timeout_recv_response(Some(std::time::Duration::from_secs(30)))
             .tls_config(
                 ureq::tls::TlsConfig::builder()
                     .provider(ureq::tls::TlsProvider::NativeTls)
@@ -171,6 +172,13 @@ fn agent_for(proxy: Option<ureq::Proxy>, limit: Option<std::time::Duration>) -> 
             .timeout_connect(Some(std::time::Duration::from_secs(20)))
             .build(),
     )
+}
+
+fn update_proxy(proxy: Option<&str>) -> Result<Option<ureq::Proxy>, String> {
+    Ok(proxy
+        .map(parse_proxy)
+        .transpose()?
+        .or_else(ureq::Proxy::try_from_env))
 }
 
 /// `socks5://`, `socks4://`, `http://` or `https://`, login and password allowed.
@@ -291,13 +299,44 @@ const RELEASES: &str = "https://api.github.com/repos/MeowKusTrue/Snapling/releas
 
 /// `tag` is a later version than `current`; both like `v1.2.3`.
 pub fn is_newer(tag: &str, current: &str) -> bool {
-    let parts = |v: &str| -> Vec<u32> {
-        v.trim_start_matches('v')
-            .split('.')
-            .map(|p| p.parse().unwrap_or(0))
-            .collect()
+    type Pre = Vec<(bool, u64, String)>;
+    let parts = |v: &str| -> (Vec<u32>, Option<Pre>) {
+        let v = v
+            .trim_start_matches('v')
+            .split('+')
+            .next()
+            .unwrap_or_default();
+        let (core, pre) = v.split_once('-').map_or((v, None), |(c, p)| (c, Some(p)));
+        let mut nums: Vec<u32> = core.split('.').map(|p| p.parse().unwrap_or(0)).collect();
+        nums.resize(nums.len().max(3), 0);
+        let pre = pre.map(|p| {
+            p.split('.')
+                .flat_map(|s| {
+                    let at = s.find(|c: char| c.is_ascii_digit()).unwrap_or(s.len());
+                    let (word, num) = s.split_at(at);
+                    let mut out = Vec::new();
+                    if !word.is_empty() {
+                        out.push((true, 0, word.to_string()));
+                    }
+                    if let Ok(n) = num.parse::<u64>() {
+                        out.push((false, n, String::new()));
+                    } else if !num.is_empty() {
+                        out.push((true, 0, num.to_string()));
+                    }
+                    out
+                })
+                .collect()
+        });
+        (nums, pre)
     };
-    parts(tag) > parts(current)
+    let ((a, pa), (b, pb)) = (parts(tag), parts(current));
+    a > b
+        || a == b
+            && match (pa, pb) {
+                (None, Some(_)) => true,
+                (Some(x), Some(y)) => x > y,
+                _ => false,
+            }
 }
 
 /// A published version.
@@ -342,30 +381,8 @@ pub fn latest_release() -> Result<Option<Release>, String> {
     latest_release_with_proxy(None)
 }
 
-// Explicit app proxy wins. Linux also respects the desktop's existing HTTP/SOCKS proxy.
-fn update_proxy(proxy: Option<&str>) -> Option<String> {
-    proxy.map(str::to_owned).or_else(|| {
-        if cfg!(target_os = "linux") {
-            [
-                "HTTPS_PROXY",
-                "https_proxy",
-                "HTTP_PROXY",
-                "http_proxy",
-                "ALL_PROXY",
-                "all_proxy",
-            ]
-            .iter()
-            .find_map(|key| std::env::var(key).ok().filter(|s| !s.is_empty()))
-        } else {
-            None
-        }
-    })
-}
-
 pub fn latest_release_with_proxy(proxy: Option<&str>) -> Result<Option<Release>, String> {
-    let proxy = update_proxy(proxy);
-    let proxy = proxy.as_deref();
-    let resp = agent_via(proxy.map(parse_proxy).transpose()?)
+    let resp = agent_via(update_proxy(proxy)?)
         .get(RELEASES)
         .header("User-Agent", "Snapling")
         .header("Accept", "application/vnd.github+json")
@@ -479,18 +496,14 @@ pub fn download_setup_with_proxy(
     if progress.cancelled() {
         return Err(t("Загрузка отменена").into());
     }
-    let proxy = update_proxy(proxy);
-    let proxy = proxy.as_deref();
-    if cfg!(target_os = "linux") {
-        let prefix = "https://github.com/MeowKusTrue/Snapling/releases/download/";
-        if !setup.0.starts_with(prefix) || !setup.1.starts_with(prefix) {
-            return Err(t("Обновление должно быть из официального выпуска Snapling").into());
-        }
+    let prefix = "https://github.com/MeowKusTrue/Snapling/releases/download/";
+    if !setup.0.starts_with(prefix) || !setup.1.starts_with(prefix) {
+        return Err(t("Обновление должно быть из официального выпуска Snapling").into());
     }
-    let mut sums = agent_via(proxy.map(parse_proxy).transpose()?)
+    let mut sums = agent_via(update_proxy(proxy)?)
         .get(&setup.1)
         .call()
-        .map_err(err)?;
+        .map_err(|e| tf("Не удалось получить контрольную сумму ({e})", &[("e", &e)]))?;
     let text = sums.body_mut().read_to_string().map_err(err)?;
     let want = text
         .split_whitespace()
@@ -498,7 +511,7 @@ pub fn download_setup_with_proxy(
         .unwrap_or_default()
         .to_lowercase();
     if want.len() != 64 || !want.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(t("нет контрольной суммы").into());
+        return Err(t("В выпуске нет верной контрольной суммы, обновление отменено").into());
     }
     std::fs::create_dir_all(dir).map_err(err)?;
     let name = if cfg!(target_os = "linux") {
@@ -510,9 +523,18 @@ pub fn download_setup_with_proxy(
     if progress.cancelled() {
         return Err(t("Загрузка отменена").into());
     }
-    let _ = std::fs::remove_file(&dest);
-    fetch_file(&setup.0, &dest, &want, proxy, progress)?;
+    if dest.is_file() && std::fs::remove_file(&dest).is_err() && file_sha256(&dest)? != want {
+        return Err(t("Старый файл обновления не удалось заменить").into());
+    }
+    fetch_file_with(&setup.0, &dest, &want, proxy, progress, true)?;
     Ok(dest)
+}
+
+fn file_sha256(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    std::io::copy(&mut std::fs::File::open(path).map_err(err)?, &mut hash).map_err(err)?;
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Fetches the model files from Hugging Face, checking each against its pinned SHA-256.
@@ -545,6 +567,17 @@ pub(crate) fn fetch_file(
     proxy: Option<&str>,
     progress: &Progress,
 ) -> Result<(), String> {
+    fetch_file_with(url, dest, want, proxy, progress, false)
+}
+
+fn fetch_file_with(
+    url: &str,
+    dest: &Path,
+    want: &str,
+    proxy: Option<&str>,
+    progress: &Progress,
+    system_proxy: bool,
+) -> Result<(), String> {
     use sha2::{Digest, Sha256};
     use std::io::{Read, Write};
     if dest.is_file() {
@@ -554,34 +587,68 @@ pub(crate) fn fetch_file(
     let file = dest
         .file_name()
         .map_or_else(String::new, |f| f.to_string_lossy().to_string());
-    let part = dest.with_extension("part");
+    let part = dest.with_extension(format!("{}.part", std::process::id()));
     let fetch = || -> Result<(), String> {
-        let via = proxy.map(parse_proxy).transpose()?;
+        let via = if system_proxy {
+            update_proxy(proxy)?
+        } else {
+            proxy.map(parse_proxy).transpose()?
+        };
         let resp = agent_for(via, None)
             .get(url)
+            .config()
+            .timeout_recv_body(Some(std::time::Duration::from_secs(30 * 60)))
+            .build()
             .call()
             .map_err(|e| format!("{file}: {e}"))?;
         progress.begin(resp.body().content_length().unwrap_or(0));
         let mut body = resp.into_body().into_reader();
         let mut out = std::fs::File::create(&part).map_err(err)?;
         let mut hash = Sha256::new();
-        let mut buf = vec![0u8; 1 << 16];
+        let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<Vec<u8>>>(4);
+        std::thread::spawn(move || {
+            let mut buf = vec![0u8; 1 << 16];
+            loop {
+                let read = match body.read(&mut buf) {
+                    Ok(0) => return,
+                    Ok(n) => Ok(buf[..n].to_vec()),
+                    Err(e) => Err(e),
+                };
+                let failed = read.is_err();
+                if tx.send(read).is_err() || failed {
+                    return;
+                }
+            }
+        });
+        let mut last = std::time::Instant::now();
         loop {
             if progress.cancelled() {
                 return Err(t("Загрузка отменена").into());
             }
-            let n = body.read(&mut buf).map_err(|e| format!("{file}: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            hash.update(&buf[..n]);
-            out.write_all(&buf[..n]).map_err(err)?;
-            progress.got(n);
+            let chunk = match rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                Ok(chunk) => chunk.map_err(|e| format!("{file}: {e}"))?,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    if last.elapsed().as_secs() < 30 =>
+                {
+                    continue;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(tf(
+                        "{file}: сервер не отвечает 30 секунд",
+                        &[("file", &file)],
+                    ));
+                }
+                Err(_) => break,
+            };
+            last = std::time::Instant::now();
+            hash.update(&chunk);
+            out.write_all(&chunk).map_err(err)?;
+            progress.got(chunk.len());
         }
         let got: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
         if got != want {
             return Err(tf(
-                "{file}: контрольная сумма не совпала, файл отброшен",
+                "{file}: файл повреждён при загрузке (контрольная сумма не совпала), попробуй ещё раз",
                 &[("file", &file)],
             ));
         }
@@ -854,6 +921,13 @@ mod tests {
         assert!(is_newer("0.0.10", "0.0.9"));
         assert!(!is_newer("v0.0.1", "0.0.1"));
         assert!(!is_newer("v0.0.1", "0.1.0"));
+        assert!(is_newer("1.2.0", "1.2.0-rc1"));
+        assert!(!is_newer("1.2.0-rc1", "1.2.0"));
+        assert!(is_newer("1.2.0-rc2", "1.2.0-rc1"));
+        assert!(is_newer("1.2.0-rc.10", "1.2.0-rc.2"));
+        assert!(is_newer("1.2.0-rc10", "1.2.0-rc2"));
+        assert!(!is_newer("1.2", "1.2.0"));
+        assert!(is_newer("1.2.1", "1.2"));
     }
 
     #[test]

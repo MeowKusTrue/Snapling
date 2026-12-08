@@ -59,7 +59,7 @@ pub fn run(file: &Path, copy: fn(&str) -> Result<(), String>, warn: fn(&str)) {
         Err(e) => return warn(&e),
     };
     let opts = eframe::NativeOptions {
-        viewport: ui::viewport(t("Snapling — QR-код"), [480.0, 400.0], [360.0, 280.0])
+        viewport: ui::viewport_saved("qr", t("Snapling — QR-код"), [480.0, 400.0], [360.0, 280.0])
             .with_active(true)
             .with_always_on_top(),
         ..Default::default()
@@ -95,15 +95,20 @@ impl eframe::App for Results {
             self.raised = true;
         }
         ui::preview(&ctx);
+        ui::remember_window(&ctx, "qr");
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         ui::frame_edges(&ctx);
         egui::CentralPanel::default().show(ui, |ui| {
             ui.horizontal(|ui| {
-                let r = ui.heading(t("QR-код"));
-                ui::drag_area(ui, r.rect);
-                if ui.button(t("Закрыть")).clicked() {
+                let top = egui::Rect::from_min_size(
+                    ui.max_rect().min,
+                    egui::vec2(ui.available_width(), ui::BTN_S),
+                );
+                ui::drag_area(ui, top);
+                ui::heading(ui, t("QR-код"), ui::TEXT_L);
+                if ui::tone(ui, t("Закрыть"), None, ui::BTN_S).clicked() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
@@ -119,7 +124,8 @@ impl eframe::App for Results {
                                 egui::TextEdit::multiline(&mut shown).desired_width(f32::INFINITY),
                             );
                             ui.horizontal(|ui| {
-                                if ui.button(t("Копировать текст")).clicked() {
+                                if ui::tone(ui, t("Копировать текст"), None, ui::BTN_S).clicked()
+                                {
                                     self.status = match (self.copy)(text) {
                                         Ok(()) => t("Скопировано").into(),
                                         Err(e) => tf("Не удалось скопировать: {e}", &[("e", &e)]),

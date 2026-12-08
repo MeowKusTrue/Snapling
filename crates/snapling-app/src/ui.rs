@@ -19,6 +19,29 @@ const SWITCH_ON: Color32 = Color32::from_rgb(0x2F, 0x63, 0xF0);
 const CLOSE_HOVER: Color32 = Color32::from_rgb(0xC4, 0x2B, 0x1C);
 pub const RESIZE_EDGE: f32 = 6.0;
 
+pub const BTN_S: f32 = 32.0;
+pub const BTN_L: f32 = 40.0;
+pub const TEXT_XS: f32 = 12.0;
+pub const TEXT_S: f32 = 14.0;
+pub const TEXT_M: f32 = 16.0;
+pub const TEXT_L: f32 = 20.0;
+pub const TEXT_XL: f32 = 24.0;
+
+fn btn_h(h: f32) -> f32 {
+    if h >= 36.0 { BTN_L } else { BTN_S }
+}
+
+pub fn focus_ring(ui: &Ui, r: &Response, rect: Rect, radius: f32) {
+    if r.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(1.0),
+            radius,
+            Stroke::new(2.0, ACCENT_HOVER),
+            StrokeKind::Outside,
+        );
+    }
+}
+
 /// Colors of one theme.
 #[derive(Clone, Copy)]
 pub struct Pal {
@@ -231,9 +254,9 @@ pub fn init(cc: &eframe::CreationContext<'_>) {
         s.spacing.item_spacing = vec2(8.0, 8.0);
         s.interaction.selectable_labels = false;
         for (t, size) in [
-            (egui::TextStyle::Body, 14.0),
-            (egui::TextStyle::Button, 14.0),
-            (egui::TextStyle::Small, 12.5),
+            (egui::TextStyle::Body, TEXT_S),
+            (egui::TextStyle::Button, TEXT_S),
+            (egui::TextStyle::Small, TEXT_XS),
         ] {
             if let Some(f) = s.text_styles.get_mut(&t) {
                 f.size = size;
@@ -324,6 +347,117 @@ pub fn viewport(title: &str, size: [f32; 2], min: [f32; 2]) -> ViewportBuilder {
             width: 64,
             height: 64,
         })
+}
+
+fn state_path() -> std::path::PathBuf {
+    crate::app_dir(if cfg!(windows) {
+        "LOCALAPPDATA"
+    } else {
+        "STATE"
+    })
+    .join("windows.txt")
+}
+
+/// Numbers saved under `key` in `windows.txt`, one `key n n n` line each.
+pub fn state_get(key: &str) -> Vec<f32> {
+    let text = std::fs::read_to_string(state_path()).unwrap_or_default();
+    text.lines()
+        .find_map(|l| l.strip_prefix(key)?.strip_prefix(' '))
+        .map(|v| {
+            v.split(' ')
+                .filter_map(|n| n.parse::<f32>().ok())
+                .filter(|n| n.is_finite())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(windows)]
+fn on_screen(x: f32, y: f32, ppp: f32) -> bool {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint};
+    let pt = POINT {
+        x: (x * ppp) as i32,
+        y: (y * ppp) as i32,
+    };
+    !unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONULL) }.is_invalid()
+}
+
+#[cfg(not(windows))]
+fn on_screen(_: f32, _: f32, _: f32) -> bool {
+    false
+}
+
+pub fn state_set(key: &str, values: &[f32]) {
+    let path = state_path();
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut out: String = old
+        .lines()
+        .filter(|l| !l.starts_with(&format!("{key} ")))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let nums: Vec<String> = values.iter().map(|v| v.to_string()).collect();
+    out.push_str(&format!("{key} {}\n", nums.join(" ")));
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = path.with_file_name(format!("windows.txt.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, out).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Like `viewport`, with the size and position the window had when it was last closed.
+pub fn viewport_saved(key: &str, title: &str, size: [f32; 2], min: [f32; 2]) -> ViewportBuilder {
+    let v = state_get(key);
+    let mut b = viewport(title, size, min);
+    if let [w, h, rest @ ..] = v.as_slice()
+        && (min[0]..=16384.0).contains(w)
+        && (min[1]..=16384.0).contains(h)
+    {
+        b = b.with_inner_size([*w, *h]);
+        if let [x, y, ppp] = rest
+            && *ppp > 0.0
+            && on_screen(*x, *y, *ppp)
+        {
+            b = b.with_position([*x, *y]);
+        }
+    }
+    b
+}
+
+/// Saves the window rectangle under `key` once it changes and no button is held.
+pub fn remember_window(ctx: &egui::Context, key: &str) {
+    let (inner, outer, ppp, held) = ctx.input(|i| {
+        let v = i.viewport();
+        (
+            v.inner_rect,
+            v.outer_rect,
+            v.native_pixels_per_point.unwrap_or(1.0),
+            i.pointer.any_down() || v.maximized == Some(true) || v.minimized == Some(true),
+        )
+    });
+    let (Some(inner), Some(outer)) = (inner, outer) else {
+        return;
+    };
+    let now = [
+        inner.width().round(),
+        inner.height().round(),
+        outer.min.x.round(),
+        outer.min.y.round(),
+        ppp,
+    ];
+    if held || now.iter().any(|n| !n.is_finite()) || now[0] > 16384.0 || now[1] > 16384.0 {
+        return;
+    }
+    let id = Id::new(("window-state", key));
+    let last = ctx.data(|d| d.get_temp::<[f32; 5]>(id));
+    if last != Some(now) {
+        ctx.data_mut(|d| d.insert_temp(id, now));
+        if last.is_some() {
+            state_set(key, &now);
+        }
+    }
 }
 
 /// A result requested by the user is raised once; completed background work never steals focus.
@@ -482,7 +616,7 @@ pub fn title_bar(ui: &mut Ui, title: &str) {
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.add_space(16.0);
                 draw_logo(ui, 16.0);
-                ui.label(RichText::new(title).size(13.0).color(p.soft));
+                ui.label(RichText::new(title).size(TEXT_S).color(p.soft));
                 ui.with_layout(Layout::right_to_left(Align::Center), caption_buttons);
             });
         });
@@ -505,7 +639,8 @@ pub fn tone(ui: &mut Ui, text: &str, width: Option<f32>, height: f32) -> Respons
 
 fn filled(ui: &mut Ui, text: &str, width: Option<f32>, height: f32, main: bool) -> Response {
     let p = pal(ui.ctx());
-    let font = semi(if height < 36.0 { 13.0 } else { 14.0 });
+    let height = btn_h(height);
+    let font = semi(TEXT_S);
     let color = if main { Color32::WHITE } else { p.tone_text };
     let galley = ui.painter().layout_no_wrap(text.into(), font, color);
     let w = width.unwrap_or(galley.size().x + 28.0);
@@ -527,23 +662,26 @@ fn filled(ui: &mut Ui, text: &str, width: Option<f32>, height: f32, main: bool) 
     let tint = if on { color } else { color.gamma_multiply(0.5) };
     ui.painter()
         .galley(rect.center() - galley.size() / 2.0, galley, tint);
+    focus_ring(ui, &r, rect, 10.0);
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, on, text));
     r
 }
 
-/// Text button with no fill until hovered.
 /// Quiet button of a given width.
 pub fn ghost_text_w(ui: &mut Ui, text: &str, width: f32, height: f32) -> Response {
     let p = pal(ui.ctx());
-    let (rect, r) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    let (rect, r) = ui.allocate_exact_size(vec2(width, btn_h(height)), Sense::click());
     ui.painter()
         .rect_filled(rect, 10.0, if r.hovered() { p.line } else { p.ghost });
     ui.painter().text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
         text,
-        FontId::proportional(13.5),
+        FontId::proportional(TEXT_S),
         p.text,
     );
+    focus_ring(ui, &r, rect, 10.0);
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text));
     r
 }
 
@@ -551,13 +689,15 @@ pub fn ghost_text(ui: &mut Ui, text: &str, height: f32) -> Response {
     let p = pal(ui.ctx());
     let g = ui
         .painter()
-        .layout_no_wrap(text.into(), FontId::proportional(14.0), p.text);
-    let (rect, r) = ui.allocate_exact_size(vec2(g.size().x + 28.0, height), Sense::click());
+        .layout_no_wrap(text.into(), FontId::proportional(TEXT_S), p.text);
+    let (rect, r) = ui.allocate_exact_size(vec2(g.size().x + 28.0, btn_h(height)), Sense::click());
     if r.hovered() {
         ui.painter().rect_filled(rect, 10.0, p.ghost);
     }
     ui.painter()
         .galley(rect.center() - g.size() / 2.0, g, p.text);
+    focus_ring(ui, &r, rect, 10.0);
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text));
     r
 }
 
@@ -568,7 +708,7 @@ pub fn rail_button(ui: &mut Ui, glyph: &str, on: bool, enabled: bool, tip: &str)
     } else {
         Sense::hover()
     };
-    let (rect, r) = ui.allocate_exact_size(Vec2::splat(40.0), sense);
+    let (rect, r) = ui.allocate_exact_size(Vec2::splat(BTN_L), sense);
     let p = pal(ui.ctx());
     if on {
         ui.painter().rect_filled(rect, 11.0, ACCENT);
@@ -584,15 +724,17 @@ pub fn rail_button(ui: &mut Ui, glyph: &str, on: bool, enabled: bool, tip: &str)
         rect.center(),
         egui::Align2::CENTER_CENTER,
         glyph,
-        icon_font(19.0),
+        icon_font(TEXT_L),
         color,
     );
+    focus_ring(ui, &r, rect, 11.0);
+    r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, on, tip));
     r.on_hover_text(tip)
 }
 
 /// Quiet round-cornered icon button.
 pub fn ghost_icon(ui: &mut Ui, glyph: &str, size: f32, tip: &str) -> Response {
-    let (rect, r) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    let (rect, r) = ui.allocate_exact_size(Vec2::splat(btn_h(size)), Sense::click());
     let p = pal(ui.ctx());
     if r.hovered() {
         ui.painter().rect_filled(rect, 10.0, p.ghost);
@@ -601,9 +743,11 @@ pub fn ghost_icon(ui: &mut Ui, glyph: &str, size: f32, tip: &str) -> Response {
         rect.center(),
         egui::Align2::CENTER_CENTER,
         glyph,
-        icon_font(16.0),
+        icon_font(TEXT_M),
         p.muted,
     );
+    focus_ring(ui, &r, rect, 10.0);
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
     r.on_hover_text(tip)
 }
 
@@ -624,6 +768,9 @@ pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
     ui.painter()
         .circle_filled(c + vec2(0.0, 1.0), 10.0, Color32::from_black_alpha(70));
     ui.painter().circle_filled(c, 10.0, Color32::WHITE);
+    focus_ring(ui, &r, rect, 13.0);
+    let on = *on;
+    r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, ""));
     r
 }
 
@@ -641,14 +788,15 @@ pub fn segmented_w(
     width: Option<f32>,
 ) -> Option<usize> {
     let p = pal(ui.ctx());
+    let height = btn_h(height);
     let galleys: Vec<_> = items
         .iter()
         .enumerate()
         .map(|(i, item)| {
             let (font, color) = if i == selected {
-                (semi(13.0), p.text)
+                (semi(TEXT_S), p.text)
             } else {
-                (FontId::proportional(13.0), p.muted)
+                (FontId::proportional(TEXT_S), p.muted)
             };
             ui.painter().layout_no_wrap(item.to_string(), font, color)
         })
@@ -673,6 +821,10 @@ pub fn segmented_w(
         let color = if i == selected { p.text } else { p.muted };
         ui.painter()
             .galley(cell.center() - g.size() / 2.0, g, color);
+        focus_ring(ui, &r, cell, 8.0);
+        r.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, i == selected, items[i])
+        });
         if r.clicked() && i != selected {
             picked = Some(i);
         }
@@ -703,7 +855,6 @@ pub fn row(ui: &mut Ui, title: &str, hint: &str, add: impl FnOnce(&mut Ui)) {
         .show(ui, |ui| {
             let height = if hint.is_empty() { 34.0 } else { 40.0 };
             let size = vec2(ui.available_width(), height);
-            // Controls first: the text gets what is left and is cut short, not pushed out.
             ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
                 add(ui);
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -713,7 +864,7 @@ pub fn row(ui: &mut Ui, title: &str, hint: &str, add: impl FnOnce(&mut Ui)) {
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
                             short(ui, RichText::new(title));
-                            short(ui, RichText::new(hint).size(12.5).color(p.muted));
+                            wrapped(ui, RichText::new(hint).size(TEXT_XS).color(p.muted));
                         });
                     }
                 });
@@ -724,6 +875,11 @@ pub fn row(ui: &mut Ui, title: &str, hint: &str, add: impl FnOnce(&mut Ui)) {
 /// One line of text, cut with an ellipsis when it does not fit.
 pub fn short(ui: &mut Ui, text: RichText) -> Response {
     ui.add(egui::Label::new(text).truncate())
+}
+
+/// Text that wraps onto more lines instead of being cut.
+pub fn wrapped(ui: &mut Ui, text: RichText) -> Response {
+    ui.add(egui::Label::new(text).wrap())
 }
 
 /// Hairline between rows, indented like the design.
@@ -746,14 +902,14 @@ pub fn caption(ui: &mut Ui, text: &str) {
     let p = pal(ui.ctx());
     ui.horizontal(|ui| {
         ui.add_space(4.0);
-        ui.label(RichText::new(text).size(13.0).color(p.muted));
+        ui.label(RichText::new(text).size(TEXT_XS).color(p.muted));
     });
 }
 
 /// Round icon button that comes alive under the pointer: it turns by `turn` radians and grows
 /// by `grow` points.
 pub fn live_icon(ui: &mut Ui, glyph: &str, tip: &str, turn: f32, grow: f32) -> Response {
-    let (rect, r) = ui.allocate_exact_size(vec2(38.0, 38.0), Sense::click());
+    let (rect, r) = ui.allocate_exact_size(vec2(BTN_L, BTN_L), Sense::click());
     let p = pal(ui.ctx());
     let t = ui
         .ctx()
@@ -783,7 +939,10 @@ pub fn download_bar(ui: &mut Ui, progress: &snapling_translate::Progress) {
                 .fill(ACCENT),
         );
     }
-    short(ui, RichText::new(progress.text()).size(12.5).color(p.muted));
+    short(
+        ui,
+        RichText::new(progress.text()).size(TEXT_XS).color(p.muted),
+    );
     ui.ctx()
         .request_repaint_after(std::time::Duration::from_millis(200));
 }

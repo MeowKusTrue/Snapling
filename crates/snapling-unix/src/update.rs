@@ -62,9 +62,10 @@ impl UpdateLock {
     fn acquire() -> Result<Self, String> {
         let path = socket_dir()?.join("update.lock");
         if path.exists() {
-            let owner = fs::read_to_string(&path).map_err(error)?;
-            let pid = owner.trim().parse::<u32>().map_err(error)?;
-            if Path::new("/proc").join(pid.to_string()).exists() {
+            let pid = fs::read_to_string(&path)
+                .ok()
+                .and_then(|owner| owner.trim().parse::<u32>().ok());
+            if pid.is_some_and(|pid| Path::new("/proc").join(pid.to_string()).exists()) {
                 return Err("Обновление Snapling уже выполняется".into());
             }
             fs::remove_file(&path).map_err(error)?;

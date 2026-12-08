@@ -36,10 +36,10 @@ fn render(hwnd: HWND) {
 }
 
 /// Shows `seconds`, then sends this thread the hotkey `id`. A running count stays as it is.
-pub fn start(seconds: u32, id: i32) {
+pub fn start(seconds: u32, id: i32) -> bool {
     let hwnd = HWND_COUNT.get();
     if hwnd.is_invalid() || LEFT.get() > 0 {
-        return;
+        return false;
     }
     let (_, work, scale) = under_cursor();
     let side = (COUNT_SIZE * scale).ceil() as i32;
@@ -56,6 +56,7 @@ pub fn start(seconds: u32, id: i32) {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetTimer(Some(hwnd), 1, 1000, None);
     }
+    true
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {

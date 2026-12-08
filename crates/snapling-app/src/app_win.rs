@@ -1,6 +1,7 @@
 use crate::app_dir;
 use snapling_core::config::{
-    Action, Config, Engine, Format, Record as RecordCfg, Save, SoundCfg, Theme, TrayIcon,
+    Action, Config, Engine, Format, Record as RecordCfg, RecordFormat, ReplayCfg, Save, Scale,
+    SoundCfg, Theme, TrayIcon,
 };
 use snapling_core::hotkey::{self, Hotkey};
 use snapling_core::i18n::{t, tf};
@@ -11,6 +12,7 @@ use snapling_scene::{MenuIcon, MenuRow, ToastAction};
 use snapling_win::overlay::Outcome;
 use snapling_win::rec_ui::Ask;
 use snapling_win::record::Recording;
+use snapling_win::replay::{Replay, Results};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -28,6 +30,7 @@ const CONFIG_POLL_MS: u32 = 400;
 
 /// Result of a long shot, from its thread.
 type LongDone = (Result<snapling_win::Image, String>, String);
+static LONG_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LONG_SHOT: Mutex<Option<LongDone>> = Mutex::new(None);
 
 thread_local! {
@@ -81,9 +84,15 @@ thread_local! {
     /// `[record]`.
     static RECORD: Cell<RecordCfg> = Cell::new(RecordCfg::default());
     /// Area and app of a recording waiting for its countdown.
-    static WAITING: RefCell<Option<(Rect, String)>> = const { RefCell::new(None) };
+    static WAITING: RefCell<Option<(Rect, String, Instant)>> = const { RefCell::new(None) };
     /// The running recording and the app it started in.
     static RECORDING: RefCell<Option<(Recording, String)>> = const { RefCell::new(None) };
+    /// The running screen replay.
+    static REPLAY: RefCell<Option<Replay>> = const { RefCell::new(None) };
+    /// Save results of the replay, kept across its restarts.
+    static REPLAY_RESULTS: Results = Results::default();
+    /// What the replay was started with; a change restarts it.
+    static REPLAY_KEY: Cell<Option<ReplayKey>> = const { Cell::new(None) };
     /// `[capture] delay`.
     static DELAY: Cell<u32> = const { Cell::new(3) };
     /// `[ocr] panel`.
@@ -91,6 +100,8 @@ thread_local! {
     /// What the last warning listed: the same problems are not shown again on every reload.
     static REPORTED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
+
+type ReplayKey = (bool, u8, bool, Scale, u32, ReplayCfg);
 
 fn play(s: Sound) {
     let Some((cfg, wavs)) = SOUND.lock().ok().and_then(|g| g.clone()) else {
@@ -196,27 +207,111 @@ fn init_log() {
     std::panic::set_hook(Box::new(|p| error!("panic: {p}")));
 }
 
-fn menu_rows(cfg: &Config) -> Vec<MenuRow> {
+fn is_recording() -> bool {
+    RECORDING.with(|r| r.borrow().is_some())
+}
+
+fn menu_rows(cfg: &Config, recording: bool, open: bool) -> Vec<MenuRow> {
     let act = |i, a: Action| {
         let keys = cfg.hotkeys.combo(a).trim().replace("PrintScreen", "PrtScn");
-        MenuRow::Item(i, a.title().to_string(), keys)
+        let title = if recording && a == Action::Record {
+            t("Остановить запись")
+        } else {
+            a.title()
+        };
+        MenuRow::Item(i, title.to_string(), keys)
     };
     let item = |i, s: &str| MenuRow::Item(i, s.to_string(), String::new());
-    vec![
+    let r = cfg.record;
+    let opt = |c, s: &str, on| MenuRow::Opt(c, s.to_string(), on);
+    let quality = [t("Низкое"), t("Среднее"), t("Высокое")][usize::from(r.quality.min(2))];
+    if open {
+        return vec![
+            MenuRow::Item(
+                MenuIcon::RecordOpts,
+                t("Параметры записи").to_string(),
+                "‹".to_string(),
+            ),
+            MenuRow::Line,
+            opt(0, "GIF", r.format == RecordFormat::Gif),
+            opt(1, "MP4", r.format == RecordFormat::Mp4),
+            opt(2, "15 fps", r.fps == 15),
+            opt(3, "30 fps", r.fps == 30),
+            opt(4, "60 fps", r.fps == 60),
+            opt(5, &format!("{}: {quality}", t("Качество")), false),
+            opt(8, t("Системный звук"), r.system_audio),
+            opt(9, t("Микрофон"), r.mic),
+            opt(10, t("Все настройки записи…"), false),
+        ];
+    }
+    let mut rows = vec![
         act(MenuIcon::Region, Action::CaptureRegion),
+        act(MenuIcon::Window, Action::CaptureWindow),
         act(MenuIcon::Screen, Action::CaptureScreen),
         act(MenuIcon::Repeat, Action::RepeatRegion),
         act(MenuIcon::Delay, Action::DelayedRegion),
         act(MenuIcon::Record, Action::Record),
+    ];
+    if recording {
+        rows.push(item(MenuIcon::CancelRecord, t("Отменить запись")));
+    }
+    rows.push(MenuRow::Item(
+        MenuIcon::RecordOpts,
+        t("Параметры записи").to_string(),
+        "›".to_string(),
+    ));
+    let replay = replay_running();
+    rows.push(opt(
+        11,
+        &tf("Повтор экрана: {s} с", &[("s", &cfg.replay.seconds)]),
+        replay,
+    ));
+    if replay {
+        rows.push(act(MenuIcon::Opt(12), Action::SaveReplay));
+    }
+    rows.extend([
         act(MenuIcon::Scroll, Action::LongShot),
         act(MenuIcon::Text, Action::RecognizeText),
+        act(MenuIcon::Translate, Action::TranslateText),
         MenuRow::Line,
         item(MenuIcon::History, t("Галерея")),
         item(MenuIcon::Folder, t("Папка снимков")),
         item(MenuIcon::Settings, t("Настройки")),
         MenuRow::Line,
         item(MenuIcon::Quit, t("Выход")),
-    ]
+    ]);
+    rows
+}
+
+/// Writes one option of the tray's recording group; `cfg` follows at once.
+fn set_record_option(cfg: &mut Config, code: u8) {
+    let path = crate::ui::config_path();
+    let r = cfg.record;
+    let res = match code {
+        0 => Config::update(&path, "record", "format", "gif"),
+        1 => Config::update(&path, "record", "format", "mp4"),
+        2 => Config::update(&path, "record", "fps", 15i64),
+        3 => Config::update(&path, "record", "fps", 30i64),
+        4 => Config::update(&path, "record", "fps", 60i64),
+        5 => Config::update(
+            &path,
+            "record",
+            "quality",
+            i64::from((r.quality.min(2) + 1) % 3),
+        ),
+        8 => Config::update(&path, "record", "system_audio", !r.system_audio),
+        9 => Config::update(&path, "record", "mic", !r.mic),
+        _ => return,
+    };
+    match res {
+        Ok(()) => {
+            if let Ok(new) = Config::load_or_create(&path) {
+                cfg.record = new.record;
+                RECORD.set(cfg.record);
+            }
+        }
+        Err(e) => warn!("config: {e}"),
+    }
 }
 
 fn menu_light(cfg: &Config) -> bool {
@@ -236,10 +331,21 @@ fn tray_white(mode: TrayIcon) -> bool {
     }
 }
 
-fn tray_icon(white: bool) -> Icon {
+fn tray_icon(white: bool, dot: bool) -> Icon {
     const N: u32 = 32;
     let frame = if white { [0xFF; 3] } else { [0x1A; 3] };
-    let rgba = crate::icon::frame_spark(N, frame, [0xFF, 0x8A, 0x1F]);
+    let mut rgba = crate::icon::frame_spark(N, frame, [0xFF, 0x8A, 0x1F]);
+    if dot {
+        for y in 0..N {
+            for x in 0..N {
+                let (dx, dy) = (x as i32 - 24, y as i32 - 24);
+                if dx * dx + dy * dy <= 49 {
+                    let at = ((y * N + x) * 4) as usize;
+                    rgba[at..at + 4].copy_from_slice(&[0xE5, 0x39, 0x35, 0xFF]);
+                }
+            }
+        }
+    }
     Icon::from_rgba(rgba, N, N).expect("valid icon")
 }
 
@@ -333,7 +439,7 @@ fn deliver(
     let auto_save = SAVE.with(|s| s.borrow().as_ref().is_some_and(|(_, c)| c.auto_save));
     let saved = Saved::default();
     if TOAST.get() && !EDITOR_ON_CAPTURE.get() && !snapling_win::fullscreen_game() {
-        notify(&img, &app, copied, auto_save.then(|| saved.clone()));
+        notify(&img, &app, copied, auto_save.then(|| saved.clone()), "");
     }
     match (auto_save, EDITOR_ON_CAPTURE.get()) {
         (true, true) => {
@@ -352,17 +458,21 @@ fn deliver(
 
 /// Notification with the shot; its buttons get the image, so nothing stays behind after it.
 /// `saved`: the file the shot is being written to.
-fn notify(img: &snapling_win::Image, app: &str, copied: bool, saved: Option<Saved>) {
+fn notify(img: &snapling_win::Image, app: &str, copied: bool, saved: Option<Saved>, note: &str) {
     let shot = snapling_win::Image {
         bgra: img.bgra.clone(),
         ..*img
     };
-    let title = if copied {
+    let title = if !note.is_empty() {
+        t("Проблема со звуком записи")
+    } else if copied {
         t("Снимок скопирован")
     } else {
         t("Снимок готов")
     };
-    let sub = if app.is_empty() {
+    let sub = if !note.is_empty() {
+        note.to_string()
+    } else if app.is_empty() {
         format!("{} × {}", img.width, img.height)
     } else {
         format!("{app} · {} × {}", img.width, img.height)
@@ -591,11 +701,9 @@ pub fn editor_hooks() -> crate::editor::Hooks {
                 "jpg" | "jpeg" => Format::Jpeg,
                 _ => Format::Png,
             };
-            let dir = path.parent().unwrap_or(Path::new("."));
-            let file = Path::new(path.file_name().unwrap_or_default());
-            let saved = storage::save_bgra(bgra, w, h, dir, file, format, cfg.jpeg_quality)?;
-            remember_edit(&saved, w, h, app);
-            Ok(Some(saved))
+            storage::write_bgra(bgra, w, h, &path, format, cfg.jpeg_quality)?;
+            remember_edit(&path, w, h, app);
+            Ok(Some(path))
         },
         text: |bgra, width, height| {
             if let Ok(cfg) = Config::load_or_create(&crate::ui::config_path()) {
@@ -667,6 +775,24 @@ pub fn settings_hooks() -> crate::settings::Hooks {
             snapling_win::play_wav(Box::leak(sound::load(cfg, s)?.into_boxed_slice()));
             Ok(())
         },
+        monitors: || {
+            snapling_win::monitor_list()
+                .into_iter()
+                .map(|m| {
+                    let (w, h) = (m.rect.right - m.rect.left, m.rect.bottom - m.rect.top);
+                    let label = snapling_core::i18n::tf(
+                        "{name} — {w}×{h}, {hz} Гц",
+                        &[("name", &m.name), ("w", &w), ("h", &h), ("hz", &m.hz)],
+                    );
+                    crate::settings::MonitorOpt {
+                        n: m.n,
+                        label,
+                        size: (w as u32, h as u32),
+                        primary: m.primary,
+                    }
+                })
+                .collect()
+        },
     }
 }
 
@@ -690,8 +816,7 @@ pub fn history_hooks() -> crate::history_ui::Hooks {
         copy_text: snapling_win::copy_text,
         copy_file: snapling_win::copy_file,
         edit: |path, app| {
-            let saved = snapling_core::project::path_for(path);
-            if saved.exists() {
+            if let Some(saved) = snapling_core::project::find(path) {
                 let exe = std::env::current_exe().map_err(|e| e.to_string())?;
                 let started = std::process::Command::new(exe)
                     .arg("--edit")
@@ -849,7 +974,19 @@ fn record_path(app: &str, extension: &str) -> Result<PathBuf, String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    Ok(storage::unique(path.with_extension(extension)))
+    let wanted = storage::with_ext(&path, extension);
+    loop {
+        let p = storage::unique(wanted.clone());
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&p)
+        {
+            Ok(_) => return Ok(p),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("{}: {e}", p.display())),
+        }
+    }
 }
 
 fn area_of(img: &snapling_win::Image) -> Rect {
@@ -866,13 +1003,23 @@ const RECORD_GO: i32 = 90;
 
 /// Starts now or after the countdown of the settings.
 fn start_recording(img: snapling_win::Image, app: String) {
+    start_area(area_of(&img), app);
+}
+
+fn start_area(area: Rect, app: String) {
+    if recording_busy() {
+        return play(Sound::Error);
+    }
     snapling_win::toast::close();
     let wait = RECORD.get().countdown;
     if wait == 0 {
-        return begin_recording(area_of(&img), app);
+        return begin_recording(area, app);
     }
-    WAITING.with(|w| *w.borrow_mut() = Some((area_of(&img), app)));
-    snapling_win::countdown::start(wait, RECORD_GO);
+    WAITING.with(|w| *w.borrow_mut() = Some((area, app, Instant::now())));
+    if !snapling_win::countdown::start(wait, RECORD_GO) {
+        WAITING.with(|w| *w.borrow_mut() = None);
+        play(Sound::Error);
+    }
 }
 
 /// Keeps what the overlay panels changed for the next time.
@@ -904,7 +1051,172 @@ fn save_prefs(p: snapling_win::overlay::Prefs) {
     let _ = cfg.draw.store(&path, p.style);
 }
 
+fn replay_running() -> bool {
+    REPLAY.with(|r| r.borrow().is_some())
+}
+
+fn save_replay() {
+    let started = REPLAY.with(|r| {
+        r.borrow()
+            .as_ref()
+            .map(|run| match record_path("replay", "mp4") {
+                Ok(path) => {
+                    run.save(path);
+                    true
+                }
+                Err(e) => {
+                    snapling_win::warn(&e);
+                    false
+                }
+            })
+    });
+    match started {
+        Some(true) => play(Sound::Capture),
+        Some(false) => {}
+        None => play(Sound::Error),
+    }
+}
+
+fn notify_replay(title: &str, sub: &str, file: Option<PathBuf>) {
+    if snapling_win::fullscreen_game() {
+        return;
+    }
+    let shot = snapling_win::Image {
+        x: 0,
+        y: 0,
+        width: 16,
+        height: 9,
+        bgra: [0x1A, 0x1A, 0x1A, 0xFF].repeat(16 * 9),
+    };
+    let has_file = file.is_some();
+    snapling_win::toast::show(
+        shot,
+        title.to_string(),
+        sub.to_string(),
+        has_file,
+        Box::new(move |action, _| match action {
+            ToastAction::Folder => match &file {
+                Some(p) => select_in_explorer(p),
+                None => open_shots_folder(),
+            },
+            ToastAction::CopyPath => {
+                if let Some(p) = &file {
+                    match snapling_win::copy_text(&p.to_string_lossy()) {
+                        Ok(()) => play(Sound::Copy),
+                        Err(e) => snapling_win::warn(&e),
+                    }
+                }
+            }
+            ToastAction::Editor | ToastAction::Text => {}
+        }),
+    );
+}
+
+/// Starts, restarts or stops the replay to match the config.
+fn apply_replay(cfg: &Config) {
+    let r = cfg.record;
+    let key = cfg.replay.enabled.then_some((
+        r.cursor,
+        r.quality,
+        r.system_audio,
+        r.scale,
+        r.monitor,
+        cfg.replay,
+    ));
+    if REPLAY_KEY.get() == key {
+        return;
+    }
+    REPLAY_KEY.set(key);
+    let was_on = replay_running();
+    if let Some(old) = REPLAY.with(|x| x.borrow_mut().take()) {
+        std::thread::spawn(move || old.stop());
+    }
+    if key.is_none() {
+        return;
+    }
+    let results = REPLAY_RESULTS.with(|r| r.clone());
+    let run = Replay::start(
+        cfg.record,
+        cfg.replay,
+        snapling_win::record::this_thread(),
+        results,
+    );
+    REPLAY.with(|x| *x.borrow_mut() = Some(run));
+    info!(
+        "replay on: {} s, {} fps",
+        cfg.replay.seconds, cfg.replay.fps
+    );
+    if TOAST.get() && !was_on {
+        let keys = cfg.hotkeys.save_replay.trim().to_string();
+        notify_replay(t("Повтор включён"), &keys, None);
+    }
+}
+
+fn toggle_replay(cfg: &mut Config) {
+    let path = crate::ui::config_path();
+    let want = !replay_running();
+    match Config::update(&path, "replay", "enabled", want) {
+        Ok(()) => {
+            if let Ok(new) = Config::load_or_create(&path) {
+                cfg.replay = new.replay;
+                REPLAY_KEY.set(None);
+                apply_replay(cfg);
+            }
+        }
+        Err(e) => warn!("config: {e}"),
+    }
+}
+
+fn poll_replay() {
+    let saved =
+        REPLAY_RESULTS.with(|r| std::mem::take(&mut *r.lock().unwrap_or_else(|e| e.into_inner())));
+    for res in saved {
+        match res {
+            Ok(s) => {
+                info!(
+                    "replay saved {} s, {} bytes in {} ms: {}",
+                    s.seconds,
+                    s.bytes,
+                    s.ms,
+                    s.path.display()
+                );
+                play(Sound::Copy);
+                let title = tf("Повтор сохранён: {n} с", &[("n", &s.seconds)]);
+                notify_replay(&title, &s.path.to_string_lossy(), Some(s.path.clone()));
+            }
+            Err(e) => {
+                error!("replay save: {e}");
+                play(Sound::Error);
+                snapling_win::warn(&tf("Не удалось сохранить повтор.\n{e}", &[("e", &e)]));
+            }
+        }
+    }
+    let error = REPLAY.with(|r| r.borrow().as_ref().and_then(|run| run.error()));
+    if let Some(e) = error {
+        error!("replay: {e}");
+        if let Some(run) = REPLAY.with(|r| r.borrow_mut().take()) {
+            std::thread::spawn(move || run.stop());
+        }
+        play(Sound::Error);
+        notify_replay(t("Повтор остановлен"), &e, None);
+    }
+}
+
+fn recording_busy() -> bool {
+    let limit = std::time::Duration::from_secs(u64::from(RECORD.get().countdown) + 5);
+    LONG_RUNNING.load(std::sync::atomic::Ordering::Relaxed)
+        || RECORDING.with(|r| r.borrow().is_some())
+        || WAITING.with(|w| {
+            w.borrow()
+                .as_ref()
+                .is_some_and(|(_, _, at)| at.elapsed() < limit)
+        })
+}
+
 fn begin_recording(area: Rect, app: String) {
+    if RECORDING.with(|r| r.borrow().is_some()) {
+        return play(Sound::Error);
+    }
     let rec = RECORD.get();
     let path = match record_path(&app, rec.format.extension()) {
         Ok(p) => p,
@@ -924,10 +1236,15 @@ fn begin_recording(area: Rect, app: String) {
 }
 
 fn start_long_shot(img: &snapling_win::Image, app: String) {
+    if recording_busy() {
+        return play(Sound::Error);
+    }
     let area = area_of(img);
+    LONG_RUNNING.store(true, std::sync::atomic::Ordering::Relaxed);
     snapling_win::rec_ui::show(area, true);
     let thread = snapling_win::record::this_thread();
     snapling_win::record::long_shot(area, thread, move |res| {
+        LONG_RUNNING.store(false, std::sync::atomic::Ordering::Relaxed);
         if let Ok(mut done) = LONG_SHOT.lock() {
             *done = Some((res, app));
         }
@@ -952,6 +1269,14 @@ fn finish_jobs() {
             }
             Ok(done) => {
                 info!("recorded {} s: {}", done.seconds, done.path.display());
+                let s = &done.stats;
+                info!(
+                    "record path={} encoder={:?} written={} skipped={} duplicated={} frame_us={}",
+                    s.path, s.encoder, s.written, s.skipped, s.duplicated, s.frame_us
+                );
+                if let Some(why) = &done.stopped {
+                    warn!("record stopped: {why}");
+                }
                 for e in &done.sound_errors {
                     warn!("record sound: {e}");
                 }
@@ -971,10 +1296,15 @@ fn finish_jobs() {
                         .inspect_err(|e| error!("clipboard: {e}"))
                         .is_ok();
                 play(Sound::Copy);
-                if TOAST.get() {
+                let note = done.sound_errors.join("; ");
+                if TOAST.get() || !note.is_empty() {
                     let saved = Saved::new(std::sync::Mutex::new(Some(done.path.clone())));
-                    notify(&done.last, &app, copied, Some(saved));
+                    notify(&done.last, &app, copied, Some(saved), &note);
                 }
+            }
+            Err(_) if discard => {
+                info!("recording cancelled");
+                play(Sound::Error);
             }
             Err(e) => {
                 error!("record: {e}");
@@ -1005,6 +1335,17 @@ fn run_action(a: Action) {
                 capture_region(Some(Outcome::Record));
             }
         }
+        Action::RecordScreen => {
+            let running =
+                RECORDING.with(|r| r.borrow().as_ref().map(|(run, _)| run.stop()).is_some());
+            if !running {
+                match snapling_win::monitor_area(RECORD.get().monitor) {
+                    Some(area) => start_area(area, "screen".into()),
+                    None => play(Sound::Error),
+                }
+            }
+        }
+        Action::SaveReplay => save_replay(),
         Action::LongShot => capture_region(Some(Outcome::Scroll)),
         Action::CaptureRegion => capture_region(None),
         Action::DelayedRegion => {
@@ -1076,6 +1417,7 @@ fn apply_config(cfg: &Config) {
     snapling_win::overlay::set_rail(cfg.capture.rail.map(|[x, y]| Point { x, y }));
     DELAY.set(cfg.capture.delay.clamp(1, 60));
     RECORD.set(cfg.record);
+    apply_replay(cfg);
     snapling_win::overlay::set_blur(cfg.blur.gauss, cfg.blur.strength.min(2));
     snapling_win::overlay::set_style(cfg.draw.style());
     apply_ocr(&cfg.ocr.language);
@@ -1162,6 +1504,9 @@ fn apply_hotkeys(cfg: &Config) -> Vec<String> {
     }
     let (bindings, mut problems) = hotkey::check(&cfg.hotkeys, hotkey::reserved_on_windows);
     for (a, hk) in bindings {
+        if a == Action::SaveReplay && !cfg.replay.enabled {
+            continue;
+        }
         match snapling_win::register_hotkey(hotkey_id(a), &hk) {
             Ok(()) => info!("hotkey {a:?} = {hk}"),
             Err(e) => problems.push(format!("«{}»: {e}", a.title())),
@@ -1219,34 +1564,41 @@ fn modified(path: &Path) -> Option<SystemTime> {
 
 /// `[ui] check_updates`: asks GitHub once and offers to install a newer version right away.
 fn offer_update() {
-    let Ok(Some(release)) = snapling_translate::latest_release() else {
-        return;
+    let proxy = snapling_win::secret::get(DEEPL_PROXY);
+    let release = match snapling_translate::latest_release_with_proxy(proxy.as_deref()) {
+        Ok(Some(release)) => release,
+        Ok(None) => return,
+        Err(e) => {
+            warn!("update check: {e}");
+            return;
+        }
     };
     if !snapling_translate::is_newer(&release.tag, snapling_core::VERSION) {
         return;
     }
     let installed = std::env::current_exe().is_ok_and(|e| crate::portable_dir(&e).is_none());
-    let setup = release.setup.filter(|_| installed);
-    let Some(setup) = setup else {
+    if release.setup.is_none() || !installed {
         if snapling_win::ask(&tf(
             "Есть версия {0}. Открыть страницу выпуска?",
             &[("0", &release.tag)],
-        )) && release.page.starts_with("https://github.com/")
+        )) && release
+            .page
+            .starts_with("https://github.com/MeowKusTrue/Snapling/releases/")
         {
             open_path(Path::new(&release.page));
         }
         return;
-    };
+    }
     if !snapling_win::ask(&tf(
-        "Есть версия {0}. Скачать и установить сейчас? Snapling перезапустится.",
+        "Есть версия {0}. Скачать и установить сейчас? Откроется окно «О программе» с загрузкой. Все окна Snapling закроются, правки в редакторе без сохранения пропадут, Snapling перезапустится.",
         &[("0", &release.tag)],
     )) {
         return;
     }
-    let dir = models_dir().join("update");
-    let got = snapling_translate::download_setup(&setup, &dir, &Default::default());
-    if let Err(e) = got.and_then(|path| run_update(&path)) {
-        warn!("update: {e}");
+    let started = std::env::current_exe()
+        .and_then(|exe| std::process::Command::new(exe).arg("--update").spawn());
+    if let Err(e) = started {
+        warn!("update window: {e}");
         snapling_win::warn(&tf("Не получилось: {e}", &[("e", &e)]));
     }
 }
@@ -1255,19 +1607,32 @@ fn offer_update() {
 fn run_update(setup: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const NO_WINDOW: u32 = 0x0800_0000;
+    std::fs::File::open(setup).map_err(|e| e.to_string())?;
     // The installer refuses while the tray runs and cannot replace a running exe: the
-    // others go first, this process leaves right after starting it.
+    // others go first, this process leaves only after the installer has started.
     let others = format!("PID ne {}", std::process::id());
     let _ = std::process::Command::new("taskkill")
         .args(["/F", "/IM", "snapling.exe", "/FI", &others])
         .creation_flags(NO_WINDOW)
         .status();
     std::thread::sleep(std::time::Duration::from_millis(500));
-    std::process::Command::new(setup)
-        .arg("/SILENT")
+    match std::process::Command::new(setup)
+        .args([
+            "/SILENT",
+            "/NOCANCEL",
+            "/SUPPRESSMSGBOXES",
+            "/MERGETASKS=!autostart,!desktop",
+        ])
         .spawn()
-        .map_err(|e| e.to_string())?;
-    std::process::exit(0)
+    {
+        Ok(_) => std::process::exit(0),
+        Err(e) => {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe).spawn();
+            }
+            Err(e.to_string())
+        }
+    }
 }
 
 pub fn run() {
@@ -1343,9 +1708,10 @@ pub fn run() {
 
     let mut tray_mode = cfg.ui.tray_icon;
     let mut white = tray_white(tray_mode);
+    let mut dotted = replay_running();
     let tray = match TrayIconBuilder::new()
         .with_tooltip(snapling_core::APP_NAME)
-        .with_icon(tray_icon(white))
+        .with_icon(tray_icon(white, replay_running()))
         .build()
     {
         Ok(t) => t,
@@ -1370,13 +1736,17 @@ pub fn run() {
     if cfg.ui.check_updates {
         std::thread::spawn(offer_update);
     }
+    let mut menu_open = false;
     let mut msg = MSG::default();
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
         match msg.message {
             snapling_win::WM_SHOW => history_window.open("--gallery"),
-            snapling_win::record::WM_JOB_DONE => finish_jobs(),
+            snapling_win::record::WM_JOB_DONE => {
+                finish_jobs();
+                poll_replay();
+            }
             WM_HOTKEY if msg.wParam.0 as i32 == RECORD_GO => {
-                if let Some((area, app)) = WAITING.with(|w| w.borrow_mut().take()) {
+                if let Some((area, app, _)) = WAITING.with(|w| w.borrow_mut().take()) {
                     begin_recording(area, app);
                 }
             }
@@ -1424,7 +1794,11 @@ pub fn run() {
                 ..
             } = ev
             {
-                snapling_win::menu::show(menu_rows(&cfg), menu_light(&cfg));
+                menu_open = false;
+                snapling_win::menu::show(
+                    menu_rows(&cfg, is_recording(), menu_open),
+                    menu_light(&cfg),
+                );
             }
         }
         if let Some(ask) = snapling_win::rec_ui::asked() {
@@ -1439,12 +1813,53 @@ pub fn run() {
             });
         }
         let want = tray_white(tray_mode);
-        if want != white {
+        let dot = replay_running();
+        if want != white || dot != dotted {
             white = want;
-            let _ = tray.set_icon(Some(tray_icon(white)));
+            dotted = dot;
+            let _ = tray.set_icon(Some(tray_icon(white, dot)));
+            let tip = if dot {
+                format!("{} · {}", snapling_core::APP_NAME, t("Повтор включён"))
+            } else {
+                snapling_core::APP_NAME.to_string()
+            };
+            let _ = tray.set_tooltip(Some(tip));
         }
         match snapling_win::menu::picked() {
             Some(MenuIcon::Region) => run_action(Action::CaptureRegion),
+            Some(MenuIcon::Window) => run_action(Action::CaptureWindow),
+            Some(MenuIcon::Translate) => run_action(Action::TranslateText),
+            Some(MenuIcon::CancelRecord) => RECORDING.with(|r| {
+                if let Some((run, _)) = r.borrow().as_ref() {
+                    run.cancel();
+                }
+            }),
+            Some(MenuIcon::RecordOpts) => {
+                menu_open = !menu_open;
+                snapling_win::menu::reshow(
+                    menu_rows(&cfg, is_recording(), menu_open),
+                    menu_light(&cfg),
+                );
+            }
+            Some(MenuIcon::Opt(10)) => {
+                crate::settings::open_record_tab();
+                settings_window.open("--settings");
+            }
+            Some(MenuIcon::Opt(11)) => {
+                toggle_replay(&mut cfg);
+                snapling_win::menu::reshow(
+                    menu_rows(&cfg, is_recording(), menu_open),
+                    menu_light(&cfg),
+                );
+            }
+            Some(MenuIcon::Opt(12)) => run_action(Action::SaveReplay),
+            Some(MenuIcon::Opt(code)) => {
+                set_record_option(&mut cfg, code);
+                snapling_win::menu::reshow(
+                    menu_rows(&cfg, is_recording(), menu_open),
+                    menu_light(&cfg),
+                );
+            }
             Some(MenuIcon::Screen) => run_action(Action::CaptureScreen),
             Some(MenuIcon::Repeat) => run_action(Action::RepeatRegion),
             Some(MenuIcon::Delay) => run_action(Action::DelayedRegion),
@@ -1463,6 +1878,9 @@ pub fn run() {
         run.stop();
         // An MP4 without its end is unreadable.
         let _ = run.join();
+    }
+    if let Some(run) = REPLAY.with(|r| r.borrow_mut().take()) {
+        run.stop();
     }
     info!("exit");
 }

@@ -36,7 +36,7 @@ ru.WipeData=Удалить настройки, историю и скачанн�
 en.WipeData=Delete settings, history and downloaded models?%n%nSaved screenshots and API keys stay.
 
 [Tasks]
-Name: "autostart"; Description: "{cm:Autostart}"
+Name: "autostart"; Description: "{cm:Autostart}"; Flags: checkedonce
 Name: "desktop"; Description: "{cm:Desktop}"; Flags: unchecked
 
 [Files]

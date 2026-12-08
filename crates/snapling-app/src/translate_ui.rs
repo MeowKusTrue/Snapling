@@ -47,9 +47,10 @@ pub fn run(file: &Path, hooks: Hooks, text_only: bool) {
             ));
         }
     };
-    let _ = std::fs::remove_file(file);
+    crate::remove_handoff(file);
     let options = eframe::NativeOptions {
-        viewport: ui::viewport(
+        viewport: ui::viewport_saved(
+            if text_only { "text" } else { "translate" },
             t("Snapling — текст и перевод"),
             [400.0, 600.0],
             [360.0, 480.0],
@@ -241,9 +242,9 @@ impl Window {
         }
         let mut replace = None;
         let mut close = false;
-        egui::Modal::new(egui::Id::new("spelling")).show(ctx, |ui| {
+        let resp = egui::Modal::new(egui::Id::new("spelling")).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 64.0).clamp(220.0, 420.0));
-            ui.heading(t("Проверка слов OCR"));
+            ui::heading(ui, t("Проверка слов OCR"), ui::TEXT_L);
             ui.label(t("Словарь может ошибаться в именах и терминах. Выбери подходящий вариант или оставь слово как есть. Проверяются первые 256 слов."));
             egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                 for (i, proposal) in self.spelling.iter().enumerate() {
@@ -251,14 +252,16 @@ impl Window {
                         ui.label(egui::RichText::new(&proposal.word).strong());
                         ui.horizontal_wrapped(|ui| {
                             for candidate in &proposal.replacements {
-                                if ui.button(candidate).clicked() { replace = Some((i, candidate.clone())); }
+                                if ui::tone(ui, candidate, None, ui::BTN_S).clicked() {
+                                    replace = Some((i, candidate.clone()));
+                                }
                             }
                         });
                         ui.separator();
                     });
                 }
             });
-            close = ui.button(t("Готово")).clicked();
+            close = ui::primary(ui, t("Готово"), None, ui::BTN_S).clicked();
         });
         if let Some((i, replacement)) = replace {
             let proposal = self.spelling[i].clone();
@@ -282,7 +285,7 @@ impl Window {
                     t("Исправление применено. Можно перевести текст заново.").into();
             }
         }
-        if close || self.spelling.is_empty() {
+        if close || resp.should_close() || self.spelling.is_empty() {
             self.show_spelling = false;
         }
     }
@@ -450,7 +453,11 @@ impl Window {
         let mut save = false;
         let resp = egui::Modal::new(egui::Id::new("online-key")).show(ctx, |ui| {
             ui.set_width(380.0);
-            ui.heading(tf("Ключ {0} API", &[("0", &service.name())]));
+            ui::heading(
+                ui,
+                &tf("Ключ {0} API", &[("0", &service.name())]),
+                ui::TEXT_L,
+            );
             ui.label(match service {
                 Online::Yandex => t(
                     "Создайте сервисный аккаунт в Yandex Cloud с ролью ai.translate.user и \
@@ -474,9 +481,9 @@ impl Window {
             let r = ui.add(egui::TextEdit::singleline(key).password(true));
             r.request_focus();
             ui.horizontal(|ui| {
-                save = ui.button(t("Сохранить")).clicked()
+                save = ui::primary(ui, t("Сохранить"), None, ui::BTN_S).clicked()
                     || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
-                if ui.button(t("Отмена")).clicked() {
+                if ui::tone(ui, t("Отмена"), None, ui::BTN_S).clicked() {
                     ui.close();
                 }
             });
@@ -502,15 +509,15 @@ impl Window {
         let mut send = false;
         let resp = egui::Modal::new(egui::Id::new("online-confirm")).show(ctx, |ui| {
             ui.set_width(380.0);
-            ui.heading(tf("Отправить в {0}?", &[("0", &name)]));
+            ui::heading(ui, &tf("Отправить в {0}?", &[("0", &name)]), ui::TEXT_L);
             ui.label(tf(
                 "Текст ({chars} символов) уйдёт на сервер {0} для перевода. Офлайн-перевод ничего \
                  не отправляет.",
                 &[("chars", &chars), ("0", &name)],
             ));
             ui.horizontal(|ui| {
-                send = ui.button(t("Отправить")).clicked();
-                if ui.button(t("Отмена")).clicked() {
+                send = ui::primary(ui, t("Отправить"), None, ui::BTN_S).clicked();
+                if ui::tone(ui, t("Отмена"), None, ui::BTN_S).clicked() {
                     ui.close();
                 }
             });
@@ -613,16 +620,20 @@ impl eframe::App for Window {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         self.poll_spelling();
+        let modal = self.show_spelling || self.key_input.is_some() || self.confirm;
         self.spelling_modal(&ctx);
         ui::preview(&ctx);
+        ui::remember_window(&ctx, if self.text_only { "text" } else { "translate" });
         let (run, copy, close) = ctx.input_mut(|i| {
             (
-                i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Enter)),
-                i.consume_shortcut(&KeyboardShortcut::new(
-                    Modifiers::COMMAND | Modifiers::SHIFT,
-                    Key::C,
-                )),
-                i.consume_key(Modifiers::NONE, Key::Escape),
+                !modal
+                    && i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Enter)),
+                !modal
+                    && i.consume_shortcut(&KeyboardShortcut::new(
+                        Modifiers::COMMAND | Modifiers::SHIFT,
+                        Key::C,
+                    )),
+                !modal && i.consume_key(Modifiers::NONE, Key::Escape),
             )
         });
         if close {
@@ -638,7 +649,7 @@ impl eframe::App for Window {
                 let top = egui::Rect::from_min_size(ui.max_rect().min, egui::vec2(width, 32.0));
                 ui::drag_area(ui, top);
                 ui.horizontal(|ui| {
-                    ui::heading(ui, t("Текст"), 17.0);
+                    ui::heading(ui, t("Текст"), ui::TEXT_M);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui::ghost_icon(ui, icon::X, 32.0, t("Закрыть")).clicked() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -658,7 +669,7 @@ impl eframe::App for Window {
                             .corner_radius(10)
                             .inner_margin(egui::Margin::symmetric(9, 3))
                             .show(ui, |ui| {
-                                let t = egui::RichText::new(self.hooks.engine).size(12.0);
+                                let t = egui::RichText::new(self.hooks.engine).size(ui::TEXT_XS);
                                 ui.label(t.color(p.muted));
                             });
                     });
@@ -680,33 +691,36 @@ impl eframe::App for Window {
                     self.text_changed();
                 }
                 ui.horizontal_wrapped(|ui| {
+                    let free = self.spell_rx.is_none();
                     if ui
-                        .add_enabled(
-                            self.spell_rx.is_none(),
-                            egui::Button::new(t("Проверить слова")),
-                        )
+                        .add_enabled_ui(free, |ui| {
+                            ui::tone(ui, t("Проверить слова"), None, ui::BTN_S)
+                        })
+                        .inner
                         .clicked()
                     {
                         self.check_spelling(&ctx);
                     }
+                    let edited = self.original != self.recognized_original;
                     if ui
-                        .add_enabled(
-                            self.original != self.recognized_original,
-                            egui::Button::new(t("Вернуть OCR")),
-                        )
+                        .add_enabled_ui(edited, |ui| {
+                            ui::tone(ui, t("Вернуть OCR"), None, ui::BTN_S)
+                        })
+                        .inner
                         .clicked()
                     {
                         self.original = self.recognized_original.clone();
                         self.text_changed();
                     }
-                    if !self.text_only && ui.button(t("Перевести заново")).clicked()
+                    if !self.text_only
+                        && ui::tone(ui, t("Перевести заново"), None, ui::BTN_S).clicked()
                     {
                         self.redo();
                     }
                 });
                 ui.label(
                     egui::RichText::new(&self.spell_status)
-                        .size(12.0)
+                        .size(ui::TEXT_XS)
                         .color(p.muted),
                 );
                 ui.horizontal(|ui| {
@@ -728,8 +742,9 @@ impl eframe::App for Window {
                             ui.with_layout(
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
-                                    let t =
-                                        egui::RichText::new(&self.status).size(12.0).color(p.muted);
+                                    let t = egui::RichText::new(&self.status)
+                                        .size(ui::TEXT_XS)
+                                        .color(p.muted);
                                     ui.add(egui::Label::new(t).truncate());
                                 },
                             );
@@ -742,7 +757,7 @@ impl eframe::App for Window {
                     return;
                 }
                 ui.horizontal(|ui| {
-                    ui::heading(ui, t("Перевод"), 17.0);
+                    ui::heading(ui, t("Перевод"), ui::TEXT_M);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         self.mode_combo(ui);
                     });
@@ -839,7 +854,7 @@ impl eframe::App for Window {
                             }
                         });
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            let t = egui::RichText::new(via).size(12.0).color(p.muted);
+                            let t = egui::RichText::new(via).size(ui::TEXT_XS).color(p.muted);
                             ui.add(egui::Label::new(t).truncate());
                         });
                     });

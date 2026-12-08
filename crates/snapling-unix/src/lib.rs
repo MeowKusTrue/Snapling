@@ -711,7 +711,10 @@ fn parse_state(text: &str) -> Option<Running> {
 }
 
 pub fn recording() -> Option<Running> {
-    parse_state(&std::fs::read_to_string(record_state()).ok()?)
+    let run = parse_state(&std::fs::read_to_string(record_state()).ok()?)?;
+    let alive =
+        !Path::new("/proc/self").exists() || Path::new(&format!("/proc/{}", run.pid)).exists();
+    alive.then_some(run)
 }
 
 /// Starts the recorder for an area of the shot. `gif`: where the final GIF goes after stop.

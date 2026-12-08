@@ -89,7 +89,15 @@ pub(crate) fn under_cursor() -> (POINT, RECT, f32) {
     let mut cursor = POINT::default();
     unsafe {
         let _ = GetCursorPos(&mut cursor);
-        let mon = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+    }
+    let (work, scale) = under_point(cursor);
+    (cursor, work, scale)
+}
+
+/// Work area and scale of the monitor holding `p`, or the nearest one.
+pub(crate) fn under_point(p: POINT) -> (RECT, f32) {
+    unsafe {
+        let mon = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -97,7 +105,7 @@ pub(crate) fn under_cursor() -> (POINT, RECT, f32) {
         let _ = GetMonitorInfoW(mon, &mut mi);
         let (mut dx, mut dy) = (96, 96);
         let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        (cursor, mi.rcWork, dx as f32 / 96.0)
+        (mi.rcWork, dx as f32 / 96.0)
     }
 }
 

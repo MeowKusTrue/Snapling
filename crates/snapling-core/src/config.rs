@@ -33,6 +33,10 @@ long_shot = ""
 recognize = ""
 # Выделить область и сразу распознать и перевести
 translate = ""
+# Сохранить последние секунды экрана из повтора (нужен [replay] enabled)
+save_replay = "Ctrl+Alt+F10"
+# Записать весь монитор из [record] monitor, без выбора области
+record_screen = ""
 
 [save]
 # Папка для снимков. Пусто — «Изображения\Snapling».
@@ -88,8 +92,13 @@ font = ''
 [record]
 # Формат записи: "gif" или "mp4".
 format = "gif"
-# Кадров в секунду: 10, 15, 30 или 60.
+# Кадров в секунду: GIF — 10, 15, 30; MP4 — 15, 30, 60, 90, 120, 144, 165, 200
+# (не больше частоты монитора).
 fps = 15
+# Размер MP4: "source", "2160p", "1440p", "1080p", "720p", "half". Вверх не растягивается.
+scale = "source"
+# Монитор для записи всего экрана: 0 — основной, иначе номер из \.\DISPLAYn.
+monitor = 0
 # Запись останавливается сама через столько секунд. 0 — только вручную.
 max_seconds = 0
 # Показывать курсор на записи.
@@ -100,6 +109,23 @@ countdown = 0
 quality = 1
 # Звук в MP4: то, что играет в колонках, и микрофон. В GIF звука нет.
 system_audio = true
+mic = false
+# Только MP4: подсвечивать клики мыши кольцом.
+clicks = false
+# Только MP4: клавиши внизу кадра. "off" — нет, "shortcuts" — только сочетания (Ctrl+S, Esc, F5),
+# "all" — всё, что печатаете, включая пароли.
+keys = "off"
+
+[replay]
+# Повтор экрана: последние секунды всегда в памяти, по Ctrl+Alt+F10 уходят в MP4.
+enabled = false
+# Сколько секунд хранить, 15–300.
+seconds = 60
+# Кадров в секунду повтора.
+fps = 60
+# Потолок памяти, МБ.
+max_mb = 512
+# Микрофон в повторе. Системный звук берётся из [record] system_audio.
 mic = false
 
 [history]
@@ -167,6 +193,7 @@ pub struct Config {
     pub save: Save,
     pub capture: Capture,
     pub record: Record,
+    pub replay: ReplayCfg,
     pub history: HistoryCfg,
     pub sound: SoundCfg,
     pub privacy: Privacy,
@@ -194,6 +221,53 @@ impl RecordFormat {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+pub enum Scale {
+    #[default]
+    #[serde(rename = "source")]
+    Source,
+    #[serde(rename = "2160p")]
+    P2160,
+    #[serde(rename = "1440p")]
+    P1440,
+    #[serde(rename = "1080p")]
+    P1080,
+    #[serde(rename = "720p")]
+    P720,
+    #[serde(rename = "half")]
+    Half,
+}
+
+impl Scale {
+    pub const ALL: [Scale; 6] = [
+        Scale::Source,
+        Scale::P2160,
+        Scale::P1440,
+        Scale::P1080,
+        Scale::P720,
+        Scale::Half,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Scale::Source => "source",
+            Scale::P2160 => "2160p",
+            Scale::P1440 => "1440p",
+            Scale::P1080 => "1080p",
+            Scale::P720 => "720p",
+            Scale::Half => "half",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Scale::Source => t("Исходное"),
+            Scale::Half => t("Половина"),
+            _ => self.key(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Record {
@@ -208,6 +282,53 @@ pub struct Record {
     pub system_audio: bool,
     /// MP4 only: the default microphone.
     pub mic: bool,
+    pub scale: Scale,
+    pub monitor: u32,
+    /// MP4 only: rings around mouse clicks.
+    pub clicks: bool,
+    /// MP4 only: pressed keys in a pill at the bottom.
+    pub keys: KeysMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeysMode {
+    #[default]
+    Off,
+    Shortcuts,
+    All,
+}
+
+impl KeysMode {
+    pub fn key(self) -> &'static str {
+        match self {
+            KeysMode::Off => "off",
+            KeysMode::Shortcuts => "shortcuts",
+            KeysMode::All => "all",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReplayCfg {
+    pub enabled: bool,
+    pub seconds: u32,
+    pub fps: u32,
+    pub max_mb: u32,
+    pub mic: bool,
+}
+
+impl Default for ReplayCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            seconds: 60,
+            fps: 60,
+            max_mb: 512,
+            mic: false,
+        }
+    }
 }
 
 impl Default for Record {
@@ -221,6 +342,10 @@ impl Default for Record {
             quality: 1,
             system_audio: true,
             mic: false,
+            scale: Scale::Source,
+            monitor: 0,
+            clicks: false,
+            keys: KeysMode::Off,
         }
     }
 }
@@ -590,6 +715,8 @@ pub struct Hotkeys {
     pub long_shot: String,
     pub recognize: String,
     pub translate: String,
+    pub save_replay: String,
+    pub record_screen: String,
 }
 
 impl Default for Hotkeys {
@@ -604,6 +731,8 @@ impl Default for Hotkeys {
             long_shot: String::new(),
             recognize: String::new(),
             translate: String::new(),
+            save_replay: "Ctrl+Alt+F10".into(),
+            record_screen: String::new(),
         }
     }
 }
@@ -619,10 +748,12 @@ pub enum Action {
     LongShot,
     RecognizeText,
     TranslateText,
+    SaveReplay,
+    RecordScreen,
 }
 
 impl Action {
-    pub const ALL: [Action; 9] = [
+    pub const ALL: [Action; 11] = [
         Action::CaptureRegion,
         Action::CaptureScreen,
         Action::CaptureWindow,
@@ -632,6 +763,8 @@ impl Action {
         Action::LongShot,
         Action::RecognizeText,
         Action::TranslateText,
+        Action::SaveReplay,
+        Action::RecordScreen,
     ];
 
     /// Key in the `[hotkeys]` section.
@@ -646,6 +779,8 @@ impl Action {
             Action::LongShot => "long_shot",
             Action::RecognizeText => "recognize",
             Action::TranslateText => "translate",
+            Action::SaveReplay => "save_replay",
+            Action::RecordScreen => "record_screen",
         }
     }
 
@@ -660,6 +795,8 @@ impl Action {
             Action::LongShot => t("Длинный скриншот"),
             Action::RecognizeText => t("Распознать текст"),
             Action::TranslateText => t("Текст + перевод"),
+            Action::SaveReplay => t("Сохранить повтор"),
+            Action::RecordScreen => t("Запись всего экрана"),
         }
     }
 }
@@ -676,6 +813,8 @@ impl Hotkeys {
             Action::LongShot => &self.long_shot,
             Action::RecognizeText => &self.recognize,
             Action::TranslateText => &self.translate,
+            Action::SaveReplay => &self.save_replay,
+            Action::RecordScreen => &self.record_screen,
         }
     }
 
@@ -690,6 +829,8 @@ impl Hotkeys {
             Action::LongShot => &mut self.long_shot,
             Action::RecognizeText => &mut self.recognize,
             Action::TranslateText => &mut self.translate,
+            Action::SaveReplay => &mut self.save_replay,
+            Action::RecordScreen => &mut self.record_screen,
         } = combo;
     }
 }
@@ -722,7 +863,7 @@ impl Config {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let text = set_value(&text, section, key, value.into());
         toml::from_str::<Config>(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-        let part = path.with_extension("toml.part");
+        let part = path.with_extension(format!("toml.{}.part", std::process::id()));
         std::fs::write(&part, text)
             .and_then(|()| std::fs::rename(&part, path))
             .map_err(|e| format!("{}: {e}", path.display()))

@@ -7,8 +7,8 @@ use eframe::egui::{self, Align, Color32, Frame, Layout, Margin, RichText, Sense,
 use egui_phosphor::regular as icon;
 use snapling_core::color::ColorFormat;
 use snapling_core::config::{
-    Action, Config, Engine, Format, Hotkeys, Online, PanelSide, RecordFormat, SelectSound,
-    SoundCfg, SoundPack, Theme, TrayIcon,
+    Action, Config, Engine, Format, Hotkeys, KeysMode, Online, PanelSide, RecordFormat, Scale,
+    SelectSound, SoundCfg, SoundPack, Theme, TrayIcon,
 };
 use snapling_core::hotkey::{self, Hotkey};
 use snapling_core::i18n;
@@ -19,6 +19,43 @@ use snapling_translate::Progress;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
+
+pub struct MonitorOpt {
+    pub n: u32,
+    pub label: String,
+    pub size: (u32, u32),
+    pub primary: bool,
+}
+
+/// Memory the replay needs, and how many seconds fit when that is more than the limit.
+fn replay_mb(
+    rec: &snapling_core::config::Record,
+    rep: &snapling_core::config::ReplayCfg,
+    monitors: &[MonitorOpt],
+) -> (u64, Option<u64>) {
+    let size = monitors
+        .iter()
+        .find(|m| {
+            if rec.monitor == 0 {
+                m.primary
+            } else {
+                m.n == rec.monitor
+            }
+        })
+        .or_else(|| monitors.iter().find(|m| m.primary))
+        .map_or((1920, 1080), |m| m.size);
+    let (w, h) = snapling_core::fmp4::out_size(size.0, size.1, rec.scale);
+    let busy = u64::from(rep.fps.min(60) + rep.fps.saturating_sub(60) / 2);
+    let bits = ((u64::from(w) * u64::from(h) * busy) << rec.quality.min(2)) / 10;
+    let per_second = bits.clamp(500_000, 80_000_000) / 8;
+    let total = per_second * u64::from(rep.seconds);
+    let cap = u64::from(rep.max_mb) * 1_000_000;
+    if total > cap {
+        (cap / 1_000_000, Some(cap / per_second))
+    } else {
+        (total / 1_000_000, None)
+    }
+}
 
 pub struct Hooks {
     pub warn: fn(&str),
@@ -53,6 +90,7 @@ pub struct Hooks {
     pub save_toml: fn() -> Option<PathBuf>,
     /// Plays one sound as these settings would.
     pub preview: fn(&SoundCfg, Sound) -> Result<(), String>,
+    pub monitors: fn() -> Vec<MonitorOpt>,
 }
 
 /// What the app window opens on.
@@ -61,12 +99,15 @@ pub enum Page {
     Settings,
     Gallery,
     Welcome,
+    /// «О программе» and the update download at once.
+    Update,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     General,
     Capture,
+    Record,
     Hotkeys,
     Text,
     Models,
@@ -74,9 +115,10 @@ enum Tab {
     About,
 }
 
-const TABS: [(Tab, &str, &str); 7] = [
+const TABS: [(Tab, &str, &str); 8] = [
     (Tab::General, icon::GEAR_SIX, n("Основные")),
     (Tab::Capture, icon::CORNERS_OUT, n("Снимки")),
+    (Tab::Record, icon::VIDEO_CAMERA, n("Запись")),
     (Tab::Hotkeys, icon::KEYBOARD, n("Горячие клавиши")),
     (Tab::Text, icon::TRANSLATE, n("Текст и перевод")),
     (Tab::Models, icon::DOWNLOAD_SIMPLE, n("Модели")),
@@ -136,7 +178,7 @@ pub fn run(hooks: Hooks, page: Page) {
         viewport: if welcome {
             ui::viewport("Snapling", [600.0, 640.0], [480.0, 480.0])
         } else {
-            ui::viewport("Snapling", [1160.0, 760.0], [860.0, 520.0])
+            ui::viewport_saved("settings", "Snapling", [1040.0, 700.0], [860.0, 520.0])
         },
         ..Default::default()
     };
@@ -155,11 +197,19 @@ pub fn run(hooks: Hooks, page: Page) {
     }
 }
 
-/// `SNAP_TAB=<0-6>` opens that tab in debug builds, for `ui::preview`.
+#[cfg(windows)]
+pub fn open_record_tab() {
+    if let Some(i) = TABS.iter().position(|t| t.0 == Tab::Record) {
+        ui::state_set("settings_tab", &[i as f32]);
+    }
+}
+
+/// `SNAP_TAB=<0-7>` opens that tab in debug builds, for `ui::preview`.
 fn first_tab() -> Tab {
     let wanted = cfg!(debug_assertions)
         .then(|| std::env::var("SNAP_TAB").ok()?.parse::<usize>().ok())
-        .flatten();
+        .flatten()
+        .or_else(|| ui::state_get("settings_tab").first().map(|v| *v as usize));
     wanted
         .and_then(|i| TABS.get(i))
         .map_or(Tab::General, |t| t.0)
@@ -208,15 +258,16 @@ struct Settings {
     update_page: Option<String>,
     /// Installer to fetch, and the running download.
     update_setup: Option<(String, String)>,
-    installing: Option<Receiver<Result<PathBuf, String>>>,
+    installing: Option<Receiver<Result<(), String>>>,
     installed: Arc<Progress>,
+    install_when_found: bool,
 }
 
 type UpdateReply = Result<Option<snapling_translate::Release>, String>;
 
 impl Settings {
     fn new(path: PathBuf, cfg: Config, hooks: Hooks, page: Page, ctx: egui::Context) -> Self {
-        Self {
+        let mut s = Self {
             ctx,
             gallery: None,
             panel_width: cfg.ui.panel_width as f32,
@@ -228,9 +279,13 @@ impl Settings {
             autostart: (hooks.autostart)(),
             proxy: (hooks.get_proxy)().unwrap_or_default(),
             hooks,
-            tab: first_tab(),
+            tab: if page == Page::Update {
+                Tab::About
+            } else {
+                first_tab()
+            },
             panel_open: false,
-            panel_opening: page == Page::Settings,
+            panel_opening: matches!(page, Page::Settings | Page::Update),
             welcome: page == Page::Welcome,
             recording: None,
             refused: None,
@@ -242,12 +297,56 @@ impl Settings {
             update_setup: None,
             installing: None,
             installed: Arc::default(),
+            install_when_found: page == Page::Update,
+        };
+        if s.install_when_found {
+            s.check_update();
         }
+        s
+    }
+
+    fn check_update(&mut self) {
+        let (tx, rx) = channel();
+        let ctx = self.ctx.clone();
+        let proxy = (self.hooks.get_proxy)();
+        std::thread::spawn(move || {
+            let _ = tx.send(snapling_translate::latest_release_with_proxy(
+                proxy.as_deref(),
+            ));
+            ctx.request_repaint();
+        });
+        self.update = Some(rx);
+        self.update_text.clear();
+        self.update_page = None;
+    }
+
+    fn install_update(&mut self, setup: (String, String)) {
+        let (tx, rx) = channel();
+        let ctx = self.ctx.clone();
+        let dir = self.hooks.models.join("update");
+        self.installed = Arc::default();
+        let progress = self.installed.clone();
+        let proxy = (self.hooks.get_proxy)();
+        let run = self.hooks.run_update;
+        std::thread::spawn(move || {
+            let got = snapling_translate::download_setup_with_proxy(
+                &setup,
+                &dir,
+                &progress,
+                proxy.as_deref(),
+            )
+            .and_then(|path| run(&path));
+            let _ = tx.send(got);
+            ctx.request_repaint();
+        });
+        self.installing = Some(rx);
+        self.update_text = t("Скачиваю…").into();
     }
 
     fn nav_row(ui: &mut egui::Ui, glyph: &str, label: &str, on: bool) -> bool {
         let p = ui::pal(ui.ctx());
-        let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+        let (rect, r) =
+            ui.allocate_exact_size(vec2(ui.available_width(), ui::BTN_L), Sense::click());
         let fill = if on {
             p.tone
         } else if r.hovered() {
@@ -258,16 +357,16 @@ impl Settings {
         ui.painter().rect_filled(rect, 9.0, fill);
         let color = if on { p.tone_text } else { p.soft };
         let font = if on {
-            ui::semi(13.5)
+            ui::semi(ui::TEXT_S)
         } else {
-            egui::FontId::proportional(13.5)
+            egui::FontId::proportional(ui::TEXT_S)
         };
         let y = rect.center().y;
         ui.painter().text(
             egui::pos2(rect.left() + 10.0, y),
             egui::Align2::LEFT_CENTER,
             glyph,
-            ui::icon_font(17.0),
+            ui::icon_font(ui::TEXT_M),
             color,
         );
         ui.painter().text(
@@ -277,6 +376,10 @@ impl Settings {
             font,
             color,
         );
+        ui::focus_ring(ui, &r, rect, 9.0);
+        r.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, label)
+        });
         r.clicked()
     }
 
@@ -291,9 +394,10 @@ impl Settings {
             self.close_panel();
         }
         ui.add_space(6.0);
-        for (tab, glyph, label) in TABS {
+        for (i, (tab, glyph, label)) in TABS.into_iter().enumerate() {
             if Self::nav_row(ui, glyph, t(label), self.tab == tab) {
                 self.tab = tab;
+                ui::state_set("settings_tab", &[i as f32]);
                 self.stop_recording();
             }
         }
@@ -309,10 +413,8 @@ impl Settings {
                     ui.spacing_mut().item_spacing.y = 14.0;
                     match self.tab {
                         Tab::General => self.general(ui),
-                        Tab::Capture => {
-                            self.capture(ui);
-                            self.record_card(ui);
-                        }
+                        Tab::Capture => self.capture(ui),
+                        Tab::Record => self.record_tab(ui),
                         Tab::Hotkeys => self.hotkeys(ui),
                         Tab::Text => self.text(ui),
                         Tab::Models => self.models_tab(ui),
@@ -321,7 +423,7 @@ impl Settings {
                     }
                     if !self.store.error.is_empty() {
                         let e = &self.store.error;
-                        ui.label(RichText::new(e).size(13.0).color(p.warn));
+                        ui.label(RichText::new(e).size(ui::TEXT_S).color(p.warn));
                     }
                 });
         });
@@ -487,7 +589,7 @@ impl Settings {
 
     fn general(&mut self, ui: &mut egui::Ui) {
         let store = &mut self.store;
-        ui::heading(ui, t("Основные"), 24.0);
+        ui::heading(ui, t("Основные"), ui::TEXT_XL);
         card(ui, |ui| {
             Self::autostart_row(ui, &self.hooks, &mut self.autostart, store);
             divider(ui);
@@ -558,7 +660,10 @@ impl Settings {
                         .map_err(|e| e.to_string())
                         .and_then(|text| {
                             let cfg: Config = toml::from_str(&text).map_err(|e| e.to_string())?;
-                            std::fs::write(&store.path, text).map_err(|e| e.to_string())?;
+                            let part = store.path.with_extension("toml.import.part");
+                            std::fs::write(&part, text)
+                                .and_then(|()| std::fs::rename(&part, &store.path))
+                                .map_err(|e| e.to_string())?;
                             Ok(cfg)
                         });
                     match done {
@@ -719,7 +824,7 @@ impl Settings {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(icon::FOLDER)
-                                .font(ui::icon_font(20.0))
+                                .font(ui::icon_font(ui::TEXT_L))
                                 .color(p.tone_text),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -741,12 +846,15 @@ impl Settings {
                                     let shown = resolved
                                         .as_ref()
                                         .map_or(String::new(), |d| d.display().to_string());
-                                    ui::short(ui, RichText::new(shown).font(ui::mono(14.0)));
+                                    ui::short(ui, RichText::new(shown).font(ui::mono(ui::TEXT_S)));
                                     let (text, color) = match &problem {
                                         Some(e) => (e.as_str(), p.warn),
                                         None => (t("Папка подходит"), p.ok),
                                     };
-                                    ui::short(ui, RichText::new(text).size(12.5).color(color));
+                                    ui::short(
+                                        ui,
+                                        RichText::new(text).size(ui::TEXT_XS).color(color),
+                                    );
                                 });
                             });
                         });
@@ -757,7 +865,7 @@ impl Settings {
 
     fn capture(&mut self, ui: &mut egui::Ui) {
         let p = ui::pal(ui.ctx());
-        ui::heading(ui, t("Снимки"), 24.0);
+        ui::heading(ui, t("Снимки"), ui::TEXT_XL);
         caption(ui, t("Папка для сохранения"));
         self.folder_card(ui);
         let store = &mut self.store;
@@ -797,7 +905,7 @@ impl Settings {
                     ui.label(t("Имя файла"));
                     let r = ui.add(
                         TextEdit::singleline(&mut save.name)
-                            .font(ui::mono(13.0))
+                            .font(ui::mono(ui::TEXT_S))
                             .desired_width(f32::INFINITY)
                             .margin(Margin::symmetric(12, 9)),
                     );
@@ -814,7 +922,11 @@ impl Settings {
                     };
                     let name = storage::render_name(&save.name, sample, "Discord");
                     let shown = format!("{}.{}", name.display(), save.format.ext());
-                    ui.label(RichText::new(shown).font(ui::mono(12.5)).color(p.muted));
+                    ui.label(
+                        RichText::new(shown)
+                            .font(ui::mono(ui::TEXT_XS))
+                            .color(p.muted),
+                    );
                 });
         });
         caption(ui, t("Размытие кистью"));
@@ -1044,10 +1156,12 @@ impl Settings {
                         {
                             set = Some(default.clone());
                         }
-                        let g =
-                            ui.painter()
-                                .layout_no_wrap(label.to_string(), ui::mono(13.0), text);
-                        let size = vec2(g.size().x + 24.0, 30.0);
+                        let g = ui.painter().layout_no_wrap(
+                            label.to_string(),
+                            ui::mono(ui::TEXT_S),
+                            text,
+                        );
+                        let size = vec2(g.size().x + 24.0, ui::BTN_S);
                         let (rect, r) = ui.allocate_exact_size(size, Sense::click());
                         ui.painter().rect_filled(rect, 15.0, fill);
                         if recording {
@@ -1060,19 +1174,22 @@ impl Settings {
                     });
                 });
                 if let Some((_, why)) = self.refused.as_ref().filter(|r| r.0 == a) {
-                    ui.label(RichText::new(why).size(12.5).color(p.warn));
+                    ui.label(RichText::new(why).size(ui::TEXT_XS).color(p.warn));
                 } else if let Some(m) = problem {
                     let text = m.split_once(": ").map_or(m.as_str(), |(_, t)| t);
-                    ui.label(RichText::new(text).size(12.5).color(p.warn));
+                    ui.label(RichText::new(text).size(ui::TEXT_XS).color(p.warn));
                 }
             });
         (clicked, set)
     }
 
-    fn record_card(&mut self, ui: &mut egui::Ui) {
+    fn record_tab(&mut self, ui: &mut egui::Ui) {
+        let monitors = (self.hooks.monitors)();
         let store = &mut self.store;
         let rec = &mut self.cfg.record;
-        caption(ui, t("Запись экрана"));
+        let rep = &mut self.cfg.replay;
+        ui::heading(ui, t("Запись"), ui::TEXT_XL);
+        caption(ui, t("Видео"));
         card(ui, |ui| {
             let hint = if rec.format == RecordFormat::Gif {
                 t("Можно вставить куда угодно, но файл больше и цветов меньше. До 960 пикселей.")
@@ -1092,15 +1209,140 @@ impl Settings {
                 t("Кадров в секунду"),
                 t("Больше — плавнее, но файл тяжелее."),
                 |ui| {
-                    let all = [10, 15, 30, 60];
+                    let all: &[u32] = if rec.format == RecordFormat::Gif {
+                        &[10, 15, 30]
+                    } else {
+                        &[15, 30, 60, 90, 120, 144, 165, 200]
+                    };
+                    let names: Vec<String> = all.iter().map(u32::to_string).collect();
+                    let names: Vec<&str> = names.iter().map(String::as_str).collect();
                     let now = all.iter().position(|v| *v == rec.fps).unwrap_or(1);
-                    if let Some(i) = segmented(ui, &["10", "15", "30", "60"], now, 30.0) {
+                    if let Some(i) = segmented(ui, &names, now, 30.0) {
                         rec.fps = all[i];
                         store.set("record", "fps", i64::from(all[i]));
                     }
                 },
             );
+            if rec.format == RecordFormat::Mp4 {
+                divider(ui);
+                row(
+                    ui,
+                    t("Качество"),
+                    t("Выше — чётче мелкий текст, но файл больше."),
+                    |ui| {
+                        let items = [t("Низкое"), t("Среднее"), t("Высокое")];
+                        let now = usize::from(rec.quality.min(2));
+                        if let Some(i) = segmented(ui, &items, now, 30.0) {
+                            rec.quality = i as u8;
+                            store.set("record", "quality", i as i64);
+                        }
+                    },
+                );
+                divider(ui);
+                row(
+                    ui,
+                    t("Разрешение"),
+                    t("Больше исходного не растягивается."),
+                    |ui| {
+                        egui::ComboBox::from_id_salt("record_scale")
+                            .selected_text(rec.scale.title())
+                            .width(190.0)
+                            .show_ui(ui, |ui| {
+                                for s in Scale::ALL {
+                                    if ui.selectable_label(rec.scale == s, s.title()).clicked() {
+                                        rec.scale = s;
+                                        store.set("record", "scale", s.key());
+                                    }
+                                }
+                            });
+                    },
+                );
+                divider(ui);
+                row(
+                    ui,
+                    t("Монитор"),
+                    t("Для записи всего экрана."),
+                    |ui| {
+                        let mut all = vec![(0, t("Основной").to_string())];
+                        all.extend(monitors.iter().map(|m| (m.n, m.label.clone())));
+                        let shown = all
+                            .iter()
+                            .find(|m| m.0 == rec.monitor)
+                            .map_or(t("Основной"), |m| m.1.as_str());
+                        egui::ComboBox::from_id_salt("record_monitor")
+                            .selected_text(shown)
+                            .width(300.0)
+                            .show_ui(ui, |ui| {
+                                for (n, name) in &all {
+                                    if ui.selectable_label(rec.monitor == *n, name).clicked() {
+                                        rec.monitor = *n;
+                                        store.set("record", "monitor", i64::from(*n));
+                                    }
+                                }
+                            });
+                    },
+                );
+            }
             divider(ui);
+            Self::flag(
+                ui,
+                store,
+                t("Показывать курсор"),
+                "",
+                &mut rec.cursor,
+                ("record", "cursor"),
+            );
+        });
+        if rec.format == RecordFormat::Mp4 {
+            caption(ui, t("Звук"));
+            card(ui, |ui| {
+                Self::flag(
+                    ui,
+                    store,
+                    t("Системный звук"),
+                    t("То, что играет в колонках или наушниках."),
+                    &mut rec.system_audio,
+                    ("record", "system_audio"),
+                );
+                divider(ui);
+                Self::flag(
+                    ui,
+                    store,
+                    t("Микрофон"),
+                    t("Микрофон по умолчанию в Windows."),
+                    &mut rec.mic,
+                    ("record", "mic"),
+                );
+            });
+            caption(ui, t("На записи"));
+            card(ui, |ui| {
+                Self::flag(
+                    ui,
+                    store,
+                    t("Подсветка кликов"),
+                    t("Кольцо вокруг курсора при нажатии кнопки мыши."),
+                    &mut rec.clicks,
+                    ("record", "clicks"),
+                );
+                divider(ui);
+                let hint = if rec.keys == KeysMode::All {
+                    t("Видно всё, что печатаете, включая пароли.")
+                } else {
+                    t("Нажатые клавиши внизу кадра.")
+                };
+                row(ui, t("Клавиши на записи"), hint, |ui| {
+                    let all = [KeysMode::Off, KeysMode::Shortcuts, KeysMode::All];
+                    let now = all.iter().position(|k| *k == rec.keys).unwrap_or(0);
+                    let items = [t("Выкл"), t("Сочетания"), t("Все")];
+                    if let Some(i) = segmented(ui, &items, now, 30.0) {
+                        rec.keys = all[i];
+                        store.set("record", "keys", all[i].key());
+                    }
+                });
+            });
+        }
+        caption(ui, t("Поведение"));
+        card(ui, |ui| {
             let hint = if rec.max_seconds == 0 {
                 t("Запись идёт, пока не нажмёшь стоп.")
             } else {
@@ -1130,56 +1372,64 @@ impl Settings {
                     }
                 },
             );
-            divider(ui);
-            Self::flag(
-                ui,
-                store,
-                t("Показывать курсор"),
-                "",
-                &mut rec.cursor,
-                ("record", "cursor"),
-            );
-            if rec.format == RecordFormat::Mp4 {
-                divider(ui);
-                row(
-                    ui,
-                    t("Качество"),
-                    t("Выше — чётче мелкий текст, но файл больше."),
-                    |ui| {
-                        let items = [t("Низкое"), t("Среднее"), t("Высокое")];
-                        let now = usize::from(rec.quality.min(2));
-                        if let Some(i) = segmented(ui, &items, now, 30.0) {
-                            rec.quality = i as u8;
-                            store.set("record", "quality", i as i64);
-                        }
-                    },
-                );
-                divider(ui);
-                Self::flag(
-                    ui,
-                    store,
-                    t("Системный звук"),
-                    t("То, что играет в колонках или наушниках."),
-                    &mut rec.system_audio,
-                    ("record", "system_audio"),
-                );
-                divider(ui);
-                Self::flag(
-                    ui,
-                    store,
-                    t("Микрофон"),
-                    t("Микрофон по умолчанию в Windows."),
-                    &mut rec.mic,
-                    ("record", "mic"),
-                );
-            }
         });
+        if cfg!(windows) {
+            caption(ui, t("Повтор"));
+            card(ui, |ui| {
+                Self::flag(
+                    ui,
+                    store,
+                    t("Повтор экрана"),
+                    t(
+                        "Последние секунды экрана хранятся в памяти и сохраняются по горячей клавише.",
+                    ),
+                    &mut rep.enabled,
+                    ("replay", "enabled"),
+                );
+                if rep.enabled {
+                    divider(ui);
+                    let hint = match replay_mb(rec, rep, &monitors) {
+                        (_, Some(secs)) => tf("упрётся в лимит памяти: ≈ {n} с", &[("n", &secs)]),
+                        (mb, None) => tf("≈ {n} МБ памяти", &[("n", &mb)]),
+                    };
+                    row(ui, t("Длина"), &hint, |ui| {
+                        let all = [15, 30, 60, 120, 300];
+                        let now = all.iter().position(|v| *v == rep.seconds).unwrap_or(2);
+                        let items = [t("15 с"), t("30 с"), t("1 мин"), t("2 мин"), t("5 мин")];
+                        if let Some(i) = segmented(ui, &items, now, 30.0) {
+                            rep.seconds = all[i];
+                            store.set("replay", "seconds", i64::from(all[i]));
+                        }
+                    });
+                    divider(ui);
+                    row(ui, t("Кадров в секунду"), "", |ui| {
+                        let all = [15, 30, 60, 90, 120, 144, 165, 200];
+                        let names: Vec<String> = all.iter().map(u32::to_string).collect();
+                        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                        let now = all.iter().position(|v| *v == rep.fps).unwrap_or(2);
+                        if let Some(i) = segmented(ui, &names, now, 30.0) {
+                            rep.fps = all[i];
+                            store.set("replay", "fps", i64::from(all[i]));
+                        }
+                    });
+                    divider(ui);
+                    Self::flag(
+                        ui,
+                        store,
+                        t("Микрофон в повторе"),
+                        t("Системный звук берётся из настроек записи."),
+                        &mut rep.mic,
+                        ("replay", "mic"),
+                    );
+                }
+            });
+        }
         ui.label(
             RichText::new(t(
                 "Звук пишется только в MP4. Рамка, время и окна Snapling в файл не попадают. \
                  Пауза и отмена — кнопки рядом со временем; при отмене файл не сохранится.",
             ))
-            .size(13.0)
+            .size(ui::TEXT_S)
             .color(ui::pal(ui.ctx()).muted),
         );
     }
@@ -1198,17 +1448,19 @@ impl Settings {
 
     fn hotkeys(&mut self, ui: &mut egui::Ui) {
         let p = ui::pal(ui.ctx());
-        ui::heading(ui, t("Горячие клавиши"), 24.0);
+        ui::heading(ui, t("Горячие клавиши"), ui::TEXT_XL);
         self.snipping_card(ui);
         #[cfg(target_os = "linux")]
         if snapling_unix::kde_wayland() {
-            ui.label("KDE/Wayland: сочетания регистрирует работающий трей Snapling. Введи, например, Ctrl+Shift+S. Изменения применяются после выхода из поля; конфликты и отказы KDE показываются уведомлением. Занятые клавиши других приложений не перехватываются.");
+            ui.label(t(
+                "KDE/Wayland: сочетания регистрирует работающий трей Snapling. Введи, например, Ctrl+Shift+S. Изменения применяются после выхода из поля; конфликты и отказы KDE показываются уведомлением. Занятые клавиши других приложений не перехватываются.",
+            ));
             card(ui, |ui| {
                 for a in Action::ALL {
                     if snapling_unix::kde_keys::action_flag(a).is_none() {
-                        ui.label(format!(
-                            "{} — пока не поддерживается в KDE/Wayland",
-                            a.title()
+                        ui.label(tf(
+                            "{a} — пока не поддерживается в KDE/Wayland",
+                            &[("a", &a.title())],
                         ));
                         continue;
                     }
@@ -1222,7 +1474,8 @@ impl Settings {
                             if combo.trim().is_empty() || Hotkey::parse(&combo).is_ok() {
                                 self.store.set("hotkeys", a.key(), combo);
                             } else {
-                                self.store.error = format!("{}: неверное сочетание", a.title());
+                                self.store.error =
+                                    tf("{a}: неверное сочетание", &[("a", &a.title())]);
                             }
                         }
                     });
@@ -1232,7 +1485,7 @@ impl Settings {
         }
         if cfg!(not(windows)) {
             ui.label(RichText::new(t(
-                "Здесь сочетания задаются в самой системе: привяжи клавишу к команде. Для                  Hyprland: bind = , Print, exec, snapling --region",
+                "Здесь сочетания задаются в самой системе: привяжи клавишу к команде. Для Hyprland: bind = , Print, exec, snapling --region",
             )).color(p.muted));
             for flag in [
                 "--region",
@@ -1243,7 +1496,7 @@ impl Settings {
                 "--ocr",
                 "--ocr-translate",
             ] {
-                ui.label(RichText::new(format!("snapling {flag}")).font(ui::mono(13.0)));
+                ui.label(RichText::new(format!("snapling {flag}")).font(ui::mono(ui::TEXT_S)));
             }
             return;
         }
@@ -1271,7 +1524,7 @@ impl Settings {
                  не среагируют. Esc — отмена. Какая программа заняла сочетание, Windows не \
                  сообщает — Snapling покажет сам конфликт.",
             ))
-            .size(13.0)
+            .size(ui::TEXT_S)
             .color(p.muted),
         );
     }
@@ -1309,7 +1562,7 @@ impl Settings {
     /// First run: what matters before the first shot, on one screen.
     fn welcome(&mut self, ui: &mut egui::Ui) {
         let p = ui::pal(ui.ctx());
-        ui::heading(ui, t("Snapling уже работает"), 24.0);
+        ui::heading(ui, t("Snapling уже работает"), ui::TEXT_XL);
         ui.label(
             RichText::new(t(
                 "Он живёт в трее, рядом с часами. Проверь три вещи, остальное есть в настройках.",
@@ -1337,7 +1590,7 @@ impl Settings {
 
     fn text(&mut self, ui: &mut egui::Ui) {
         let p = ui::pal(ui.ctx());
-        ui::heading(ui, t("Текст и перевод"), 24.0);
+        ui::heading(ui, t("Текст и перевод"), ui::TEXT_XL);
         let store = &mut self.store;
         card(ui, |ui| {
             if cfg!(windows) {
@@ -1417,11 +1670,11 @@ impl Settings {
                             ui.spacing_mut().item_spacing.y = 8.0;
                             let dot = if on { icon::RADIO_BUTTON } else { icon::CIRCLE };
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(dot).font(ui::icon_font(18.0)));
-                                ui.label(RichText::new(title).font(ui::semi(14.0)));
+                                ui.label(RichText::new(dot).font(ui::icon_font(ui::TEXT_L)));
+                                ui.label(RichText::new(title).font(ui::semi(ui::TEXT_S)));
                             });
                             ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                                ui.label(RichText::new(note).size(12.5).color(color));
+                                ui.label(RichText::new(note).size(ui::TEXT_XS).color(color));
                             });
                         })
                         .response;
@@ -1437,14 +1690,14 @@ impl Settings {
                 "Ключ вводится в окне перевода. Хранится в диспетчере учётных данных Windows, \
                  не попадает в логи и config.",
             ))
-            .size(13.0)
+            .size(ui::TEXT_S)
             .color(p.muted),
         );
         {
             caption(ui, t("Прокси"));
             let r = ui.add(
                 TextEdit::singleline(&mut self.proxy)
-                    .font(ui::mono(13.0))
+                    .font(ui::mono(ui::TEXT_S))
                     .password(true)
                     .hint_text("socks5://127.0.0.1:1080")
                     .desired_width(f32::INFINITY)
@@ -1460,7 +1713,7 @@ impl Settings {
                     "Для онлайн-перевода и скачивания моделей: http, https, socks4, socks5, можно \
                      с логином. Хранится там же, где ключ. Пусто — без прокси.",
                 ))
-                .size(13.0)
+                .size(ui::TEXT_S)
                 .color(p.muted),
             );
         }
@@ -1468,7 +1721,7 @@ impl Settings {
 
     fn privacy(&mut self, ui: &mut egui::Ui) {
         let p = ui::pal(ui.ctx());
-        ui::heading(ui, t("Приватность и сеть"), 24.0);
+        ui::heading(ui, t("Приватность и сеть"), ui::TEXT_XL);
         Frame::new()
             .fill(p.ok.gamma_multiply(0.12))
             .stroke(egui::Stroke::new(1.0, p.ok.gamma_multiply(0.35)))
@@ -1479,7 +1732,7 @@ impl Settings {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(icon::SHIELD_CHECK)
-                            .font(ui::icon_font(22.0))
+                            .font(ui::icon_font(ui::TEXT_XL))
                             .color(p.ok),
                     );
                     ui.label(t(
@@ -1526,9 +1779,9 @@ impl Settings {
         ui.vertical_centered(|ui| {
             ui.add_space(24.0);
             ui::draw_logo(ui, 88.0);
-            ui.label(RichText::new("Snapling").font(ui::semi(26.0)));
+            ui.label(RichText::new("Snapling").font(ui::semi(ui::TEXT_XL)));
             let version = tf("Версия {0} · MIT", &[("0", &snapling_core::VERSION)]);
-            ui.label(RichText::new(version).size(13.0).color(p.muted));
+            ui.label(RichText::new(version).size(ui::TEXT_S).color(p.muted));
             ui.add_space(4.0);
             ui.set_max_width(440.0);
             ui.label(
@@ -1536,7 +1789,7 @@ impl Settings {
                     "Основано на идеях и коде EiSen (MIT, © 2026 Tran Trong Thuc). \
                      Шрифты Inter и JetBrains Mono — OFL. Иконки Phosphor — MIT.",
                 ))
-                .size(13.5)
+                .size(ui::TEXT_S)
                 .color(p.soft),
             );
             ui.add_space(4.0);
@@ -1601,19 +1854,10 @@ impl Settings {
                 .inner
                 .clicked()
             {
-                let (tx, rx) = channel();
-                let ctx = ui.ctx().clone();
-                let proxy = if cfg!(target_os = "linux") { (self.hooks.get_proxy)() } else { None };
-                std::thread::spawn(move || {
-                    let _ = tx.send(snapling_translate::latest_release_with_proxy(proxy.as_deref()));
-                    ctx.request_repaint();
-                });
-                self.update = Some(rx);
-                self.update_text.clear();
-                self.update_page = None;
+                self.check_update();
             }
             if !self.update_text.is_empty() {
-                ui.label(RichText::new(&self.update_text).size(13.0).color(p.muted));
+                ui.label(RichText::new(&self.update_text).size(ui::TEXT_S).color(p.muted));
             }
             if self.hooks.can_update
                 && let Some(setup) = self.update_setup.clone()
@@ -1626,23 +1870,10 @@ impl Settings {
                      Несохранённые правки в редакторе пропадут.")
                 })
             {
-                let (tx, rx) = channel();
-                let ctx = ui.ctx().clone();
-                let dir = self.hooks.models.join("update");
-                self.installed = Arc::default();
-                let progress = self.installed.clone();
-                let proxy = if cfg!(target_os = "linux") { (self.hooks.get_proxy)() } else { None };
-                std::thread::spawn(move || {
-                    let got = snapling_translate::download_setup_with_proxy(&setup, &dir, &progress, proxy.as_deref());
-                    let _ = tx.send(got);
-                    ctx.request_repaint();
-                });
-                self.installing = Some(rx);
-                self.update_text = t("Скачиваю…").into();
+                self.install_update(setup);
             }
             if self.installing.is_some() {
                 ui::centered_download(ui, &self.installed, 280.0);
-                #[cfg(target_os = "linux")]
                 if ui::tone(ui, t("Отменить загрузку"), None, 32.0).clicked() {
                     self.installed.cancel();
                 }
@@ -1660,7 +1891,10 @@ impl Settings {
             self.update = None;
             self.update_text = match reply {
                 Ok(Some(r)) if snapling_translate::is_newer(&r.tag, snapling_core::VERSION) => {
-                    self.update_page = r.page.starts_with("https://github.com/").then_some(r.page);
+                    self.update_page = r
+                        .page
+                        .starts_with("https://github.com/MeowKusTrue/Snapling/releases/")
+                        .then_some(r.page);
                     self.update_setup = if cfg!(target_os = "linux") {
                         r.linux
                     } else {
@@ -1672,11 +1906,15 @@ impl Settings {
                 Ok(None) => t("Выпусков пока нет").into(),
                 Err(e) => e,
             };
+            if std::mem::take(&mut self.install_when_found)
+                && let Some(setup) = self.update_setup.clone()
+            {
+                self.install_update(setup);
+            }
         }
         if let Some(done) = self.installing.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.installing = None;
-            let run = self.hooks.run_update;
-            self.update_text = match done.and_then(|path| run(&path)) {
+            self.update_text = match done {
                 Ok(()) => String::new(),
                 Err(e) => tf("Не получилось: {e}", &[("e", &e)]),
             };
@@ -1732,7 +1970,7 @@ impl Settings {
     fn models_tab(&mut self, ui: &mut egui::Ui) {
         use snapling_translate::{DIRECTIONS, LANGS, Lang, lang_name, paddle};
         let p = ui::pal(ui.ctx());
-        ui::heading(ui, t("Модели"), 24.0);
+        ui::heading(ui, t("Модели"), ui::TEXT_XL);
         let root = self.hooks.models.clone();
         let mut action: Option<(Option<Lang>, bool)> = None;
         let state = |installed: bool, mb: u32| {
@@ -1776,7 +2014,7 @@ impl Settings {
                 "Скачай язык, с которого или на который переводишь. Перевод с немецкого на \
                  русский требует двух языков: немецкого и русского, он идёт через английский.",
             ))
-            .size(13.0)
+            .size(ui::TEXT_S)
             .color(p.muted),
         );
         card(ui, |ui| {
@@ -1847,6 +2085,9 @@ impl eframe::App for Settings {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         ui::preview(&ctx);
+        if !self.welcome {
+            ui::remember_window(&ctx, "settings");
+        }
         self.poll_recording(&ctx);
         self.poll_jobs();
         if self.recording.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -1877,7 +2118,7 @@ impl eframe::App for Settings {
                                 self.welcome(ui);
                                 if !self.store.error.is_empty() {
                                     let e = &self.store.error;
-                                    ui.label(RichText::new(e).size(13.0).color(p.warn));
+                                    ui.label(RichText::new(e).size(ui::TEXT_S).color(p.warn));
                                 }
                             });
                     });

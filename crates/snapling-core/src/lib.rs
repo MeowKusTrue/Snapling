@@ -1,10 +1,12 @@
 pub mod annotate;
 pub mod color;
 pub mod config;
+pub mod fmp4;
 pub mod fonts;
 pub mod history;
 pub mod hotkey;
 pub mod i18n;
+pub mod keys;
 pub mod ocr;
 pub mod pin;
 pub mod project;

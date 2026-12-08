@@ -371,7 +371,7 @@ impl History {
             rect.center(),
             egui::Align2::CENTER_CENTER,
             glyph,
-            ui::icon_font(30.0),
+            ui::icon_font(ui::TEXT_XL),
             p.muted,
         );
     }
@@ -400,7 +400,7 @@ impl History {
             None if e.path.is_empty() => {
                 let mut area = ui.new_child(UiBuilder::new().max_rect(shot.shrink(10.0)));
                 area.set_clip_rect(shot.shrink(10.0).intersect(ui.clip_rect()));
-                area.label(RichText::new(&e.text).size(12.5).color(p.muted));
+                area.label(RichText::new(&e.text).size(ui::TEXT_XS).color(p.muted));
             }
             None => self.placeholder(ui, shot, &e),
         }
@@ -417,15 +417,24 @@ impl History {
         let when = history::when(&e.time, &self.now);
         let width = area
             .painter()
-            .layout_no_wrap(when.clone(), egui::FontId::proportional(12.0), p.muted)
+            .layout_no_wrap(
+                when.clone(),
+                egui::FontId::proportional(ui::TEXT_XS),
+                p.muted,
+            )
             .size()
             .x;
         area.scope(|ui| {
             ui.set_max_width(text.width() - width - 8.0);
-            ui::short(ui, RichText::new(Self::title(&e)).size(13.0).color(p.soft));
+            ui::short(
+                ui,
+                RichText::new(Self::title(&e))
+                    .size(ui::TEXT_S)
+                    .color(p.soft),
+            );
         });
         area.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(RichText::new(when).size(12.0).color(p.muted));
+            ui.label(RichText::new(when).size(ui::TEXT_XS).color(p.muted));
         });
         if self.selected == Some(index) {
             let stroke = egui::Stroke::new(2.0, ui::ACCENT);
@@ -504,12 +513,20 @@ impl History {
             *act = Some(Act::Big(index));
         }
         ui.spacing_mut().item_spacing.y = 2.0;
-        ui::short(ui, RichText::new(Self::title(&e)).font(ui::semi(15.0)));
-        ui::short(ui, RichText::new(self.meta(&e)).size(12.5).color(p.muted));
+        ui::short(
+            ui,
+            RichText::new(Self::title(&e)).font(ui::semi(ui::TEXT_M)),
+        );
+        ui::short(
+            ui,
+            RichText::new(self.meta(&e))
+                .size(ui::TEXT_XS)
+                .color(p.muted),
+        );
         ui.spacing_mut().item_spacing.y = 10.0;
         if !hit.is_empty() {
             let line = format!("«{hit}»");
-            ui::short(ui, RichText::new(line).size(12.5).color(p.warn));
+            ui::short(ui, RichText::new(line).size(ui::TEXT_XS).color(p.warn));
         }
         let rows = if e.path.is_empty() {
             1.0
@@ -536,7 +553,7 @@ impl History {
                     egui::ScrollArea::vertical()
                         .max_height(left - 20.0)
                         .show(ui, |ui| {
-                            ui.label(RichText::new(&e.text).size(12.5).color(p.soft));
+                            ui.label(RichText::new(&e.text).size(ui::TEXT_XS).color(p.soft));
                         });
                 });
         }
@@ -573,8 +590,12 @@ impl History {
                             *act = Some(Act::Big(i));
                         }
                     }
-                    ui.label(RichText::new(Self::title(&e)).font(ui::semi(14.0)));
-                    ui.label(RichText::new(self.meta(&e)).size(12.5).color(p.muted));
+                    ui.label(RichText::new(Self::title(&e)).font(ui::semi(ui::TEXT_S)));
+                    ui.label(
+                        RichText::new(self.meta(&e))
+                            .size(ui::TEXT_XS)
+                            .color(p.muted),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui::tone(ui, t("Редактор"), None, 38.0).clicked() {
                             *act = Some(Act::Edit(index));
@@ -681,7 +702,7 @@ impl History {
                         self.panel_icons(ui);
                         ui.add_space(6.0);
                     }
-                    ui::heading(ui, t("Галерея"), 20.0);
+                    ui::heading(ui, t("Галерея"), ui::TEXT_XL);
                     ui.add_space(8.0);
                     let items = [t("Всё"), t("Сегодня"), t("Неделя")];
                     if let Some(i) = ui::segmented(ui, &items, self.period, 32.0) {
@@ -700,20 +721,32 @@ impl History {
                             .corner_radius(10)
                             .inner_margin(Margin::symmetric(12, 0))
                             .show(ui, |ui| {
-                                ui.set_height(36.0);
+                                ui.set_height(ui::BTN_L);
                                 ui.set_width(ui.available_width().min(280.0));
                                 ui.horizontal_centered(|ui| {
                                     ui.label(
                                         RichText::new(icon::MAGNIFYING_GLASS)
-                                            .font(ui::icon_font(16.0))
+                                            .font(ui::icon_font(ui::TEXT_M))
                                             .color(p.muted),
                                     );
+                                    let clear = !self.query.is_empty();
+                                    let room = if clear {
+                                        ui::BTN_S + ui.spacing().item_spacing.x
+                                    } else {
+                                        0.0
+                                    };
                                     ui.add(
                                         TextEdit::singleline(&mut self.query)
                                             .frame(Frame::NONE)
                                             .hint_text(t("Поиск по тексту на снимках"))
-                                            .desired_width(f32::INFINITY),
+                                            .desired_width((ui.available_width() - room).max(40.0)),
                                     );
+                                    if clear
+                                        && ui::ghost_icon(ui, icon::X, ui::BTN_S, t("Очистить"))
+                                            .clicked()
+                                    {
+                                        self.query.clear();
+                                    }
                                 });
                             });
                     });
@@ -736,7 +769,7 @@ impl History {
                 } else {
                     &self.status
                 };
-                ui.label(RichText::new(text).size(12.5).color(p.muted));
+                ui.label(RichText::new(text).size(ui::TEXT_XS).color(p.muted));
             });
         if let Some(i) = self.selected {
             let hit = visible

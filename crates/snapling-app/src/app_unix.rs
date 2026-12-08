@@ -243,7 +243,15 @@ fn area_of(img: &Shot) -> Rect {
     }
 }
 
+fn not_recording() -> Result<(), String> {
+    match unix::recording() {
+        Some(_) => Err(t("Запись уже идёт.").to_string()),
+        None => Ok(()),
+    }
+}
+
 fn start_recording(cfg: &Config, cap: &unix::Capture, img: &Shot) -> Result<(), String> {
+    not_recording()?;
     let dir = storage::prepare_dir(&save_dir(&cfg.save)?)?;
     let name = storage::render_name(&cfg.save.name, stamp(), "");
     let path = dir.join(name);
@@ -251,10 +259,10 @@ fn start_recording(cfg: &Config, cap: &unix::Capture, img: &Shot) -> Result<(), 
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let (video, gif) = match cfg.record.format {
-        RecordFormat::Mp4 => (storage::unique(path.with_extension("mp4")), None),
+        RecordFormat::Mp4 => (storage::unique(storage::with_ext(&path, "mp4")), None),
         RecordFormat::Gif => (
             temp_file("mp4")?,
-            Some(storage::unique(path.with_extension("gif"))),
+            Some(storage::unique(storage::with_ext(&path, "gif"))),
         ),
     };
     unix::start_recording(
@@ -292,6 +300,7 @@ const SCROLL_WAIT: std::time::Duration = std::time::Duration::from_millis(220);
 const MAX_ROWS: usize = 32_000;
 
 fn long_shot(cap: &unix::Capture, img: &Shot) -> Result<Shot, String> {
+    not_recording()?;
     let area = area_of(img);
     let (origin, scale) = (cap.origin, cap.scale);
     let first = unix::capture_area(area, origin, scale)?;
@@ -425,6 +434,7 @@ pub const ACTIONS: &[&str] = &[
     "--delay",
     "--record",
     "--record-cancel",
+    "--folder",
 ];
 
 /// Exit code of an action flag, `None` for another flag.
@@ -433,6 +443,21 @@ pub fn run_flag(flag: &str) -> Option<i32> {
         return None;
     }
     let cfg = config();
+    if flag == "--folder" {
+        return Some(
+            match save_dir(&cfg.save).and_then(|d| storage::prepare_dir(&d)) {
+                Ok(d) => {
+                    unix::open(&d);
+                    0
+                }
+                Err(e) => {
+                    eprintln!("snapling: {e}");
+                    fail(&cfg, &e);
+                    1
+                }
+            },
+        );
+    }
     #[cfg(target_os = "linux")]
     if let Err((code, e)) = unix::doctor::preflight(flag) {
         eprintln!("snapling: {e}");
@@ -527,6 +552,7 @@ pub fn run_tray() {
         None
     };
     let cfg = config();
+    let _ = std::fs::remove_dir_all(models_dir().join("update"));
     #[cfg(target_os = "linux")]
     if cfg.ui.check_updates
         && let Ok(exe) = std::env::current_exe()
@@ -566,6 +592,7 @@ pub fn run_tray() {
             row(Action::RecognizeText, "--ocr"),
             None,
             Some((t("Галерея").to_string(), "--gallery")),
+            Some((t("Папка снимков").to_string(), "--folder")),
             Some((t("Настройки").to_string(), "--settings")),
             None,
             Some((t("Выход").to_string(), "--quit")),
@@ -606,11 +633,9 @@ pub fn editor_hooks() -> crate::editor::Hooks {
                 Some("jpg" | "jpeg") => Format::Jpeg,
                 _ => Format::Png,
             };
-            let dir = path.parent().unwrap_or(Path::new("."));
-            let file = Path::new(path.file_name().unwrap_or_default());
-            let saved = storage::save_bgra(bgra, w, h, dir, file, format, cfg.jpeg_quality)?;
-            remember(&saved, w, h, "edit", "");
-            Ok(Some(saved))
+            storage::write_bgra(bgra, w, h, &path, format, cfg.jpeg_quality)?;
+            remember(&path, w, h, "edit", "");
+            Ok(Some(path))
         },
         text: |bgra, width, height| {
             let img = Shot {
@@ -660,6 +685,7 @@ pub fn settings_hooks() -> crate::settings::Hooks {
         default_dir: || unix::pictures_dir().map(|p| p.join("Snapling")),
         pick_wav: || unix::pick_file("wav"),
         preview: |cfg, s| unix::play(&sound::load(cfg, s)?),
+        monitors: Vec::new,
     }
 }
 
@@ -674,8 +700,7 @@ pub fn history_hooks() -> crate::history_ui::Hooks {
         copy_text: unix::copy_text,
         copy_file: unix::copy_file,
         edit: |path, _| {
-            let saved = snapling_core::project::path_for(path);
-            if saved.exists() {
+            if let Some(saved) = snapling_core::project::find(path) {
                 return spawn_self("--edit", &saved);
             }
             let (bgra, width, height) = storage::load_bgra(path)?;
@@ -743,35 +768,40 @@ fn run_update(path: &Path) -> Result<(), String> {
 pub fn check_updates() {
     let cfg = config();
     let proxy = unix::secret_get(PROXY);
-    let result = (|| -> Result<(), String> {
-        let Some(release) = snapling_translate::latest_release_with_proxy(proxy.as_deref())? else {
-            return Ok(());
+    let release = match snapling_translate::latest_release_with_proxy(proxy.as_deref()) {
+        Ok(Some(r)) if snapling_translate::is_newer(&r.tag, snapling_core::VERSION) => r,
+        Ok(_) => return,
+        Err(e) => return eprintln!("snapling: update check: {e}"),
+    };
+    let updatable = can_update();
+    if !cfg.ui.auto_update || !updatable {
+        let text = if updatable {
+            tf(
+                "Есть версия {0}. Открой настройки → О программе для обновления.",
+                &[("0", &release.tag)],
+            )
+        } else {
+            tf(
+                "Есть версия {0}. Обнови через пакетный менеджер или тем способом, которым установлен Snapling.",
+                &[("0", &release.tag)],
+            )
         };
-        if !snapling_translate::is_newer(&release.tag, snapling_core::VERSION) {
-            return Ok(());
-        }
-        if !cfg.ui.auto_update || !can_update() {
-            unix::notify(
-                "Snapling",
-                &tf(
-                    "Есть версия {0}. Открой настройки → О программе для обновления.",
-                    &[("0", &release.tag)],
-                ),
-            );
-            return Ok(());
-        }
-        let setup = release
-            .linux
-            .ok_or_else(|| t("В выпуске нет Linux-сборки для этой архитектуры").to_string())?;
-        let staged = snapling_translate::download_setup_with_proxy(
-            &setup,
-            &models_dir().join("update"),
-            &Default::default(),
-            proxy.as_deref(),
-        )?;
-        run_update(&staged)
-    })();
-    if let Err(e) = result {
+        unix::notify("Snapling", &text);
+        return;
+    }
+    let Some(setup) = release.linux else {
+        return eprintln!("snapling: update: no Linux build for this architecture");
+    };
+    let staged = match snapling_translate::download_setup_with_proxy(
+        &setup,
+        &models_dir().join("update"),
+        &Default::default(),
+        proxy.as_deref(),
+    ) {
+        Ok(path) => path,
+        Err(e) => return eprintln!("snapling: update download: {e}"),
+    };
+    if let Err(e) = run_update(&staged) {
         unix::notify("Snapling", &e);
     }
 }

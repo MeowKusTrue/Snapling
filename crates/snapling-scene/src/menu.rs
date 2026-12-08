@@ -7,19 +7,27 @@ pub enum MenuIcon {
     Screen,
     Repeat,
     Delay,
+    Window,
     Record,
+    RecordOpts,
+    CancelRecord,
     Scroll,
     Text,
+    Translate,
     History,
     Folder,
     Settings,
     Quit,
+    /// Option of the recording group, told apart by its number.
+    Opt(u8),
 }
 
 /// Tray menu row, `assets/design/TrayWindows.dc.html`: icon, title, hotkey.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuRow {
     Item(MenuIcon, String, String),
+    /// Indented option with a tick when it is on.
+    Opt(u8, String, bool),
     Line,
 }
 
@@ -50,9 +58,16 @@ pub(crate) fn menu_icon(i: MenuIcon) -> &'static [&'static str] {
             "M 8 3 C 8 9 16 9 16 12 C 16 15 8 15 8 21",
             "M 16 3 C 16 9 8 9 8 12 C 8 15 16 15 16 21",
         ],
-        MenuIcon::Record => icon_data(Button::Record),
+        MenuIcon::Window => &[
+            "M 5 4 H 19 Q 21 4 21 6 V 18 Q 21 20 19 20 H 5 Q 3 20 3 18 V 6 Q 3 4 5 4 Z",
+            "M 3 9 H 21",
+        ],
+        MenuIcon::Record | MenuIcon::RecordOpts => icon_data(Button::Record),
+        MenuIcon::CancelRecord => icon_data(Button::Cancel),
         MenuIcon::Scroll => icon_data(Button::Scroll),
         MenuIcon::Text => icon_data(Button::Text),
+        MenuIcon::Translate => icon_data(Button::Translate),
+        MenuIcon::Opt(_) => &[],
         MenuIcon::History => &[CIRCLE, "M 12 7 V 12 L 15 14"],
         MenuIcon::Folder => &[
             "M 5 5 H 9 L 11 7 H 19 Q 21 7 21 9 V 17 Q 21 19 19 19 H 5 Q 3 19 3 17 V 7 Q 3 5 5 5 Z",
@@ -76,7 +91,7 @@ pub(crate) fn menu_tops(rows: &[MenuRow]) -> (Vec<f32>, f32) {
         .map(|row| {
             let top = y;
             y += match row {
-                MenuRow::Item(..) => MENU_ITEM + 1.0,
+                MenuRow::Item(..) | MenuRow::Opt(..) => MENU_ITEM + 1.0,
                 MenuRow::Line => 8.0,
             };
             top
@@ -94,7 +109,7 @@ pub fn menu_size(rows: &[MenuRow], s: f32) -> (u32, u32) {
 pub fn menu_at(rows: &[MenuRow], s: f32, p: Point) -> Option<usize> {
     let m = MENU_SHADOW * s;
     menu_tops(rows).0.iter().zip(rows).position(|(top, row)| {
-        matches!(row, MenuRow::Item(..))
+        !matches!(row, MenuRow::Line)
             && r(
                 m + MENU_PAD * s,
                 m + top * s,
@@ -156,16 +171,20 @@ pub fn draw_menu(
     let (left, right) = (m + MENU_PAD * s, m + w - MENU_PAD * s);
     for (i, (row, top)) in rows.iter().zip(menu_tops(rows).0).enumerate() {
         let y = m + top * s;
-        let MenuRow::Item(glyph, title, keys) = row else {
-            if let Some(line) = tiny_skia::Rect::from_xywh(
-                left + 4.0 * s,
-                y + 3.0 * s,
-                right - left - 8.0 * s,
-                s.max(1.0),
-            ) {
-                pm.fill_rect(line, &paint(edge), id, None);
+        let (glyph, title, keys, tick) = match row {
+            MenuRow::Item(g, title, keys) => (Some(*g), title, keys.as_str(), false),
+            MenuRow::Opt(_, title, on) => (None, title, "", *on),
+            MenuRow::Line => {
+                if let Some(line) = tiny_skia::Rect::from_xywh(
+                    left + 4.0 * s,
+                    y + 3.0 * s,
+                    right - left - 8.0 * s,
+                    s.max(1.0),
+                ) {
+                    pm.fill_rect(line, &paint(edge), id, None);
+                }
+                continue;
             }
-            continue;
         };
         if hover == Some(i)
             && let Some(p) = rrect(left, y, right - left, MENU_ITEM * s, 5.0 * s)
@@ -173,8 +192,23 @@ pub fn draw_menu(
             pm.fill_path(&p, &paint(over), FillRule::Winding, id, None);
         }
         let cy = y + MENU_ITEM * s / 2.0;
-        icon(pm, menu_icon(*glyph), left + 20.0 * s, cy, 16.0 * s, fg);
-        let x = left + 40.0 * s;
+        let mut x = left + 40.0 * s;
+        match glyph {
+            Some(g) => icon(pm, menu_icon(g), left + 20.0 * s, cy, 16.0 * s, fg),
+            None => {
+                x += 16.0 * s;
+                if tick {
+                    icon(
+                        pm,
+                        &["M 5 12.5 L 10 17.5 L 19 7.5"],
+                        left + 36.0 * s,
+                        cy,
+                        14.0 * s,
+                        fg,
+                    );
+                }
+            }
+        }
         let mut end = right - 12.0 * s;
         if !keys.is_empty() {
             let kw = text_w(&f.regular, keys, 12.0 * s);

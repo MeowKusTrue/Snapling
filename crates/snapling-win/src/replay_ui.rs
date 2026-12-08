@@ -1,10 +1,10 @@
-//! Badge while the replay runs: a dot with the buffer length, unfolding on hover into the buffer
+//! Badge while the replay runs: a dot with the buffer start time, unfolding on hover into the buffer
 //! and a save button. Dragged anywhere; stays out of every capture.
 
 use crate::lparam_point;
 use crate::toast::{blit, helper_window, under_point};
-use snapling_core::i18n::t;
-use snapling_scene::{BADGE_DOT, BADGE_FULL, Badge, badge_on_save, draw_badge};
+use snapling_core::i18n::{t, tf};
+use snapling_scene::{BADGE_DOT, Badge, badge_on_save, badge_size, draw_badge};
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -24,7 +24,10 @@ pub enum BadgeAsk {
     Moved(i32, i32),
 }
 
-const MARGIN: i32 = 12;
+const MARGIN: i32 = 24;
+/// Unfold and fold time.
+const ANIM: Duration = Duration::from_millis(180);
+const ANIM_TIMER: usize = 2;
 /// How long the cursor may be away before the badge folds again.
 const LINGER: Duration = Duration::from_millis(700);
 const SAVED_FOR: Duration = Duration::from_millis(1800);
@@ -36,8 +39,13 @@ struct State {
     begin: Option<Instant>,
     /// Top left of the folded badge, desktop pixels.
     pos: POINT,
+    /// Monitor DPI scale times the size from the config.
     scale: f32,
+    zoom: f32,
+    /// Wanted state and how far the badge is unfolded now, 0..1.
     full: bool,
+    open: f32,
+    tick: Option<Instant>,
     over_save: bool,
     away: Option<Instant>,
     saved: Option<Instant>,
@@ -66,47 +74,94 @@ fn cursor() -> POINT {
 }
 
 /// Default spot: top right of the primary work area.
-fn default_pos() -> POINT {
+fn default_pos(zoom: f32) -> POINT {
     let (work, s) = under_point(POINT::default());
+    let m = (MARGIN as f32 * s) as i32;
     POINT {
-        x: work.right - MARGIN - (BADGE_DOT.0 * s) as i32,
-        y: work.top + MARGIN,
+        x: work.right - m - (BADGE_DOT.0 * s * zoom) as i32,
+        y: work.top + m,
     }
 }
 
-/// Window rectangle for the state: the folded badge, or the unfolded one opening away from the
-/// nearer screen edge, kept inside the work area.
+fn ease(k: f32) -> f32 {
+    let k = k.clamp(0.0, 1.0);
+    k * k * (3.0 - 2.0 * k)
+}
+
+/// Opens to the left: the badge sits in the right half of its screen.
+fn on_right(st: &State) -> bool {
+    let dw = (BADGE_DOT.0 * st.scale) as i32;
+    let (work, _) = under_point(st.pos);
+    st.pos.x + dw / 2 > (work.left + work.right) / 2
+}
+
+/// Window rectangle for the state: the badge as far unfolded as it is now, opening away from
+/// the nearer screen edge, kept inside the work area.
 fn frame(st: &State) -> RECT {
     let s = st.scale;
-    let (dw, dh) = ((BADGE_DOT.0 * s) as i32, (BADGE_DOT.1 * s) as i32);
-    if !st.full {
-        return RECT {
-            left: st.pos.x,
-            top: st.pos.y,
-            right: st.pos.x + dw,
-            bottom: st.pos.y + dh,
-        };
-    }
-    let (fw, fh) = ((BADGE_FULL.0 * s) as i32, (BADGE_FULL.1 * s) as i32);
+    let (dw, dh) = badge_size(0.0, s);
+    let (w, h) = badge_size(ease(st.open), s);
+    let (dw, dh, w, h) = (dw as i32, dh as i32, w as i32, h as i32);
     let (work, _) = under_point(st.pos);
-    let right_half = st.pos.x + dw / 2 > (work.left + work.right) / 2;
-    let left = if right_half {
-        st.pos.x + dw - fw
+    let left = if on_right(st) {
+        st.pos.x + dw - w
     } else {
         st.pos.x
     };
-    let left = left.clamp(work.left, (work.right - fw).max(work.left));
-    let top = (st.pos.y + (dh - fh) / 2).clamp(work.top, (work.bottom - fh).max(work.top));
+    let left = left.clamp(work.left, (work.right - w).max(work.left));
+    let top = (st.pos.y + (dh - h) / 2).clamp(work.top, (work.bottom - h).max(work.top));
     RECT {
         left,
         top,
-        right: left + fw,
-        bottom: top + fh,
+        right: left + w,
+        bottom: top + h,
     }
 }
 
 fn clock(secs: u64) -> String {
-    format!("{}:{:02}", secs / 60, secs % 60)
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+/// Wall clock `ago` seconds back, as (hh:mm, hh:mm:ss).
+fn since(ago: u64) -> (String, String) {
+    let now = crate::local_stamp();
+    let day = i64::from(now.hour) * 3600 + i64::from(now.minute) * 60 + i64::from(now.second);
+    let at = (day - ago as i64).rem_euclid(86_400);
+    let (h, m, s) = (at / 3600, at / 60 % 60, at % 60);
+    (format!("{h:02}:{m:02}"), format!("{h:02}:{m:02}:{s:02}"))
+}
+
+/// Moves `open` toward the wanted state; true while still moving.
+fn step(st: &mut State) -> bool {
+    let to = if st.full { 1.0 } else { 0.0 };
+    let now = Instant::now();
+    let dt = st.tick.map_or(0.016, |t| (now - t).as_secs_f32());
+    st.tick = Some(now);
+    let d = dt / ANIM.as_secs_f32();
+    st.open = if st.open < to {
+        (st.open + d).min(to)
+    } else {
+        (st.open - d).max(to)
+    };
+    if st.open == to {
+        st.tick = None;
+    }
+    st.open != to
+}
+
+/// Starts the 60 fps timer when the badge has somewhere to go.
+fn animate(hwnd: HWND) {
+    let moving = STATE.with_borrow(|st| st.open != if st.full { 1.0 } else { 0.0 });
+    if moving {
+        unsafe {
+            SetTimer(Some(hwnd), ANIM_TIMER, 16, None);
+        }
+    }
 }
 
 fn render() {
@@ -121,12 +176,13 @@ fn render() {
             .begin
             .map_or(0, |b| b.elapsed().as_secs())
             .min(u64::from(st.seconds));
-        let length = format!("{} {}", st.seconds, t("с"));
-        let time = format!("{} / {}", clock(have), clock(u64::from(st.seconds)));
+        let (short, long) = since(have);
+        let since_short = tf("с {время}", &[("время", &short)]);
+        let span = format!("{} · {}", tf("с {время}", &[("время", &long)]), clock(have));
         let saved = st.saved.is_some();
         let badge = Badge {
-            length: &length,
-            time: &time,
+            since: &since_short,
+            span: &span,
             fill: have as f32 / st.seconds.max(1) as f32,
             title: t("Повтор"),
             save: if saved {
@@ -138,7 +194,7 @@ fn render() {
             saved,
             over_save: st.over_save,
         };
-        let (full, s) = (st.full, st.scale);
+        let (open, right, s) = (ease(st.open), on_right(st), st.scale);
         unsafe {
             let _ = SetWindowPos(
                 hwnd,
@@ -150,18 +206,19 @@ fn render() {
                 SWP_NOACTIVATE,
             );
         }
-        blit(hwnd, w, h, |pm| draw_badge(pm, &badge, full, s));
+        blit(hwnd, w, h, |pm| draw_badge(pm, &badge, open, right, s));
     });
 }
 
 /// Shows the badge; `pos` is where it was last dropped.
-pub fn show(seconds: u32, keys: &str, pos: Option<[i32; 2]>) {
+pub fn show(seconds: u32, keys: &str, pos: Option<[i32; 2]>, size: u32) {
     let hwnd = HWND_BADGE.get();
     if hwnd.is_invalid() {
         return;
     }
     STATE.with_borrow_mut(|st| {
-        let pos = pos.map_or_else(default_pos, |[x, y]| POINT { x, y });
+        let zoom = size.clamp(75, 250) as f32 / 100.0;
+        let pos = pos.map_or_else(|| default_pos(zoom), |[x, y]| POINT { x, y });
         let (_, s) = under_point(pos);
         let fresh = st.begin.is_none() || st.seconds != seconds;
         *st = State {
@@ -173,7 +230,8 @@ pub fn show(seconds: u32, keys: &str, pos: Option<[i32; 2]>) {
                 st.begin
             },
             pos,
-            scale: s,
+            scale: s * zoom,
+            zoom,
             ..State::default()
         };
     });
@@ -189,6 +247,7 @@ pub fn hide() {
     STATE.with_borrow_mut(|st| st.begin = None);
     unsafe {
         let _ = KillTimer(Some(hwnd), 1);
+        let _ = KillTimer(Some(hwnd), ANIM_TIMER);
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
 }
@@ -231,11 +290,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                             y: corner.y + dy,
                         };
                         st.full = false;
+                        st.open = 0.0;
+                        st.tick = None;
                         return true;
                     }
                     return false;
                 }
-                let over = st.full && badge_on_save(x, st.scale);
+                let over = st.open >= 1.0 && badge_on_save(x, st.scale);
                 let changed = !st.full || over != st.over_save;
                 st.full = true;
                 st.over_save = over;
@@ -244,6 +305,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             if redraw {
                 render();
             }
+            animate(hwnd);
         }
         WM_LBUTTONDOWN => {
             STATE.with_borrow_mut(|st| st.drag = Some((cursor(), st.pos, false)));
@@ -256,14 +318,21 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             let x = lparam_point(lp).x as f32;
             let ask = STATE.with_borrow_mut(|st| match st.drag.take() {
                 Some((_, _, true)) => {
-                    st.scale = under_point(st.pos).1;
+                    st.scale = under_point(st.pos).1 * st.zoom;
                     Some(BadgeAsk::Moved(st.pos.x, st.pos.y))
                 }
-                Some(_) if st.full && badge_on_save(x, st.scale) => Some(BadgeAsk::Save),
+                Some(_) if st.open >= 1.0 && badge_on_save(x, st.scale) => Some(BadgeAsk::Save),
                 _ => None,
             });
             if ask.is_some() {
                 ASKED.set(ask);
+            }
+            render();
+        }
+        WM_TIMER if wp.0 == ANIM_TIMER => {
+            let moving = STATE.with_borrow_mut(step);
+            if !moving {
+                let _ = unsafe { KillTimer(Some(hwnd), ANIM_TIMER) };
             }
             render();
         }
@@ -279,6 +348,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     }
                 }
             });
+            animate(hwnd);
             render();
         }
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },

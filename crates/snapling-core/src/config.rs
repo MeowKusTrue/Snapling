@@ -179,6 +179,8 @@ auto_games = false
 # Значок поверх экрана, пока пишется повтор: точка, при наведении — кнопка «Сохранить».
 # Не попадает в запись и скриншоты. Перетаскивается мышью, место запоминается.
 badge = true
+# Размер значка в процентах, 75–250.
+badge_size = 125
 
 [app_audio]
 # Имя программы для app_audio = "only" или "except", например "chrome.exe".
@@ -552,6 +554,8 @@ pub struct ReplayCfg {
     pub badge: bool,
     /// Where the badge was dropped, desktop pixels; none: top right of the primary monitor.
     pub badge_pos: Option<[i32; 2]>,
+    /// Badge size, percent.
+    pub badge_size: u32,
 }
 
 impl Default for ReplayCfg {
@@ -565,6 +569,7 @@ impl Default for ReplayCfg {
             auto_games: false,
             badge: true,
             badge_pos: None,
+            badge_size: 125,
         }
     }
 }

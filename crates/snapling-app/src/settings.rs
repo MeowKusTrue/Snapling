@@ -2252,6 +2252,19 @@ impl Settings {
                         &mut rep.badge,
                         ("replay", "badge"),
                     );
+                    if rep.badge {
+                        divider(ui);
+                        row(ui, t("Размер значка"), "", |ui| {
+                            let all = [100, 125, 150, 200];
+                            let now = all.iter().position(|v| *v == rep.badge_size);
+                            let items = ["100%", "125%", "150%", "200%"];
+                            if let Some(i) = segmented(ui, &items, now.unwrap_or(usize::MAX), 30.0)
+                            {
+                                rep.badge_size = all[i];
+                                store.set("replay", "badge_size", i64::from(all[i]));
+                            }
+                        });
+                    }
                 }
                 if rep.enabled || (cfg!(windows) && rep.auto_games) {
                     divider(ui);

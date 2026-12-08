@@ -1304,7 +1304,8 @@ fn apply_replay(cfg: &Config) {
     let on = replay_running() && cfg.replay.badge;
     if on {
         let keys = cfg.hotkeys.save_replay.trim();
-        snapling_win::replay_ui::show(cfg.replay.seconds, keys, cfg.replay.badge_pos);
+        let r = &cfg.replay;
+        snapling_win::replay_ui::show(r.seconds, keys, r.badge_pos, r.badge_size);
     } else {
         snapling_win::replay_ui::hide();
     }
@@ -1337,6 +1338,7 @@ fn restart_replay(cfg: &Config) {
         ReplayCfg {
             badge: false,
             badge_pos: None,
+            badge_size: 0,
             ..cfg.replay
         },
         !cfg.privacy.hide_apps.is_empty(),

@@ -1419,7 +1419,9 @@ fn toggle_replay(cfg: &mut Config) {
         Ok(()) => {
             if let Ok(new) = Config::load_or_create(&path) {
                 cfg.replay = new.replay;
-                REPLAY_KEY.set(None);
+                if want {
+                    REPLAY_KEY.set(None);
+                }
                 apply_replay(cfg);
             }
         }

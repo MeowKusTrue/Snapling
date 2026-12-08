@@ -240,6 +240,8 @@ impl Replay {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        *locked(&self.ring) = Ring::new(15, 0);
+        release_memory();
     }
 }
 
@@ -376,6 +378,18 @@ fn run(rec: Record, rep: ReplayCfg, (flags, ring, error): Job, notify: u32) {
         if !pause(&flags) {
             break;
         }
+    }
+}
+
+/// Hands the freed replay buffer back to Windows instead of keeping it in the heap.
+fn release_memory() {
+    use windows::Win32::System::Memory::{GetProcessHeap, HEAP_FLAGS, HeapCompact};
+    use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    unsafe {
+        if let Ok(heap) = GetProcessHeap() {
+            HeapCompact(heap, HEAP_FLAGS(0));
+        }
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
 }
 

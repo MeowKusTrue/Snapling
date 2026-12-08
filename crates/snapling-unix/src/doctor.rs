@@ -118,18 +118,27 @@ fn tools(d: Desktop) -> Vec<Tool> {
             Need::Extra,
         ),
     ]);
+    list.push(tool(
+        &["gpu-screen-recorder"],
+        "gpu-screen-recorder",
+        "recording on KDE Wayland, replay buffer",
+        Need::Extra,
+    ));
     if crate::kde_wayland() {
-        list.retain(|t| !matches!(t.need, Need::Record | Need::Long));
+        list.retain(|t| t.need != Need::Long);
+    }
+    if crate::kde_wayland() || crate::have_gsr() {
+        list.retain(|t| t.need != Need::Record);
+    }
+    if crate::kde_wayland() && crate::have_gsr() {
+        for t in list.iter_mut().filter(|t| t.names[0] == "ffmpeg") {
+            t.need = Need::Record;
+        }
     }
     list
 }
 
-fn on_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|d| d.join(name))
-        .find(|p| p.is_file())
-}
+use crate::on_path;
 
 /// Graphical session, or why there is none.
 fn session() -> Check {
@@ -269,7 +278,15 @@ pub fn run(dirs: &[(&str, PathBuf)]) -> Vec<Check> {
                 format!("KGlobalAccel unavailable: {e}"),
             ),
         });
-        out.push(check("record/long", Level::Warn, crate::kde_unsupported()));
+        out.push(if crate::have_gsr() {
+            check(
+                "record",
+                Level::Ok,
+                "gpu-screen-recorder via xdg-desktop-portal (long screenshots unsupported)",
+            )
+        } else {
+            check("record/long", Level::Warn, crate::gsr_missing())
+        });
     }
     out.push(match std::env::var_os("XDG_RUNTIME_DIR") {
         Some(p) if Path::new(&p).is_dir() => check("runtime", Level::Ok, p.to_string_lossy()),
@@ -454,13 +471,16 @@ pub fn preflight(flag: &str) -> Result<(), (i32, String)> {
     if s.level == Level::Fail {
         return Err((4, s.detail));
     }
-    if crate::kde_wayland() && matches!(flag, "--record" | "--long") {
+    if crate::kde_wayland() && flag == "--long" {
         return Err((1, crate::kde_unsupported().into()));
+    }
+    if crate::kde_wayland() && flag == "--record" && !crate::have_gsr() {
+        return Err((1, crate::gsr_missing().into()));
     }
     let extra = match flag {
         "--record" => Need::Record,
         "--long" => Need::Long,
-        "--record-cancel" => return Ok(()),
+        "--record-cancel" | "--save-replay" => return Ok(()),
         _ => Need::Core,
     };
     let lost: Vec<Tool> = tools(desktop())

@@ -1721,6 +1721,7 @@ impl Settings {
                 "--screen",
                 "--delay",
                 "--record",
+                "--save-replay",
                 "--long",
                 "--ocr",
                 "--ocr-translate",

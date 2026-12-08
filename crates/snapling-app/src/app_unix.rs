@@ -272,6 +272,8 @@ fn start_recording(cfg: &Config, cap: &unix::Capture, img: &Shot) -> Result<(), 
         cfg.record.fps,
         &video,
         gif,
+        cfg.record.system_audio,
+        cfg.record.mic,
     )?;
     play(cfg, Sound::Capture);
     unix::notify(
@@ -282,7 +284,33 @@ fn start_recording(cfg: &Config, cap: &unix::Capture, img: &Shot) -> Result<(), 
 }
 
 fn stop_recording(cfg: &Config, run: unix::Running) {
-    match unix::stop_recording(run) {
+    recorded(cfg, unix::stop_recording(run));
+}
+
+#[cfg(target_os = "linux")]
+fn start_replay(cfg: &Config) {
+    unix::replay_stop();
+    if !cfg.replay.enabled || !unix::have_gsr() {
+        return;
+    }
+    let started = save_dir(&cfg.save)
+        .and_then(|d| storage::prepare_dir(&d))
+        .and_then(|dir| {
+            unix::replay_start(
+                cfg.replay.seconds,
+                cfg.replay.fps,
+                &dir,
+                cfg.record.system_audio,
+                cfg.replay.mic,
+            )
+        });
+    if let Err(e) = started {
+        unix::warn(&e);
+    }
+}
+
+fn recorded(cfg: &Config, res: Result<PathBuf, String>) {
+    match res {
         Ok(path) => {
             remember(&path, 0, 0, "record", "");
             if cfg.capture.copy {
@@ -434,6 +462,7 @@ pub const ACTIONS: &[&str] = &[
     "--delay",
     "--record",
     "--record-cancel",
+    "--save-replay",
     "--folder",
 ];
 
@@ -496,6 +525,10 @@ pub fn run_flag(flag: &str) -> Option<i32> {
                     let _ = std::fs::remove_file(path);
                 }
             }
+            Ok(true)
+        }
+        "--save-replay" => {
+            recorded(&cfg, unix::replay_save());
             Ok(true)
         }
         "--record" => match unix::recording() {
@@ -588,6 +621,7 @@ pub fn run_tray() {
             row(Action::DelayedRegion, "--delay"),
             row(Action::Record, "--record"),
             Some((t("Отменить запись").to_string(), "--record-cancel")),
+            row(Action::SaveReplay, "--save-replay"),
             row(Action::LongShot, "--long"),
             row(Action::RecognizeText, "--ocr"),
             None,
@@ -599,9 +633,11 @@ pub fn run_tray() {
         ];
         let icon = crate::icon::frame_spark(32, [0xFF; 3], [0xFF, 0x8A, 0x1F]);
         let shutdown = Some(instance.shutdown_flag());
+        start_replay(&cfg);
         if let Err(e) = snapling_unix::tray::run_forever(rows, argb(&icon), shutdown) {
             unix::warn(&e);
         }
+        unix::replay_stop();
     }
     #[cfg(not(target_os = "linux"))]
     {

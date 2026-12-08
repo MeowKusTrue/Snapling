@@ -692,6 +692,8 @@ pub struct Running {
     pub pid: u32,
     pub path: PathBuf,
     pub gif: Option<PathBuf>,
+    /// ffmpeg `crop=` filter to cut the area out of a whole-screen stream after stop.
+    pub crop: Option<String>,
 }
 
 fn state_text(r: &Running) -> String {
@@ -699,7 +701,8 @@ fn state_text(r: &Running) -> String {
         .gif
         .as_ref()
         .map_or(String::new(), |g| g.display().to_string());
-    format!("{}\n{}\n{gif}\n", r.pid, r.path.display())
+    let crop = r.crop.as_deref().unwrap_or("");
+    format!("{}\n{}\n{gif}\n{crop}\n", r.pid, r.path.display())
 }
 
 fn parse_state(text: &str) -> Option<Running> {
@@ -707,17 +710,269 @@ fn parse_state(text: &str) -> Option<Running> {
     let pid = lines.next()?.parse().ok()?;
     let path = PathBuf::from(lines.next()?);
     let gif = lines.next().filter(|l| !l.is_empty()).map(PathBuf::from);
-    Some(Running { pid, path, gif })
+    let crop = lines.next().filter(|l| !l.is_empty()).map(String::from);
+    Some(Running {
+        pid,
+        path,
+        gif,
+        crop,
+    })
+}
+
+const GSR: &str = "gpu-screen-recorder";
+
+pub(crate) fn on_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
+}
+
+pub fn have_gsr() -> bool {
+    on_path(GSR).is_some()
+}
+
+pub fn gsr_missing() -> &'static str {
+    t("Для записи экрана в KDE Wayland установите gpu-screen-recorder")
+}
+
+/// Connected outputs, from the kernel's DRM status files.
+fn monitor_count() -> usize {
+    let Ok(dir) = std::fs::read_dir("/sys/class/drm") else {
+        return 0;
+    };
+    dir.flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains('-'))
+        .filter(|e| {
+            std::fs::read_to_string(e.path().join("status")).is_ok_and(|s| s.trim() == "connected")
+        })
+        .count()
+}
+
+const RECORDERS: &[&str] = &["gpu-screen", "wf-recorder", "ffmpeg"];
+
+/// `pid` is alive (not a zombie) and is one of `names`. Without `/proc` it is assumed alive.
+fn is_proc(pid: u32, names: &[&str]) -> bool {
+    if !Path::new("/proc/self").exists() {
+        return true;
+    }
+    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    let zombie = stat
+        .rsplit(')')
+        .next()
+        .is_some_and(|r| r.trim_start().starts_with('Z'));
+    !zombie && names.iter().any(|n| comm.starts_with(n))
+}
+
+fn wait_gone(pid: u32, ticks: u32) {
+    for _ in 0..ticks {
+        if !Path::new(&format!("/proc/{pid}")).exists() || !is_proc(pid, RECORDERS) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Backend {
+    GsrPortal,
+    GsrRegion,
+    WfRecorder,
+    Ffmpeg,
+}
+
+fn pick_backend(d: Desktop, portal: bool, gsr: bool, wf: bool) -> Option<Backend> {
+    match d {
+        Desktop::Mac => None,
+        Desktop::X11 if gsr => Some(Backend::GsrRegion),
+        Desktop::X11 => Some(Backend::Ffmpeg),
+        _ if gsr && (portal || !wf) => Some(Backend::GsrPortal),
+        _ if !portal => Some(Backend::WfRecorder),
+        _ => None,
+    }
+}
+
+fn strs(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}
+
+/// `WxH+X+Y` in layout units, sides even.
+fn gsr_region(area: Rect, origin: (i32, i32), scale: f32) -> String {
+    let unit = |v: i32| (v as f32 / scale).round() as i32;
+    format!(
+        "{}x{}+{}+{}",
+        unit(area.width) & !1,
+        unit(area.height) & !1,
+        origin.0 + unit(area.left),
+        origin.1 + unit(area.top)
+    )
+}
+
+/// ffmpeg crop of the shot's pixels out of a whole-screen stream of the one monitor,
+/// clamped to the stream size.
+fn crop_filter(area: Rect) -> String {
+    format!(
+        "crop=w=trunc(min({}\\,iw)/2)*2:h=trunc(min({}\\,ih)/2)*2:x=min({}\\,iw-out_w):y=min({}\\,ih-out_h)",
+        area.width,
+        area.height,
+        area.left.max(0),
+        area.top.max(0)
+    )
+}
+
+fn gsr_audio(args: &mut Vec<String>, system: bool, mic: bool) {
+    if system {
+        args.extend(strs(&["-a", "default_output"]));
+    }
+    if mic {
+        args.extend(strs(&["-a", "default_input"]));
+    }
+}
+
+fn gsr_record_args(
+    region: Option<&str>,
+    fps: u32,
+    path: &Path,
+    system: bool,
+    mic: bool,
+) -> Vec<String> {
+    let mut args = match region {
+        Some(r) => strs(&["-w", "region", "-region", r]),
+        None => strs(&["-w", "portal", "-restore-portal-session", "yes"]),
+    };
+    args.extend(strs(&["-f", &fps.to_string(), "-c", "mp4"]));
+    args.extend(strs(&["-o", &path.display().to_string()]));
+    gsr_audio(&mut args, system, mic);
+    args
+}
+
+fn gsr_replay_args(
+    portal: bool,
+    seconds: u32,
+    fps: u32,
+    dir: &Path,
+    system: bool,
+    mic: bool,
+) -> Vec<String> {
+    let mut args = if portal {
+        strs(&["-w", "portal", "-restore-portal-session", "yes"])
+    } else {
+        strs(&["-w", "screen"])
+    };
+    args.extend(strs(&["-r", &seconds.to_string(), "-f", &fps.to_string()]));
+    args.extend(strs(&["-c", "mp4", "-o", &dir.display().to_string()]));
+    gsr_audio(&mut args, system, mic);
+    args
+}
+
+/// `with_parent`: the child gets SIGINT when this process dies (Linux).
+fn spawn_quiet(tool: &str, args: &[String], with_parent: bool) -> Result<u32, String> {
+    let mut cmd = Command::new(tool);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "linux")]
+    if with_parent {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: prctl is async-signal-safe and touches no memory of ours.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGINT);
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = with_parent;
+    cmd.spawn()
+        .map(|c| c.id())
+        .map_err(|_| tf("Не найдена программа {0}", &[("0", &tool)]))
+}
+
+fn replay_state() -> PathBuf {
+    runtime_dir().join("snapling-replay")
+}
+
+/// pid and folder of the running replay buffer.
+fn replay_running() -> Option<(u32, PathBuf)> {
+    let text = std::fs::read_to_string(replay_state()).ok()?;
+    let mut lines = text.lines();
+    let pid = lines.next()?.parse().ok()?;
+    is_proc(pid, &["gpu-screen"]).then(|| (pid, PathBuf::from(lines.next().unwrap_or(""))))
+}
+
+/// Replay buffer of the last `seconds` in `dir`; needs `gpu-screen-recorder`.
+pub fn replay_start(
+    seconds: u32,
+    fps: u32,
+    dir: &Path,
+    system: bool,
+    mic: bool,
+) -> Result<(), String> {
+    replay_stop();
+    let args = gsr_replay_args(
+        desktop() != Desktop::X11,
+        seconds.clamp(2, 86400),
+        fps,
+        dir,
+        system,
+        mic,
+    );
+    let pid = spawn_quiet(GSR, &args, true)?;
+    std::fs::write(replay_state(), format!("{pid}\n{}\n", dir.display())).map_err(|e| e.to_string())
+}
+
+/// Stops the replay buffer without saving.
+pub fn replay_stop() {
+    if let Some((pid, _)) = replay_running() {
+        let _ = output("kill", &["-INT", &pid.to_string()]);
+        wait_gone(pid, 50);
+    }
+    let _ = std::fs::remove_file(replay_state());
+}
+
+/// Asks the replay buffer to save and returns the new file.
+pub fn replay_save() -> Result<PathBuf, String> {
+    let (pid, dir) = replay_running().ok_or(t("Повтор не запущен"))?;
+    let list = || -> Vec<PathBuf> {
+        std::fs::read_dir(&dir)
+            .map(|d| {
+                d.flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                            n.starts_with("Replay_") && n.ends_with(".mp4") && !n.contains(".crop")
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let before = list();
+    output("kill", &["-USR1", &pid.to_string()])?;
+    let newest = || list().into_iter().find(|p| !before.contains(p));
+    for _ in 0..60 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if let Some(path) = newest() {
+            let size = std::fs::metadata(&path).map(|m| m.len());
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            if size.is_ok() && size.ok() == std::fs::metadata(&path).ok().map(|m| m.len()) {
+                return Ok(path);
+            }
+        }
+    }
+    Err(t("Повтор не сохранён").into())
 }
 
 pub fn recording() -> Option<Running> {
     let run = parse_state(&std::fs::read_to_string(record_state()).ok()?)?;
-    let alive =
-        !Path::new("/proc/self").exists() || Path::new(&format!("/proc/{}", run.pid)).exists();
-    alive.then_some(run)
+    is_proc(run.pid, RECORDERS).then_some(run)
 }
 
 /// Starts the recorder for an area of the shot. `gif`: where the final GIF goes after stop.
+#[allow(clippy::too_many_arguments)]
 pub fn start_recording(
     area: Rect,
     origin: (i32, i32),
@@ -725,12 +980,34 @@ pub fn start_recording(
     fps: u32,
     path: &Path,
     gif: Option<PathBuf>,
+    system_audio: bool,
+    mic: bool,
 ) -> Result<(), String> {
-    if kde_wayland() {
-        return Err(kde_unsupported().into());
-    }
-    let (tool, args): (&str, Vec<String>) = match desktop() {
-        Desktop::Hyprland | Desktop::Wayland => (
+    let backend = pick_backend(
+        desktop(),
+        kde_wayland(),
+        have_gsr(),
+        on_path("wf-recorder").is_some(),
+    );
+    let mut crop = None;
+    let (tool, args): (&str, Vec<String>) = match backend {
+        Some(Backend::GsrRegion) => (
+            GSR,
+            gsr_record_args(
+                Some(&gsr_region(area, origin, scale)),
+                fps,
+                path,
+                system_audio,
+                mic,
+            ),
+        ),
+        Some(Backend::GsrPortal) => {
+            if monitor_count() <= 1 {
+                crop = Some(crop_filter(area));
+            }
+            (GSR, gsr_record_args(None, fps, path, system_audio, mic))
+        }
+        Some(Backend::WfRecorder) => (
             "wf-recorder",
             vec![
                 "-g".into(),
@@ -742,7 +1019,7 @@ pub fn start_recording(
                 "-y".into(),
             ],
         ),
-        Desktop::X11 => (
+        Some(Backend::Ffmpeg) => (
             "ffmpeg",
             vec![
                 "-y".into(),
@@ -762,19 +1039,14 @@ pub fn start_recording(
                 path.display().to_string(),
             ],
         ),
-        Desktop::Mac => return Err(t("Запись здесь не поддерживается").into()),
+        None if desktop() == Desktop::Mac => return Err(t("Запись здесь не поддерживается").into()),
+        None => return Err(gsr_missing().into()),
     };
-    let child = Command::new(tool)
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| tf("Не найдена программа {0}", &[("0", &tool)]))?;
     let state = Running {
-        pid: child.id(),
+        pid: spawn_quiet(tool, &args, false)?,
         path: path.to_path_buf(),
         gif,
+        crop,
     };
     std::fs::write(record_state(), state_text(&state)).map_err(|e| e.to_string())
 }
@@ -782,21 +1054,27 @@ pub fn start_recording(
 /// Stops the running recorder, makes the GIF if one was asked for, returns the final file.
 pub fn stop_recording(run: Running) -> Result<PathBuf, String> {
     let _ = std::fs::remove_file(record_state());
-    output("kill", &["-INT", &run.pid.to_string()])?;
-    let proc = PathBuf::from(format!("/proc/{}", run.pid));
-    for _ in 0..50 {
-        if !proc.exists() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+    if is_proc(run.pid, RECORDERS) {
+        output("kill", &["-INT", &run.pid.to_string()])?;
+        wait_gone(run.pid, 50);
     }
+    let from = run.path.to_string_lossy().to_string();
     let Some(gif) = run.gif else {
+        if let Some(crop) = &run.crop {
+            let tmp = run.path.with_extension("crop.mp4");
+            let to = tmp.to_string_lossy().to_string();
+            output(
+                "ffmpeg",
+                &["-y", "-i", &from, "-vf", crop, "-c:a", "copy", &to],
+            )?;
+            std::fs::rename(&tmp, &run.path).map_err(|e| e.to_string())?;
+        }
         return Ok(run.path);
     };
-    let from = run.path.to_string_lossy().to_string();
     let to = gif.to_string_lossy().to_string();
-    let filter = "scale='min(960,iw)':-2,split[a][b];[a]palettegen[p];[b][p]paletteuse";
-    output("ffmpeg", &["-y", "-i", &from, "-vf", filter, &to])?;
+    let tail = "scale='min(960,iw)':-2,split[a][b];[a]palettegen[p];[b][p]paletteuse";
+    let filter = run.crop.map_or(tail.to_string(), |c| format!("{c},{tail}"));
+    output("ffmpeg", &["-y", "-i", &from, "-vf", &filter, &to])?;
     let _ = std::fs::remove_file(&run.path);
     Ok(gif)
 }
@@ -960,14 +1238,104 @@ mod tests {
             pid: 42,
             path: "/tmp/a.mp4".into(),
             gif: Some("/tmp/a.gif".into()),
+            crop: Some("crop=2:2:0:0".into()),
         };
         assert_eq!(parse_state(&state_text(&run)), Some(run));
         let plain = Running {
             pid: 7,
             path: "/tmp/b.mp4".into(),
             gif: None,
+            crop: None,
         };
         assert_eq!(parse_state(&state_text(&plain)), Some(plain));
+    }
+
+    fn area() -> Rect {
+        Rect {
+            left: 11,
+            top: 21,
+            width: 201,
+            height: 101,
+        }
+    }
+
+    #[test]
+    fn backend_order() {
+        use Backend::*;
+        let pick = pick_backend;
+        assert_eq!(pick(Desktop::Wayland, true, true, false), Some(GsrPortal));
+        assert_eq!(pick(Desktop::Wayland, true, false, true), None);
+        assert_eq!(pick(Desktop::Hyprland, false, true, true), Some(WfRecorder));
+        assert_eq!(pick(Desktop::Hyprland, false, true, false), Some(GsrPortal));
+        assert_eq!(pick(Desktop::X11, false, true, false), Some(GsrRegion));
+        assert_eq!(pick(Desktop::X11, false, false, false), Some(Ffmpeg));
+        assert_eq!(pick(Desktop::Mac, false, true, true), None);
+    }
+
+    #[test]
+    fn gsr_args_for_portal_region_and_replay() {
+        let out = Path::new("/v/a.mp4");
+        assert_eq!(
+            gsr_record_args(None, 30, out, true, true),
+            strs(&[
+                "-w",
+                "portal",
+                "-restore-portal-session",
+                "yes",
+                "-f",
+                "30",
+                "-c",
+                "mp4",
+                "-o",
+                "/v/a.mp4",
+                "-a",
+                "default_output",
+                "-a",
+                "default_input"
+            ])
+        );
+        let region = gsr_region(area(), (100, 50), 2.0);
+        assert_eq!(region, "100x50+106+61");
+        assert_eq!(
+            gsr_record_args(Some(&region), 60, out, false, false),
+            strs(&[
+                "-w",
+                "region",
+                "-region",
+                "100x50+106+61",
+                "-f",
+                "60",
+                "-c",
+                "mp4",
+                "-o",
+                "/v/a.mp4"
+            ])
+        );
+        assert_eq!(
+            gsr_replay_args(false, 60, 30, Path::new("/v"), true, false),
+            strs(&[
+                "-w",
+                "screen",
+                "-r",
+                "60",
+                "-f",
+                "30",
+                "-c",
+                "mp4",
+                "-o",
+                "/v",
+                "-a",
+                "default_output"
+            ])
+        );
+    }
+
+    #[test]
+    fn crop_has_even_sides() {
+        assert_eq!(
+            crop_filter(area()),
+            "crop=w=trunc(min(201\\,iw)/2)*2:h=trunc(min(101\\,ih)/2)*2:x=min(11\\,iw-out_w):y=min(21\\,ih-out_h)"
+        );
     }
 
     #[test]

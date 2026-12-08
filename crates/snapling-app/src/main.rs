@@ -112,6 +112,7 @@ Usage: snapling [OPTION] [FILE]
       --ocr-translate    Recognize and translate a region (Linux/macOS)
       --record           Start or stop recording (Linux/macOS)
       --record-cancel    Cancel recording and delete its file (Linux/macOS)
+      --save-replay      Save the replay buffer (Linux, gpu-screen-recorder)
       --long             Take a scrolling screenshot (Linux/macOS)
       --delay            Select after the configured delay (Linux/macOS)
       --settings         Open settings

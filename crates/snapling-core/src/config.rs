@@ -110,6 +110,8 @@ quality = 1
 # Звук в MP4: то, что играет в колонках, и микрофон. В GIF звука нет.
 system_audio = true
 mic = false
+# Звук системы: all — весь, only — только приложение exe, except — всё, кроме него.
+app_audio = "all"
 # Только MP4: подсвечивать клики мыши кольцом.
 clicks = false
 # Только MP4: клавиши внизу кадра. "off" — нет, "shortcuts" — только сочетания (Ctrl+S, Esc, F5),
@@ -127,6 +129,10 @@ fps = 60
 max_mb = 512
 # Микрофон в повторе. Системный звук берётся из [record] system_audio.
 mic = false
+
+[app_audio]
+# Имя программы для app_audio = "only" или "except", например "chrome.exe".
+exe = ""
 
 [history]
 # Сколько дней хранить записи галереи, 0 — всегда.
@@ -194,6 +200,7 @@ pub struct Config {
     pub capture: Capture,
     pub record: Record,
     pub replay: ReplayCfg,
+    pub app_audio: AppAudioCfg,
     pub history: HistoryCfg,
     pub sound: SoundCfg,
     pub privacy: Privacy,
@@ -282,12 +289,39 @@ pub struct Record {
     pub system_audio: bool,
     /// MP4 only: the default microphone.
     pub mic: bool,
+    /// MP4 only: which programs' sound goes in; the program is `[app_audio] exe`.
+    pub app_audio: AppAudio,
     pub scale: Scale,
     pub monitor: u32,
     /// MP4 only: rings around mouse clicks.
     pub clicks: bool,
     /// MP4 only: pressed keys in a pill at the bottom.
     pub keys: KeysMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppAudio {
+    #[default]
+    All,
+    Only,
+    Except,
+}
+
+impl AppAudio {
+    pub fn key(self) -> &'static str {
+        match self {
+            AppAudio::All => "all",
+            AppAudio::Only => "only",
+            AppAudio::Except => "except",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AppAudioCfg {
+    pub exe: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -342,6 +376,7 @@ impl Default for Record {
             quality: 1,
             system_audio: true,
             mic: false,
+            app_audio: AppAudio::All,
             scale: Scale::Source,
             monitor: 0,
             clicks: false,

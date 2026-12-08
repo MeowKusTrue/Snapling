@@ -686,6 +686,7 @@ pub fn settings_hooks() -> crate::settings::Hooks {
         pick_wav: || unix::pick_file("wav"),
         preview: |cfg, s| unix::play(&sound::load(cfg, s)?),
         monitors: Vec::new,
+        audio_apps: Vec::new,
     }
 }
 

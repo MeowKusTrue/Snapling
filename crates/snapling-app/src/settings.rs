@@ -7,8 +7,8 @@ use eframe::egui::{self, Align, Color32, Frame, Layout, Margin, RichText, Sense,
 use egui_phosphor::regular as icon;
 use snapling_core::color::ColorFormat;
 use snapling_core::config::{
-    Action, Config, Engine, Format, Hotkeys, KeysMode, Online, PanelSide, RecordFormat, Scale,
-    SelectSound, SoundCfg, SoundPack, Theme, TrayIcon,
+    Action, AppAudio, Config, Engine, Format, Hotkeys, KeysMode, Online, PanelSide, RecordFormat,
+    Scale, SelectSound, SoundCfg, SoundPack, Theme, TrayIcon,
 };
 use snapling_core::hotkey::{self, Hotkey};
 use snapling_core::i18n;
@@ -91,6 +91,8 @@ pub struct Hooks {
     /// Plays one sound as these settings would.
     pub preview: fn(&SoundCfg, Sound) -> Result<(), String>,
     pub monitors: fn() -> Vec<MonitorOpt>,
+    /// Programs that play sound now.
+    pub audio_apps: fn() -> Vec<String>,
 }
 
 /// What the app window opens on.
@@ -249,6 +251,8 @@ struct Settings {
     /// Why the last pressed combo was refused.
     refused: Option<(Action, String)>,
     proxy: String,
+    /// Programs offered for `[app_audio] exe`; read again each time the list opens.
+    audio_apps: Option<Vec<String>>,
     /// Row of the model being downloaded and its result.
     fetching: Option<(String, Receiver<Result<(), String>>)>,
     fetched: Arc<Progress>,
@@ -278,6 +282,7 @@ impl Settings {
             },
             autostart: (hooks.autostart)(),
             proxy: (hooks.get_proxy)().unwrap_or_default(),
+            audio_apps: None,
             hooks,
             tab: if page == Page::Update {
                 Tab::About
@@ -1188,6 +1193,8 @@ impl Settings {
         let store = &mut self.store;
         let rec = &mut self.cfg.record;
         let rep = &mut self.cfg.replay;
+        let app = &mut self.cfg.app_audio;
+        let (list_hook, apps) = (self.hooks.audio_apps, &mut self.audio_apps);
         ui::heading(ui, t("Запись"), ui::TEXT_XL);
         caption(ui, t("Видео"));
         card(ui, |ui| {
@@ -1304,6 +1311,65 @@ impl Settings {
                     &mut rec.system_audio,
                     ("record", "system_audio"),
                 );
+                if rec.system_audio {
+                    divider(ui);
+                    row(
+                        ui,
+                        t("Чей звук"),
+                        t(
+                            "Звук одной программы или всего, кроме неё. Нужна Windows 10 2004 или новее.",
+                        ),
+                        |ui| {
+                            let items = [
+                                t("Весь звук"),
+                                t("Только приложение"),
+                                t("Кроме приложения"),
+                            ];
+                            let now = [AppAudio::All, AppAudio::Only, AppAudio::Except]
+                                .iter()
+                                .position(|m| *m == rec.app_audio)
+                                .unwrap_or(0);
+                            if let Some(i) = segmented(ui, &items, now, 30.0) {
+                                rec.app_audio =
+                                    [AppAudio::All, AppAudio::Only, AppAudio::Except][i];
+                                store.set("record", "app_audio", rec.app_audio.key());
+                            }
+                        },
+                    );
+                    if rec.app_audio != AppAudio::All {
+                        divider(ui);
+                        row(
+                            ui,
+                            t("Программа"),
+                            t("Имя файла, например chrome.exe."),
+                            |ui| {
+                                let list = egui::ComboBox::from_id_salt("app_audio_exe")
+                                    .selected_text("")
+                                    .width(24.0)
+                                    .show_ui(ui, |ui| {
+                                        for name in apps.get_or_insert_with(list_hook) {
+                                            if ui
+                                                .selectable_label(app.exe == *name, name.as_str())
+                                                .clicked()
+                                            {
+                                                app.exe = name.clone();
+                                                store.set("app_audio", "exe", app.exe.as_str());
+                                            }
+                                        }
+                                    });
+                                if list.inner.is_none() {
+                                    *apps = None;
+                                }
+                                let edit = ui.add(
+                                    egui::TextEdit::singleline(&mut app.exe).desired_width(190.0),
+                                );
+                                if edit.lost_focus() {
+                                    store.set("app_audio", "exe", app.exe.trim());
+                                }
+                            },
+                        );
+                    }
+                }
                 divider(ui);
                 Self::flag(
                     ui,

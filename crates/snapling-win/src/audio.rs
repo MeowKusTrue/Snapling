@@ -1,19 +1,39 @@
-//! Sound for MP4 recordings: what the speakers play (WASAPI loopback) and the microphone, each
-//! on its own thread, converted by Windows to 48 kHz stereo float and mixed into one track.
+//! Sound for MP4 recordings: what the speakers play (WASAPI loopback, or the loopback of one
+//! program and its children) and the microphone, each on its own thread, converted by Windows to
+//! 48 kHz stereo float and mixed into one track.
 
+use snapling_core::config::AppAudio;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient,
-    IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, eCapture, eConsole,
-    eRender,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+    AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
+    AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
+    ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
+    IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
+    IAudioCaptureClient, IAudioClient, IAudioSessionControl2, IAudioSessionManager2,
+    IMMDeviceEnumerator, MMDeviceEnumerator, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+    WAVEFORMATEX, eCapture, eConsole, eRender,
+};
+use windows::Win32::System::Com::StructuredStorage::{
+    PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    BLOB, CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    IAgileObject, IAgileObject_Impl,
 };
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Variant::VT_BLOB;
+use windows::core::{Interface, implement};
 
 pub const RATE: u32 = 48_000;
 pub const CHANNELS: u32 = 2;
@@ -32,6 +52,226 @@ struct Source {
 
 type Device = (IAudioClient, IAudioCaptureClient, String);
 
+/// What the speakers part of the mix takes.
+pub enum SystemSound {
+    Off,
+    All,
+    /// Only this program (file name) and its child processes.
+    Only(String),
+    /// Everything but this program.
+    Except(String),
+}
+
+type Claims = Arc<Mutex<std::collections::HashSet<u32>>>;
+
+#[derive(Clone)]
+enum Kind {
+    Mic,
+    Loopback,
+    /// Roots taken by the sources of one mix, so each reads its own tree.
+    App {
+        exe: String,
+        include: bool,
+        claims: Claims,
+    },
+}
+
+static APP_EXE: Mutex<String> = Mutex::new(String::new());
+
+/// The program `[app_audio] exe` names, for `system_sound`.
+pub fn set_app_exe(exe: &str) {
+    if let Ok(mut g) = APP_EXE.lock() {
+        *g = exe.trim().to_string();
+    }
+}
+
+pub fn system_sound(on: bool, mode: AppAudio) -> SystemSound {
+    let exe = APP_EXE.lock().map(|g| g.clone()).unwrap_or_default();
+    match mode {
+        _ if !on => SystemSound::Off,
+        AppAudio::Only => SystemSound::Only(exe),
+        AppAudio::Except => SystemSound::Except(exe),
+        AppAudio::All => SystemSound::All,
+    }
+}
+
+fn file_name(exe: &str) -> &str {
+    exe.trim().rsplit(['\\', '/']).next().unwrap_or("")
+}
+
+/// Process ids named `exe` whose parent is not also named `exe`: the roots of their trees.
+/// `list` is (pid, parent pid, file name).
+fn roots(list: &[(u32, u32, String)], exe: &str) -> Vec<u32> {
+    let exe = file_name(exe);
+    let same: Vec<u32> = list
+        .iter()
+        .filter(|p| !exe.is_empty() && p.2.eq_ignore_ascii_case(exe))
+        .map(|p| p.0)
+        .collect();
+    let parent = |pid: u32| list.iter().find(|p| p.0 == pid).map(|p| p.1);
+    same.iter()
+        .copied()
+        .filter(|pid| {
+            let mut up = parent(*pid);
+            for _ in 0..64 {
+                match up {
+                    Some(a) if a == *pid => return false,
+                    Some(a) if same.contains(&a) => return false,
+                    Some(a) => up = parent(a),
+                    None => break,
+                }
+            }
+            true
+        })
+        .collect()
+}
+
+fn processes() -> Vec<(u32, u32, String)> {
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return out;
+        };
+        let mut e = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut more = Process32FirstW(snap, &mut e).is_ok();
+        while more {
+            let len = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(260);
+            out.push((
+                e.th32ProcessID,
+                e.th32ParentProcessID,
+                String::from_utf16_lossy(&e.szExeFile[..len]),
+            ));
+            more = Process32NextW(snap, &mut e).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+    out
+}
+
+/// File names of programs that have a sound session on the default speakers.
+pub fn audio_apps() -> Vec<String> {
+    let me = unsafe { GetCurrentProcessId() };
+    let Ok(pids) = (unsafe { session_pids() }) else {
+        return Vec::new();
+    };
+    let list = processes();
+    let names: std::collections::BTreeSet<String> = pids
+        .into_iter()
+        .filter(|pid| *pid != 0 && *pid != me)
+        .filter_map(|pid| list.iter().find(|p| p.0 == pid).map(|p| p.2.clone()))
+        .collect();
+    names.into_iter().collect()
+}
+
+unsafe fn session_pids() -> windows::core::Result<Vec<u32>> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let device = devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
+        let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
+        let sessions = manager.GetSessionEnumerator()?;
+        let mut pids = Vec::new();
+        for i in 0..sessions.GetCount()? {
+            if let Ok(pid) = sessions
+                .GetSession(i)
+                .and_then(|s| s.cast::<IAudioSessionControl2>())
+                .and_then(|s| s.GetProcessId())
+            {
+                pids.push(pid);
+            }
+        }
+        Ok(pids)
+    }
+}
+
+/// Process loopback exists from Windows 10 build 19041.
+fn process_loopback_supported() -> bool {
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlGetVersion(info: *mut OSVERSIONINFOW) -> i32;
+    }
+    let mut v = OSVERSIONINFOW {
+        dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
+        ..Default::default()
+    };
+    unsafe { RtlGetVersion(&mut v) };
+    v.dwBuildNumber >= 19041
+}
+
+#[implement(IActivateAudioInterfaceCompletionHandler, IAgileObject)]
+struct Handler(std::sync::mpsc::Sender<()>);
+
+impl IActivateAudioInterfaceCompletionHandler_Impl for Handler_Impl {
+    fn ActivateCompleted(
+        &self,
+        _op: windows::core::Ref<IActivateAudioInterfaceAsyncOperation>,
+    ) -> windows::core::Result<()> {
+        let _ = self.0.send(());
+        Ok(())
+    }
+}
+
+impl IAgileObject_Impl for Handler_Impl {}
+
+/// Audio client of the loopback of process `pid` and its children, or of all but them.
+unsafe fn activate_process(pid: u32, include: bool) -> Result<IAudioClient, String> {
+    unsafe {
+        let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
+            ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+            Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+                ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                    TargetProcessId: pid,
+                    ProcessLoopbackMode: if include {
+                        PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
+                    } else {
+                        PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
+                    },
+                },
+            },
+        };
+        let blob = PROPVARIANT {
+            Anonymous: PROPVARIANT_0 {
+                Anonymous: std::mem::ManuallyDrop::new(PROPVARIANT_0_0 {
+                    vt: VT_BLOB,
+                    wReserved1: 0,
+                    wReserved2: 0,
+                    wReserved3: 0,
+                    Anonymous: PROPVARIANT_0_0_0 {
+                        blob: BLOB {
+                            cbSize: size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+                            pBlobData: (&raw mut params).cast(),
+                        },
+                    },
+                }),
+            },
+        };
+        let blob = std::mem::ManuallyDrop::new(blob);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handler: IActivateAudioInterfaceCompletionHandler = Handler(tx).into();
+        let op = ActivateAudioInterfaceAsync(
+            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+            &IAudioClient::IID,
+            Some(&*blob as *const PROPVARIANT),
+            &handler,
+        )
+        .map_err(|e| e.to_string())?;
+        rx.recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "activation timed out".to_string())?;
+        let mut result = windows::core::HRESULT(0);
+        let mut client = None;
+        op.GetActivateResult(&mut result, &mut client)
+            .map_err(|e| e.to_string())?;
+        result.ok().map_err(|e| e.to_string())?;
+        client
+            .ok_or_else(|| "no audio client".to_string())?
+            .cast::<IAudioClient>()
+            .map_err(|e| e.to_string())
+    }
+}
+
 /// The sound sources of one recording; dropping it stops them.
 pub struct Mixer {
     sources: Vec<Source>,
@@ -39,14 +279,39 @@ pub struct Mixer {
 
 impl Mixer {
     /// Opens the wanted sources; one that fails is left out and named in the second value.
-    pub fn start(system: bool, mic: bool) -> (Self, Vec<String>) {
+    pub fn start(system: SystemSound, mic: bool) -> (Self, Vec<String>) {
         let mut sources = Vec::new();
         let mut failed = Vec::new();
-        for (on, loopback) in [(system, true), (mic, false)] {
-            if !on {
-                continue;
+        let mut kinds = Vec::new();
+        match system {
+            SystemSound::Off => {}
+            SystemSound::Except(exe) if file_name(&exe).is_empty() => kinds.push(Kind::Loopback),
+            SystemSound::Only(exe) if file_name(&exe).is_empty() => {
+                failed.push(snapling_core::i18n::t("программа для звука не выбрана").to_string())
             }
-            match Source::start(loopback) {
+            SystemSound::All => kinds.push(Kind::Loopback),
+            SystemSound::Only(exe) => {
+                // ponytail: roots running now only; a second instance started later is not picked up.
+                let n = roots(&processes(), &exe).len().max(1);
+                let claims = Claims::default();
+                kinds.extend((0..n).map(|_| Kind::App {
+                    exe: exe.clone(),
+                    include: true,
+                    claims: claims.clone(),
+                }));
+            }
+            // ponytail: the API leaves out one process tree; with several roots only the first is left out.
+            SystemSound::Except(exe) => kinds.push(Kind::App {
+                exe,
+                include: false,
+                claims: Claims::default(),
+            }),
+        }
+        if mic {
+            kinds.push(Kind::Mic);
+        }
+        for kind in kinds {
+            match Source::start(kind) {
                 Ok(s) => sources.push(s),
                 Err(e) => failed.push(e),
             }
@@ -102,44 +367,56 @@ impl Drop for Mixer {
 }
 
 impl Source {
-    fn start(loopback: bool) -> Result<Self, String> {
+    fn start(kind: Kind) -> Result<Self, String> {
         let queue = Queue::default();
         let stop = Arc::new(AtomicBool::new(false));
         let (q, flag) = (queue.clone(), stop.clone());
         let lost = Arc::new(Mutex::new(None));
         let gone = lost.clone();
-        let what = if loopback {
-            snapling_core::i18n::t("системный звук")
-        } else {
+        let what = if matches!(kind, Kind::Mic) {
             snapling_core::i18n::t("микрофон")
+        } else {
+            snapling_core::i18n::t("системный звук")
         };
+        if matches!(kind, Kind::App { .. }) && !process_loopback_supported() {
+            return Err(format!(
+                "{what}: {}",
+                snapling_core::i18n::t(
+                    "звук отдельного приложения нужен Windows 10 2004 или новее"
+                )
+            ));
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || {
-            let opened = unsafe { open(loopback) };
-            let ok = opened.as_ref().map(|_| ()).map_err(|e| e.to_string());
+            let opened = unsafe { open(&kind) };
+            let waits = matches!(kind, Kind::App { .. });
+            let ok = match &opened {
+                Err(e) if !waits => Err(e.clone()),
+                _ => Ok(()),
+            };
             let _ = tx.send(ok);
-            if let Ok(mut device) = opened {
-                loop {
-                    let ended = pump(&device, loopback, &q, &flag);
-                    let _ = unsafe { device.0.Stop() };
+            let mut device = match opened {
+                Ok(d) => Some(d),
+                Err(_) if waits => None,
+                Err(_) => return,
+            };
+            loop {
+                if let Some(d) = &device {
+                    let ended = pump(d, &kind, &q, &flag);
+                    let _ = unsafe { d.0.Stop() };
+                    release(&kind, &d.2);
                     if ended {
                         break;
                     }
-                    if let Ok(mut g) = gone.lock() {
-                        *g = Some(format!(
-                            "{what}: {}",
-                            snapling_core::i18n::t("устройство пропало")
-                        ));
-                    }
-                    match reopen(loopback, &flag) {
-                        Some(d) => {
-                            device = d;
-                            if let Ok(mut g) = gone.lock() {
-                                *g = None;
-                            }
+                }
+                match reopen(&kind, &flag, &gone, what) {
+                    Some(d) => {
+                        device = Some(d);
+                        if let Ok(mut g) = gone.lock() {
+                            *g = None;
                         }
-                        None => break,
                     }
+                    None => break,
                 }
             }
         });
@@ -167,16 +444,71 @@ unsafe fn default_id(loopback: bool) -> windows::core::Result<String> {
     }
 }
 
-unsafe fn open(loopback: bool) -> windows::core::Result<Device> {
+/// The process an `App` source reads: its pid and device id. Excluding a program that is not
+/// running gives `None`. An empty error means the program runs but every tree of it is taken by other sources.
+fn target(exe: &str, include: bool, claims: &Claims) -> Result<(Option<u32>, String), String> {
+    let found = roots(&processes(), exe);
+    if !include {
+        return Ok(match found.first() {
+            Some(pid) => (Some(*pid), pid.to_string()),
+            None => (None, String::new()),
+        });
+    }
+    if found.is_empty() {
+        return Err(format!("{exe} {}", snapling_core::i18n::t("не запущено")));
+    }
+    let mut taken = claims.lock().map_err(|e| e.to_string())?;
+    let free = found.into_iter().find(|p| !taken.contains(p));
+    free.map(|pid| {
+        taken.insert(pid);
+        (Some(pid), pid.to_string())
+    })
+    .ok_or_else(String::new)
+}
+
+fn release(kind: &Kind, id: &str) {
+    if let (Kind::App { claims, .. }, Ok(pid)) = (kind, id.parse::<u32>())
+        && let Ok(mut g) = claims.lock()
+    {
+        g.remove(&pid);
+    }
+}
+
+unsafe fn open(kind: &Kind) -> Result<Device, String> {
+    let mut claimed = None;
+    let device = unsafe { open_any(kind, &mut claimed) };
+    if let (Err(_), Some(pid)) = (&device, claimed) {
+        release(kind, &pid.to_string());
+    }
+    device
+}
+
+unsafe fn open_any(kind: &Kind, claimed: &mut Option<u32>) -> Result<Device, String> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let flow = if loopback { eRender } else { eCapture };
-        let device = devices.GetDefaultAudioEndpoint(flow, eConsole)?;
-        let id = device.GetId()?;
-        let name = id.to_string().unwrap_or_default();
-        CoTaskMemFree(Some(id.0 as *const _));
-        let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+        let mut flags =
+            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        let (client, name) = match kind {
+            Kind::App {
+                exe,
+                include,
+                claims,
+            } => match target(exe, *include, claims)? {
+                (Some(pid), name) => {
+                    *claimed = include.then_some(pid);
+                    flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+                    (activate_process(pid, *include)?, name)
+                }
+                (None, _) => {
+                    let (client, dev) = default_client_named(true, &mut flags)?;
+                    (client, format!("all:{dev}"))
+                }
+            },
+            _ => {
+                let loopback = matches!(kind, Kind::Loopback);
+                default_client_named(loopback, &mut flags)?
+            }
+        };
         let format = WAVEFORMATEX {
             wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
             nChannels: CHANNELS as u16,
@@ -186,39 +518,98 @@ unsafe fn open(loopback: bool) -> windows::core::Result<Device> {
             wBitsPerSample: 32,
             cbSize: 0,
         };
-        let mut flags =
-            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-        if loopback {
-            flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
-        }
         // 200 ms of buffer, in 100 ns units.
-        client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &format, None)?;
-        let capture: IAudioCaptureClient = client.GetService()?;
-        client.Start()?;
+        client
+            .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &format, None)
+            .map_err(|e| e.to_string())?;
+        let capture: IAudioCaptureClient = client.GetService().map_err(|e| e.to_string())?;
+        client.Start().map_err(|e| e.to_string())?;
         Ok((client, capture, name))
     }
 }
 
-/// The default device again, every 0.5 s, after the old one went away; `None` once stopped.
-fn reopen(loopback: bool, stop: &AtomicBool) -> Option<Device> {
+unsafe fn default_client_named(
+    loopback: bool,
+    flags: &mut u32,
+) -> Result<(IAudioClient, String), String> {
+    unsafe {
+        let devices: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| e.to_string())?;
+        let flow = if loopback { eRender } else { eCapture };
+        let device = devices
+            .GetDefaultAudioEndpoint(flow, eConsole)
+            .map_err(|e| e.to_string())?;
+        let id = device.GetId().map_err(|e| e.to_string())?;
+        let name = id.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(id.0 as *const _));
+        if loopback {
+            *flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+        }
+        let client: IAudioClient = device
+            .Activate(CLSCTX_ALL, None)
+            .map_err(|e| e.to_string())?;
+        Ok((client, name))
+    }
+}
+
+/// Opens again after the old device or program went away: every 0.5 s (every 2 s while a program is
+/// awaited); `None` once stopped.
+fn reopen(
+    kind: &Kind,
+    stop: &AtomicBool,
+    gone: &Mutex<Option<String>>,
+    what: &str,
+) -> Option<Device> {
+    let (wait, why) = match kind {
+        Kind::App { .. } => (2000, None),
+        _ => (500, Some(snapling_core::i18n::t("устройство пропало"))),
+    };
+    if let (Some(why), Ok(mut g)) = (why, gone.lock()) {
+        *g = Some(format!("{what}: {why}"));
+    }
     while !stop.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_millis(500));
-        if let Ok(device) = unsafe { open(loopback) } {
-            return Some(device);
+        let mut slept = 0;
+        while slept < wait && !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(100));
+            slept += 100;
+        }
+        match unsafe { open(kind) } {
+            Ok(device) => return Some(device),
+            Err(e) if why.is_none() => {
+                if let Ok(mut g) = gone.lock() {
+                    *g = (!e.is_empty()).then(|| format!("{what}: {e}"));
+                }
+            }
+            Err(_) => {}
         }
     }
     None
 }
 
-/// Moves packets into the queue every 10 ms; `true` when stopped, `false` when the device failed
-/// or is no longer the default one.
-fn pump(device: &Device, loopback: bool, queue: &Queue, stop: &AtomicBool) -> bool {
+/// Whether the source should be opened again: the default device, or the program, is not the
+/// one in use.
+fn changed(kind: &Kind, id: &str) -> bool {
+    match kind {
+        Kind::App {
+            exe, include: true, ..
+        } => !roots(&processes(), exe).iter().any(|p| p.to_string() == id),
+        Kind::App { exe, .. } => match roots(&processes(), exe).first() {
+            Some(pid) => pid.to_string() != id,
+            None => unsafe { default_id(true) }.is_ok_and(|d| format!("all:{d}") != id),
+        },
+        _ => unsafe { default_id(matches!(kind, Kind::Loopback)) }.is_ok_and(|now| now != id),
+    }
+}
+
+/// Moves packets into the queue every 10 ms; `true` when stopped, `false` when the device failed,
+/// is no longer the default one or the program is gone.
+fn pump(device: &Device, kind: &Kind, queue: &Queue, stop: &AtomicBool) -> bool {
     let capture = &device.1;
     let mut checked = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         if checked.elapsed() >= Duration::from_secs(1) {
             checked = Instant::now();
-            if unsafe { default_id(loopback) }.is_ok_and(|now| now != device.2) {
+            if changed(kind, &device.2) {
                 return false;
             }
         }
@@ -254,16 +645,70 @@ fn pump(device: &Device, loopback: bool, queue: &Queue, stop: &AtomicBool) -> bo
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn p(pid: u32, parent: u32, name: &str) -> (u32, u32, String) {
+        (pid, parent, name.to_string())
+    }
+
+    #[test]
+    fn root_picking() {
+        let list = [
+            p(1, 0, "explorer.exe"),
+            p(10, 1, "chrome.exe"),
+            p(11, 10, "chrome.exe"),
+            p(12, 11, "Chrome.exe"),
+            p(20, 1, "chrome.exe"),
+            p(30, 10, "gpu.exe"),
+        ];
+        assert_eq!(roots(&list, "chrome.exe"), vec![10, 20]);
+        assert_eq!(roots(&list, "C:\\Apps\\CHROME.EXE"), vec![10, 20]);
+        assert_eq!(roots(&list, "gpu.exe"), vec![30]);
+        assert!(roots(&list, "nope.exe").is_empty());
+        assert!(roots(&list, "").is_empty());
+        let nested = [p(1, 0, "a.exe"), p(2, 1, "helper.exe"), p(3, 2, "a.exe")];
+        assert_eq!(roots(&nested, "a.exe"), vec![1]);
+        let cycle = [p(1, 2, "a.exe"), p(2, 1, "b.exe")];
+        assert!(roots(&cycle, "a.exe").is_empty() || roots(&cycle, "a.exe") == vec![1]);
+    }
+
+    #[test]
+    fn file_names() {
+        assert_eq!(file_name(" a\\b/c.exe "), "c.exe");
+        assert_eq!(file_name("c.exe"), "c.exe");
+    }
+
     /// `cargo test -p snapling-win audio_probe -- --ignored --nocapture`: opens both sources
     /// for a second and prints how much came in.
     #[test]
     #[ignore]
     fn audio_probe() {
-        let (mix, failed) = super::Mixer::start(true, true);
+        let (mix, failed) = Mixer::start(SystemSound::All, true);
         println!("failed: {failed:?}, sources: {}", mix.sources.len());
         std::thread::sleep(std::time::Duration::from_secs(1));
         for s in &mix.sources {
             println!("queued {}", s.queue.lock().unwrap().len());
         }
+    }
+
+    /// `SNAP_APP=chrome.exe cargo test --release -p snapling-win app_audio_live -- --ignored
+    /// --nocapture`: play sound in that program; takes 3 s of its sound and prints the level.
+    #[test]
+    #[ignore]
+    fn app_audio_live() {
+        let exe = std::env::var("SNAP_APP").expect("SNAP_APP=<exe>");
+        println!("apps with sound: {:?}", audio_apps());
+        let (mix, failed) = Mixer::start(SystemSound::Only(exe), false);
+        println!("failed: {failed:?}, sources: {}", mix.sources.len());
+        let (mut peak, mut count) = (0.0f32, 0usize);
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(100));
+            for src in &mix.sources {
+                let got: Vec<f32> = src.queue.lock().unwrap().drain(..).collect();
+                count += got.len();
+                peak = got.iter().fold(peak, |m, v| m.max(v.abs()));
+            }
+        }
+        println!("samples {count}, peak {peak:.4}, errors {:?}", mix.errors());
     }
 }

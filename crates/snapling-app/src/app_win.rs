@@ -1,7 +1,7 @@
 use crate::app_dir;
 use snapling_core::config::{
-    Action, Config, Engine, Format, Record as RecordCfg, RecordFormat, ReplayCfg, Save, Scale,
-    SoundCfg, Theme, TrayIcon,
+    Action, AppAudio, Config, Engine, Format, Record as RecordCfg, RecordFormat, ReplayCfg, Save,
+    Scale, SoundCfg, Theme, TrayIcon,
 };
 use snapling_core::hotkey::{self, Hotkey};
 use snapling_core::i18n::{t, tf};
@@ -92,7 +92,7 @@ thread_local! {
     /// Save results of the replay, kept across its restarts.
     static REPLAY_RESULTS: Results = Results::default();
     /// What the replay was started with; a change restarts it.
-    static REPLAY_KEY: Cell<Option<ReplayKey>> = const { Cell::new(None) };
+    static REPLAY_KEY: RefCell<Option<ReplayKey>> = const { RefCell::new(None) };
     /// `[capture] delay`.
     static DELAY: Cell<u32> = const { Cell::new(3) };
     /// `[ocr] panel`.
@@ -101,7 +101,7 @@ thread_local! {
     static REPORTED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
-type ReplayKey = (bool, u8, bool, Scale, u32, ReplayCfg);
+type ReplayKey = (bool, u8, bool, AppAudio, String, Scale, u32, ReplayCfg);
 
 fn play(s: Sound) {
     let Some((cfg, wavs)) = SOUND.lock().ok().and_then(|g| g.clone()) else {
@@ -775,6 +775,7 @@ pub fn settings_hooks() -> crate::settings::Hooks {
             snapling_win::play_wav(Box::leak(sound::load(cfg, s)?.into_boxed_slice()));
             Ok(())
         },
+        audio_apps: snapling_win::audio::audio_apps,
         monitors: || {
             snapling_win::monitor_list()
                 .into_iter()
@@ -1115,18 +1116,21 @@ fn notify_replay(title: &str, sub: &str, file: Option<PathBuf>) {
 /// Starts, restarts or stops the replay to match the config.
 fn apply_replay(cfg: &Config) {
     let r = cfg.record;
+    snapling_win::audio::set_app_exe(&cfg.app_audio.exe);
     let key = cfg.replay.enabled.then_some((
         r.cursor,
         r.quality,
         r.system_audio,
+        r.app_audio,
+        cfg.app_audio.exe.clone(),
         r.scale,
         r.monitor,
         cfg.replay,
     ));
-    if REPLAY_KEY.get() == key {
+    if REPLAY_KEY.with_borrow(|k| *k == key) {
         return;
     }
-    REPLAY_KEY.set(key);
+    REPLAY_KEY.set(key.clone());
     let was_on = replay_running();
     if let Some(old) = REPLAY.with(|x| x.borrow_mut().take()) {
         std::thread::spawn(move || old.stop());

@@ -594,7 +594,7 @@ mod live {
         };
         crate::record::start_media().unwrap();
         let _media = crate::record::MediaGuard;
-        let (mix, _) = crate::audio::Mixer::start(false, false);
+        let (mix, _) = crate::audio::Mixer::start(crate::audio::SystemSound::Off, false);
         let flags = crate::record::Flags::default();
         let poke = std::thread::spawn(|| {
             std::thread::sleep(Duration::from_millis(1000));

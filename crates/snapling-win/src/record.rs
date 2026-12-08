@@ -456,7 +456,10 @@ fn record(area: Rect, rec: Record, path: PathBuf, flags: &Flags) -> Result<Finis
     let (w, h) = (area.width as u32, area.height as u32);
     let mp4 = rec.format == RecordFormat::Mp4;
     // Opened before the start: a device takes a moment to begin.
-    let (mix, mut sound_errors) = Mixer::start(mp4 && rec.system_audio, mp4 && rec.mic);
+    let (mix, mut sound_errors) = Mixer::start(
+        crate::audio::system_sound(mp4 && rec.system_audio, rec.app_audio),
+        mp4 && rec.mic,
+    );
     let _media = if mp4 {
         start_media()?;
         Some(MediaGuard)
@@ -783,7 +786,7 @@ mod live {
         };
         super::start_media().unwrap();
         let _media = super::MediaGuard;
-        let (mix, _) = crate::audio::Mixer::start(true, false);
+        let (mix, _) = crate::audio::Mixer::start(crate::audio::SystemSound::All, false);
         let flags = super::Flags::default();
         if let Err(Fail::Early(e) | Fail::Late(e)) = crate::gpu_rec::record(
             area,

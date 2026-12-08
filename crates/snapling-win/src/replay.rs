@@ -293,7 +293,10 @@ fn run(rec: Record, rep: ReplayCfg, (flags, ring, error): Job, notify: u32) {
             continue;
         };
         let began = Instant::now();
-        let (mix, _) = Mixer::start(cfg.system_audio, cfg.mic);
+        let (mix, _) = Mixer::start(
+            crate::audio::system_sound(cfg.system_audio, cfg.app_audio),
+            cfg.mic,
+        );
         let stream: IMFByteStream = MemStream {
             ring: ring.clone(),
             pos: AtomicU64::new(0),

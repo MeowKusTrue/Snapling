@@ -1037,13 +1037,17 @@ pub fn download_bar(ui: &mut Ui, progress: &snapling_translate::Progress) {
 /// `download_bar` of `width` in the middle of the line, its text centered under it.
 pub fn centered_download(ui: &mut Ui, progress: &snapling_translate::Progress, width: f32) {
     let width = width.min(ui.available_width());
-    ui.horizontal(|ui| {
-        ui.add_space((ui.available_width() - width) / 2.0);
-        ui.vertical_centered(|ui| {
-            ui.set_width(width);
-            download_bar(ui, progress);
-        });
-    });
+    let left = ui.max_rect().center().x - width / 2.0;
+    let rect = Rect::from_min_size(
+        egui::pos2(left, ui.cursor().top()),
+        vec2(width, f32::INFINITY),
+    );
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::top_down(egui::Align::Center)),
+        |ui| download_bar(ui, progress),
+    );
 }
 
 /// Placeholder of something still loading: a calm pulse, the frames only while it is on screen.

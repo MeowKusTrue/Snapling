@@ -21,8 +21,9 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE,
-    VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
+    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_CONTROL,
+    VK_DOWN, VK_ESCAPE, VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT,
+    VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, GetCursorPos, HWND_TOPMOST, IDC_CROSS, IDC_HAND,
@@ -287,7 +288,27 @@ pub fn show(
     Ok(())
 }
 
+thread_local! {
+    static RETAKEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Alt+Tab or Win closes the overlay; a window that pops up by itself does not.
+fn lost_focus(hwnd: HWND) {
+    let held = |k: u16| unsafe { GetAsyncKeyState(k as i32) } < 0;
+    let user = [VK_MENU, VK_LWIN, VK_RWIN].iter().any(|k| held(k.0));
+    let tries = RETAKEN.get();
+    if user || tries >= 5 {
+        return finish(hwnd, None);
+    }
+    RETAKEN.set(tries + 1);
+    unsafe {
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+    }
+}
+
 fn finish(hwnd: HWND, out: Option<Outcome>) {
+    RETAKEN.set(0);
     let Some(mut s) = STATE.with(|st| st.borrow_mut().take()) else {
         return;
     };
@@ -552,7 +573,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 invalidate(hwnd, false);
             }
         }
-        WM_ACTIVATE if wp.0 & 0xFFFF == 0 => finish(hwnd, None),
+        WM_ACTIVATE if wp.0 & 0xFFFF == 0 => lost_focus(hwnd),
         WM_CHAR => {
             let ch = char::from_u32(wp.0 as u32).filter(|c| !c.is_control());
             let typed = ch.and_then(|c| {

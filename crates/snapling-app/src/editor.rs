@@ -33,7 +33,55 @@ pub struct Hooks {
     pub text: fn(&[u8], u32, u32),
     /// PaddleOCR lines with boxes `[x, y, w, h]`; blocks.
     pub lines: fn(&[u8], u32, u32) -> Lines,
+    /// Offline translation of each line into the language from the settings; blocks.
+    pub translate: fn(&[String]) -> Result<Vec<String>, String>,
     pub warn: fn(&str),
+}
+
+/// A translated line ready to lay over the picture.
+struct Placed {
+    area: [f32; 4],
+    text: String,
+    bg: [u8; 3],
+    ink: [u8; 3],
+}
+
+/// OCR, translation and colors for «Перевести на картинке».
+fn place_lines(
+    bgra: &[u8],
+    w: u32,
+    h: u32,
+    lines: fn(&[u8], u32, u32) -> Lines,
+    translate: fn(&[String]) -> Result<Vec<String>, String>,
+) -> Result<Vec<Placed>, String> {
+    let found: Vec<(String, [u32; 4])> = lines(bgra, w, h)?
+        .into_iter()
+        .filter(|(s, _)| s.chars().any(char::is_alphabetic))
+        .collect();
+    if found.is_empty() {
+        return Ok(Vec::new());
+    }
+    let texts: Vec<String> = found.iter().map(|(s, _)| s.clone()).collect();
+    let done = translate(&texts)?;
+    Ok(found
+        .into_iter()
+        .zip(done)
+        .map(|((_, b), text)| {
+            let (bg, ink) = annotate::patch_colors(bgra, w, h, b);
+            let pad = 2.0;
+            Placed {
+                area: [
+                    b[0] as f32 - pad,
+                    b[1] as f32 - pad,
+                    b[2] as f32 + pad * 2.0,
+                    b[3] as f32 + pad * 2.0,
+                ],
+                text: text.trim().to_string(),
+                bg,
+                ink,
+            }
+        })
+        .collect())
 }
 
 const COLORS: [[u8; 3]; 8] = [
@@ -166,6 +214,8 @@ struct Editor {
     saving: Option<std::thread::JoinHandle<Result<PathBuf, String>>>,
     /// «Скрыть личное»: OCR running on its thread.
     hiding: Option<std::thread::JoinHandle<Result<Vec<[f32; 4]>, String>>>,
+    /// «Перевести на картинке»: OCR and translation running on their thread.
+    placing: Option<std::thread::JoinHandle<Result<Vec<Placed>, String>>>,
     /// The doc as last saved or copied; `None` after a failed save.
     saved: Option<annotate::Doc>,
     confirm_close: bool,
@@ -214,6 +264,7 @@ impl Editor {
             status: String::new(),
             saving: None,
             hiding: None,
+            placing: None,
             ctx,
         }
     }
@@ -351,6 +402,50 @@ impl Editor {
             found
         }));
         self.status = t("Ищу личное…").into();
+    }
+
+    fn translate_in_place(&mut self) {
+        let (bgra, w, h) = annotate::export(&self.base, &annotate::Doc::default());
+        let (lines, translate, ctx) = (self.hooks.lines, self.hooks.translate, self.ctx.clone());
+        self.placing = Some(std::thread::spawn(move || {
+            let found = place_lines(&bgra, w, h, lines, translate);
+            ctx.request_repaint();
+            found
+        }));
+        self.status = t("Распознаю и перевожу…").into();
+    }
+
+    fn poll_place(&mut self, ctx: &egui::Context) {
+        if !self.placing.as_ref().is_some_and(|h| h.is_finished()) {
+            if self.placing.is_some() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            return;
+        }
+        let found = self.placing.take().map(std::thread::JoinHandle::join);
+        self.status = match found {
+            Some(Ok(Ok(placed))) if !placed.is_empty() => {
+                let count = placed.len();
+                self.history.change(|d| {
+                    for p in placed {
+                        let [x, y, w, h] = p.area;
+                        let kind =
+                            Kind::Patch(Pt { x, y }, Pt { x: x + w, y: y + h }, p.text, p.ink);
+                        d.elements.push(Element {
+                            kind,
+                            color: p.bg,
+                            size: 5.0,
+                        });
+                    }
+                });
+                self.picked = None;
+                self.dirty = true;
+                tf("Переведено строк: {n}", &[("n", &count)])
+            }
+            Some(Ok(Ok(_))) => t("Текст не найден").into(),
+            Some(Ok(Err(e))) => e,
+            _ => t("Не удалось перевести").into(),
+        };
     }
 
     fn poll_hide(&mut self, ctx: &egui::Context) {
@@ -551,6 +646,7 @@ impl Editor {
         let compact = ctx.content_rect().width() < 1320.0;
         let (mut copy, mut save_as, mut text, mut original) = (false, false, false, false);
         let mut hide = false;
+        let mut place = false;
         let mut pick = None;
         let (mut undo, mut redo) = (false, false);
         let idle = self.hiding.is_none();
@@ -631,6 +727,13 @@ impl Editor {
                             })
                             .inner
                             .clicked();
+                        let tip = t("Перевести на картинке");
+                        place = ui
+                            .add_enabled_ui(idle && self.placing.is_none(), |ui| {
+                                ui::ghost_icon(ui, icon::TRANSLATE, 36.0, tip)
+                            })
+                            .inner
+                            .clicked();
                         original = ui::ghost_icon(ui, icon::IMAGE, 36.0, t("Оригинал")).clicked();
                     });
                 });
@@ -662,6 +765,10 @@ impl Editor {
             self.commit_text();
             self.hide_private();
         }
+        if place {
+            self.commit_text();
+            self.translate_in_place();
+        }
         if text {
             let (bgra, w, h) = self.export();
             (self.hooks.text)(&bgra, w, h);
@@ -682,6 +789,7 @@ impl Editor {
                 Kind::Step(..) => t("Нумерация"),
                 Kind::Pixelate(..) | Kind::Blur(..) => t("Размытие"),
                 Kind::Redact(..) => t("Скрыть данные"),
+                Kind::Patch(..) => t("Перевод на месте"),
             };
         }
         TOOLS
@@ -1424,6 +1532,7 @@ impl eframe::App for Editor {
         ui::preview(ui.ctx());
         self.poll_save();
         self.poll_hide(ui.ctx());
+        self.poll_place(ui.ctx());
         self.shortcuts(ui.ctx());
         let ctx = ui.ctx().clone();
         ui::frame_edges(&ctx);
@@ -1567,7 +1676,7 @@ fn preview(
                 ));
             }
         }
-        Kind::Text(..) | Kind::Step(..) => {}
+        Kind::Text(..) | Kind::Step(..) | Kind::Patch(..) => {}
     }
 }
 

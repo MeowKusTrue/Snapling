@@ -871,6 +871,12 @@ pub fn editor_hooks() -> crate::editor::Hooks {
                 bgra: bgra.to_vec(),
             });
         },
+        translate: |lines| {
+            let target = Config::load_or_create(&crate::ui::config_path())
+                .map(|c| c.translate.target)
+                .unwrap_or_default();
+            snapling_translate::translate_lines(&models_dir(), lines, &target)
+        },
         lines: |bgra, width, height| {
             use snapling_translate::paddle as engine;
             let models = models_dir();

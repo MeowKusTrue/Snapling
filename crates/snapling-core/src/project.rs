@@ -83,7 +83,7 @@ pub fn save(image: &Path, base: &Pixmap, app: &str, doc: &Doc) -> Result<PathBuf
         use crate::annotate::Kind;
         matches!(
             e.kind,
-            Kind::Redact(..) | Kind::Pixelate(..) | Kind::Blur(..)
+            Kind::Redact(..) | Kind::Patch(..) | Kind::Pixelate(..) | Kind::Blur(..)
         )
     }) {
         flattened = crate::annotate::compose(base, doc);

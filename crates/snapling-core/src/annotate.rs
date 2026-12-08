@@ -43,6 +43,9 @@ pub enum Kind {
     Redact(Pt, Pt),
     /// Brush stroke that hides what is under it.
     Blur(Vec<Pt>, BlurStyle),
+    /// Text laid over the picture in place of what was there: a box of the element's color with
+    /// the text fitted inside in its own color. Like Redact, the pixels under it are discarded.
+    Patch(Pt, Pt, String, [u8; 3]),
 }
 
 /// Arrow end, «Наконечник» in the editor.
@@ -282,9 +285,11 @@ fn tiny(e: &Element) -> bool {
     let short = |a: Pt, b: Pt| (a.x - b.x).abs() < 3.0 && (a.y - b.y).abs() < 3.0;
     match &e.kind {
         Kind::Arrow(a, b, _) | Kind::Line(a, b) => short(*a, *b),
-        Kind::Rect(a, b) | Kind::Ellipse(a, b) | Kind::Pixelate(a, b) | Kind::Redact(a, b) => {
-            (a.x - b.x).abs() < 3.0 || (a.y - b.y).abs() < 3.0
-        }
+        Kind::Rect(a, b)
+        | Kind::Ellipse(a, b)
+        | Kind::Pixelate(a, b)
+        | Kind::Redact(a, b)
+        | Kind::Patch(a, b, ..) => (a.x - b.x).abs() < 3.0 || (a.y - b.y).abs() < 3.0,
         Kind::Pen(p) | Kind::Marker(p) | Kind::Blur(p, _) => p.is_empty(),
         Kind::Curve(p, _) => p.iter().all(|q| short(p[0], *q)),
         Kind::Text(_, t, ..) => t.trim().is_empty(),
@@ -297,9 +302,11 @@ fn tiny(e: &Element) -> bool {
 pub fn drag_to(kind: &mut Kind, p: Pt, shift: bool, min_step: f32) {
     match kind {
         Kind::Arrow(a, b, _) | Kind::Line(a, b) => *b = if shift { snap45(*a, p) } else { p },
-        Kind::Rect(a, b) | Kind::Ellipse(a, b) | Kind::Pixelate(a, b) | Kind::Redact(a, b) => {
-            *b = if shift { square(*a, p) } else { p }
-        }
+        Kind::Rect(a, b)
+        | Kind::Ellipse(a, b)
+        | Kind::Pixelate(a, b)
+        | Kind::Redact(a, b)
+        | Kind::Patch(a, b, ..) => *b = if shift { square(*a, p) } else { p },
         Kind::Pen(pts) | Kind::Marker(pts) | Kind::Blur(pts, _) | Kind::Curve(pts, _)
             if pts
                 .last()
@@ -338,7 +345,8 @@ pub fn bounds(e: &Element) -> (Pt, Pt) {
         | Kind::Rect(a, b)
         | Kind::Ellipse(a, b)
         | Kind::Pixelate(a, b)
-        | Kind::Redact(a, b) => (vec![*a, *b], e.size),
+        | Kind::Redact(a, b)
+        | Kind::Patch(a, b, ..) => (vec![*a, *b], e.size),
         Kind::Curve(p, _) => (p.clone(), arrow_head_len(e.size)),
         Kind::Pen(p) => (p.clone(), e.size),
         Kind::Marker(p) => (p.clone(), marker_width(e.size) / 2.0),
@@ -399,7 +407,8 @@ pub fn translate(kind: &mut Kind, dx: f32, dy: f32) {
         | Kind::Rect(a, b)
         | Kind::Ellipse(a, b)
         | Kind::Pixelate(a, b)
-        | Kind::Redact(a, b) => {
+        | Kind::Redact(a, b)
+        | Kind::Patch(a, b, ..) => {
             mv(a);
             mv(b);
         }
@@ -1070,6 +1079,75 @@ fn draw_step(pm: &mut PixmapMut<'_>, c: Pt, n: u32, style: StepStyle, e: &Elemen
 }
 
 /// Integer coverage with no translucent edge pixels, including fractional selections.
+/// Background and text colors of an OCR line `[x, y, w, h]` in a BGRA picture: the background
+/// is the median of the ring just outside the box, the ink the pixels inside furthest from it.
+pub fn patch_colors(bgra: &[u8], w: u32, h: u32, b: [u32; 4]) -> ([u8; 3], [u8; 3]) {
+    let px = |x: u32, y: u32| {
+        let i = ((y.min(h - 1) * w + x.min(w - 1)) * 4) as usize;
+        [bgra[i + 2], bgra[i + 1], bgra[i]]
+    };
+    let [x0, y0, bw, bh] = b;
+    let (x1, y1) = (x0 + bw, y0 + bh);
+    let (ox0, oy0, ox1, oy1) = (x0.saturating_sub(2), y0.saturating_sub(2), x1 + 1, y1 + 1);
+    let mut ring: Vec<[u8; 3]> = Vec::new();
+    for x in ox0..=ox1 {
+        ring.push(px(x, oy0));
+        ring.push(px(x, oy1));
+    }
+    for y in oy0..=oy1 {
+        ring.push(px(ox0, y));
+        ring.push(px(ox1, y));
+    }
+    let median = |c: usize| {
+        let mut v: Vec<u8> = ring.iter().map(|p| p[c]).collect();
+        v.sort_unstable();
+        v[v.len() / 2]
+    };
+    let bg = [median(0), median(1), median(2)];
+    let far = |p: &[u8; 3]| -> u32 { (0..3).map(|c| u32::from(p[c].abs_diff(bg[c]))).sum() };
+    let mut inside: Vec<[u8; 3]> = (y0..y1.max(y0 + 1))
+        .flat_map(|y| (x0..x1.max(x0 + 1)).map(move |x| (x, y)))
+        .map(|(x, y)| px(x, y))
+        .collect();
+    inside.sort_unstable_by_key(|p| std::cmp::Reverse(far(p)));
+    let top = &inside[..(inside.len() / 40).max(1)];
+    if far(&top[0]) < 60 {
+        let light = u32::from(bg[0]) + u32::from(bg[1]) + u32::from(bg[2]) > 384;
+        return (bg, if light { [0, 0, 0] } else { [255, 255, 255] });
+    }
+    let avg =
+        |c: usize| (top.iter().map(|p| u32::from(p[c])).sum::<u32>() / top.len() as u32) as u8;
+    (bg, [avg(0), avg(1), avg(2)])
+}
+
+/// Font size that fits `text` on one line in a `w` × `h` box: about the height of the original
+/// line, smaller when the translation runs longer.
+pub fn patch_px(text: &str, w: f32, h: f32) -> f32 {
+    let px = (h * 0.78).max(6.0);
+    let (tw, _) = text_size(text, px);
+    if tw > w * 0.98 && tw > 0.0 {
+        (px * w * 0.98 / tw).max(6.0)
+    } else {
+        px
+    }
+}
+
+fn patch_text(pm: &mut PixmapMut<'_>, a: Pt, b: Pt, text: &str, ink: [u8; 3]) {
+    let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
+    let (w, h) = ((a.x - b.x).abs(), (a.y - b.y).abs());
+    let px = patch_px(text, w, h);
+    let (_, th) = text_size(text, px);
+    let at = Pt {
+        x: x0 + w * 0.01,
+        y: y0 + (h - th) / 2.0,
+    };
+    let Some(path) = with_family("", |fonts| text_path_fonts(fonts, text, at, px)) else {
+        return;
+    };
+    let id = Transform::identity();
+    pm.fill_path(&path, &paint(ink, 255), FillRule::Winding, id, None);
+}
+
 fn redact(pm: &mut PixmapMut<'_>, a: Pt, b: Pt, color: [u8; 3]) {
     let w = pm.width();
     let h = pm.height();
@@ -1136,6 +1214,10 @@ pub fn draw(pm: &mut PixmapMut<'_>, e: &Element) {
         Kind::Step(c, n, style) => draw_step(pm, *c, *n, *style, e),
         Kind::Pixelate(a, b) => pixelate(pm, *a, *b, pixel_block(e.size)),
         Kind::Redact(a, b) => redact(pm, *a, *b, e.color),
+        Kind::Patch(a, b, text, ink) => {
+            redact(pm, *a, *b, e.color);
+            patch_text(pm, *a, *b, text, *ink);
+        }
         Kind::Blur(pts, style) => blur_brush(pm, pts, blur_width(e.size), *style),
     }
 }
@@ -1517,6 +1599,25 @@ mod tests {
         let (w1, h1) = text_size("ab", 30.0);
         let (w2, h2) = text_size("abab\nx", 30.0);
         assert!(w2 > w1 && h2 > h1);
+    }
+
+    #[test]
+    fn patch_takes_background_and_ink_from_the_line() {
+        let (w, h) = (40u32, 20u32);
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let ink = (8..32).contains(&x) && (6..14).contains(&y) && x % 3 == 0;
+                let c = if ink { [30, 20, 200] } else { [240, 240, 240] };
+                bgra[i..i + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
+            }
+        }
+        let (bg, ink) = patch_colors(&bgra, w, h, [8, 6, 24, 8]);
+        assert_eq!(bg, [240, 240, 240]);
+        assert_eq!(ink, [200, 20, 30]);
+        let (bg, ink) = patch_colors(&vec![255; (w * h * 4) as usize], w, h, [0, 0, 40, 20]);
+        assert_eq!((bg, ink), ([255, 255, 255], [0, 0, 0]));
     }
 
     #[test]

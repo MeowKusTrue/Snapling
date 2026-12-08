@@ -683,6 +683,12 @@ pub fn editor_hooks() -> crate::editor::Hooks {
             };
             std::thread::spawn(move || recognize(&config(), &img, true));
         },
+        translate: |lines| {
+            let target = Config::load_or_create(&crate::ui::config_path())
+                .map(|c| c.translate.target)
+                .unwrap_or_default();
+            snapling_translate::translate_lines(&models_dir(), lines, &target)
+        },
         lines: |bgra, width, height| {
             let models = models_dir();
             if !paddle::installed(&models) {

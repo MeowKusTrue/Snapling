@@ -97,6 +97,39 @@ pub fn route(from: &str, to: &str) -> Vec<&'static Direction> {
 /// OCR lines → sentences-ish: a line is glued to the next one when it does not end a
 /// sentence and the next starts lowercase (a wrapped sentence), otherwise kept apart
 /// (menus, labels).
+/// Each OCR line translated on its own with the offline models, so it can go back where it was.
+/// `target`: the wanted language from the settings. Blocks: call off the UI thread.
+pub fn translate_lines(
+    models: &Path,
+    lines: &[String],
+    target: &str,
+) -> Result<Vec<String>, String> {
+    let from = detect(&lines.join("\n"));
+    let to = target_for(from, target);
+    let path = route(from, to);
+    if path.is_empty() {
+        return Err(tf(
+            "Нет офлайн-перевода {a} → {b}",
+            &[("a", &lang_name(from)), ("b", &lang_name(to))],
+        ));
+    }
+    if path.iter().any(|d| !d.installed(models)) {
+        return Err(t("Скачай модель перевода в окне «Текст и перевод»").into());
+    }
+    let mut steps = path
+        .iter()
+        .map(|d| Model::load(models, d))
+        .collect::<Result<Vec<_>, _>>()?;
+    lines
+        .iter()
+        .map(|line| {
+            steps
+                .iter_mut()
+                .try_fold(line.clone(), |text, m| m.translate(&text))
+        })
+        .collect()
+}
+
 pub fn segments(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
@@ -1118,5 +1151,23 @@ Cancel",
             println!("{from}-{to} {:?}: {text}", t0.elapsed());
             assert!(!text.is_empty());
         }
+    }
+}
+
+#[cfg(test)]
+mod place_tests {
+    /// `SNAP_MODELS=<models dir> cargo test -p snapling-translate translate_lines -- --ignored`
+    #[test]
+    #[ignore]
+    fn translate_lines_keeps_one_result_per_line() {
+        let dir = std::path::PathBuf::from(std::env::var("SNAP_MODELS").expect("SNAP_MODELS"));
+        let lines = ["Save file".to_string(), "Open settings".to_string()];
+        let got = super::translate_lines(&dir, &lines, "ru").unwrap();
+        println!("{got:?}");
+        assert_eq!(got.len(), 2);
+        assert!(
+            got.iter()
+                .all(|s| s.chars().any(|c| ('а'..='я').contains(&c)))
+        );
     }
 }

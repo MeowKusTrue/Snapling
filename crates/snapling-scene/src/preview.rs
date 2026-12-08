@@ -277,3 +277,82 @@ fn render_replay_badge() {
         .unwrap();
     }
 }
+
+#[test]
+#[ignore]
+fn render_translate_in_place() {
+    use annotate::{Element, Kind, Pt};
+    let dir = std::path::PathBuf::from(std::env::var("SNAP_PREVIEW").expect("SNAP_PREVIEW"));
+    let (w, h) = (420u32, 150u32);
+    let lines = [
+        (
+            "Save file",
+            "Сохранить файл",
+            [24.0, 24.0, 120.0, 22.0],
+            [0x23, 0x23, 0x27],
+            [0xE6, 0xE6, 0xEA],
+        ),
+        (
+            "Open settings",
+            "Открыть настройки",
+            [24.0, 64.0, 150.0, 22.0],
+            [0x23, 0x23, 0x27],
+            [0xE6, 0xE6, 0xEA],
+        ),
+        (
+            "Warning: disk is full",
+            "Внимание: диск заполнен",
+            [24.0, 104.0, 230.0, 24.0],
+            [0xFF, 0xF4, 0xD6],
+            [0x8A, 0x4B, 0x00],
+        ),
+    ];
+    let mut pm = tiny_skia::Pixmap::new(w, h).unwrap();
+    pm.fill(tiny_skia::Color::from_rgba8(0x23, 0x23, 0x27, 255));
+    let patch = |pm: &mut tiny_skia::Pixmap, t: &str, a: [f32; 4], bg: [u8; 3], ink: [u8; 3]| {
+        let e = Element {
+            kind: Kind::Patch(
+                Pt { x: a[0], y: a[1] },
+                Pt {
+                    x: a[0] + a[2],
+                    y: a[1] + a[3],
+                },
+                t.into(),
+                ink,
+            ),
+            color: bg,
+            size: 5.0,
+        };
+        annotate::draw(&mut pm.as_mut(), &e);
+    };
+    for (en, _, a, bg, ink) in lines {
+        let wide = [a[0] - 8.0, a[1] - 5.0, a[2] + 16.0, a[3] + 10.0];
+        patch(&mut pm, "", wide, bg, ink);
+        patch(&mut pm, en, a, bg, ink);
+    }
+    let save = |pm: &tiny_skia::Pixmap, name: &str| {
+        let mut bgra = pm.data().to_vec();
+        for p in bgra.as_chunks_mut::<4>().0 {
+            p.swap(0, 2);
+        }
+        snapling_core::storage::save_bgra(
+            &bgra,
+            w,
+            h,
+            &dir,
+            std::path::Path::new(name),
+            snapling_core::config::Format::Png,
+            90,
+        )
+        .unwrap();
+        bgra
+    };
+    let before = save(&pm, "place_before");
+    for (_, ru, a, _, _) in lines {
+        let b = [a[0] as u32, a[1] as u32, a[2] as u32, a[3] as u32];
+        let (bg, ink) = annotate::patch_colors(&before, w, h, b);
+        let a = [a[0] - 2.0, a[1] - 2.0, a[2] + 4.0, a[3] + 4.0];
+        patch(&mut pm, ru, a, bg, ink);
+    }
+    save(&pm, "place_after");
+}

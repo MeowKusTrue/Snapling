@@ -277,8 +277,8 @@ enum Tab {
     Audio,
     Effects,
     Replay,
-    Text,
-    Models,
+    Ocr,
+    Translate,
     Hotkeys,
     Privacy,
     About,
@@ -291,8 +291,8 @@ const TABS: [(Tab, &str, &str); 11] = [
     (Tab::Audio, icon::SPEAKER_HIGH, n("Звук")),
     (Tab::Effects, icon::SPARKLE, n("Эффекты")),
     (Tab::Replay, icon::GAME_CONTROLLER, n("Повтор и игры")),
-    (Tab::Text, icon::TRANSLATE, n("Текст и перевод")),
-    (Tab::Models, icon::DOWNLOAD_SIMPLE, n("Модели")),
+    (Tab::Ocr, icon::SCAN, n("Распознавание текста")),
+    (Tab::Translate, icon::TRANSLATE, n("Перевод")),
     (Tab::Hotkeys, icon::KEYBOARD, n("Горячие клавиши")),
     (Tab::Privacy, icon::SHIELD_CHECK, n("Приватность")),
     (Tab::About, icon::INFO, n("О программе")),
@@ -336,6 +336,14 @@ fn egui_combo(events: &[egui::Event]) -> Option<String> {
         combo.push_str(name);
         Hotkey::parse(&combo).ok().map(|hk| hk.to_string())
     })
+}
+
+fn model_state(installed: bool, mb: u32) -> String {
+    if installed {
+        tf("Скачано · {0} МБ на диске", &[("0", &mb)])
+    } else {
+        tf("Не скачано · {0} МБ", &[("0", &mb)])
+    }
 }
 
 const RECORD_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
@@ -383,6 +391,11 @@ fn first_tab() -> Tab {
         .and_then(|i| TABS.get(i));
     let saved = || {
         let key = ui::state_get_str("settings_tab_key")?;
+        let key = if matches!(key.as_str(), "Text" | "Models") {
+            "Ocr".to_string()
+        } else {
+            key
+        };
         TABS.iter().find(|t| format!("{:?}", t.0) == key)
     };
     preview.or_else(saved).map_or(Tab::General, |t| t.0)
@@ -435,6 +448,8 @@ struct Settings {
     /// Cameras, listed once when the options first show.
     webcams: Option<(Vec<(String, String)>, std::time::Instant)>,
     audio_devs: Option<(Devices, Devices, std::time::Instant)>,
+    #[cfg(windows)]
+    meter: Option<Meter>,
     /// Row of the model being downloaded and its result.
     fetching: Option<(String, Receiver<Result<(), String>>)>,
     fetched: Arc<Progress>,
@@ -447,6 +462,105 @@ struct Settings {
     installing: Option<Receiver<Result<(), String>>>,
     installed: Arc<Progress>,
     install_when_found: bool,
+}
+
+#[cfg(windows)]
+struct Meter {
+    inner: snapling_win::audio::Meter,
+    ids: (String, String),
+    level: [f32; 2],
+    err: [Option<String>; 2],
+}
+
+#[cfg(windows)]
+fn levels_card(ui: &mut egui::Ui, meter: &mut Option<Meter>, output: &str, input: &str, mic: bool) {
+    let p = ui::pal(ui.ctx());
+    if meter
+        .as_ref()
+        .is_none_or(|m| m.ids.0 != output || m.ids.1 != input)
+    {
+        *meter = Some(Meter {
+            inner: snapling_win::audio::Meter::start(output, input),
+            ids: (output.to_string(), input.to_string()),
+            level: [0.0; 2],
+            err: [None, None],
+        });
+    }
+    let Some(m) = meter.as_mut() else { return };
+    for (i, peak) in m.inner.peaks().into_iter().enumerate() {
+        match peak {
+            Ok(v) => {
+                m.level[i] = v.max(m.level[i] * 0.7);
+                m.err[i] = None;
+            }
+            Err(e) => {
+                m.level[i] = 0.0;
+                m.err[i] = Some(e);
+            }
+        }
+    }
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(50));
+    let off = if ui.visuals().dark_mode {
+        egui::Color32::from_rgb(0x2A, 0x2A, 0x2F)
+    } else {
+        p.line
+    };
+    let rows = [
+        (t("Система"), String::new()),
+        (
+            t("Микрофон"),
+            if mic {
+                String::new()
+            } else {
+                t("выключен для записи").to_string()
+            },
+        ),
+    ];
+    card(ui, |ui| {
+        for (i, (title, hint)) in rows.iter().enumerate() {
+            if i > 0 {
+                divider(ui);
+            }
+            row(ui, title, hint, |ui| {
+                if let Some(e) = &m.err[i] {
+                    ui.label(RichText::new(e).size(ui::TEXT_XS).color(p.warn));
+                    return;
+                }
+                let db = (m.level[i] > 0.001).then(|| 20.0 * m.level[i].log10());
+                let text = db.map_or("—".to_string(), |d| {
+                    format!(
+                        "{} {}",
+                        (d.round() as i32).to_string().replace('-', "−"),
+                        t("дБ")
+                    )
+                });
+                let (r, _) = ui.allocate_exact_size(egui::vec2(60.0, 16.0), egui::Sense::hover());
+                ui.painter().text(
+                    r.right_center(),
+                    egui::Align2::RIGHT_CENTER,
+                    text,
+                    ui::mono(ui::TEXT_XS),
+                    p.muted,
+                );
+                let on = db.map_or(0, |d| {
+                    ((d + 60.0) / 60.0 * 40.0).round().clamp(0.0, 40.0) as usize
+                });
+                let (r, _) = ui.allocate_exact_size(egui::vec2(277.0, 16.0), egui::Sense::hover());
+                for k in 0..40 {
+                    let x = r.left() + k as f32 * 7.0;
+                    let seg =
+                        egui::Rect::from_min_size(egui::pos2(x, r.top()), egui::vec2(4.0, 16.0));
+                    let color = match (k < on, k >= 34) {
+                        (false, _) => off,
+                        (true, false) => p.soft,
+                        (true, true) => ui::ACCENT,
+                    };
+                    ui.painter().rect_filled(seg, 1.0, color);
+                }
+            });
+        }
+    });
 }
 
 type UpdateReply = Result<Option<snapling_translate::Release>, String>;
@@ -468,6 +582,8 @@ impl Settings {
             window_apps: None,
             webcams: None,
             audio_devs: None,
+            #[cfg(windows)]
+            meter: None,
             hooks,
             tab: if page == Page::Update {
                 Tab::About
@@ -602,6 +718,10 @@ impl Settings {
 
     fn page(&mut self, ui: &mut egui::Ui) {
         let p = ui::pal(ui.ctx());
+        #[cfg(windows)]
+        if self.tab != Tab::Audio || ui.ctx().input(|i| i.viewport().focused == Some(false)) {
+            self.meter = None;
+        }
         egui::ScrollArea::vertical().show(ui, |ui| {
             Frame::new()
                 .inner_margin(Margin::symmetric(24, 22))
@@ -615,8 +735,8 @@ impl Settings {
                             self.record_tab(ui)
                         }
                         Tab::Hotkeys => self.hotkeys(ui),
-                        Tab::Text => self.text(ui),
-                        Tab::Models => self.models_tab(ui),
+                        Tab::Ocr => self.ocr_tab(ui),
+                        Tab::Translate => self.translate_tab(ui),
                         Tab::Privacy => self.privacy(ui),
                         Tab::About => self.about(ui),
                     }
@@ -1445,6 +1565,8 @@ impl Settings {
         let (list_hook, apps) = (self.hooks.audio_apps, &mut self.audio_apps);
         let (devs_hook, devs) = (self.hooks.audio_devices, &mut self.audio_devs);
         let audio = &mut self.cfg.audio;
+        #[cfg(windows)]
+        let meter = &mut self.meter;
         let tab = self.tab;
         let title = TABS.iter().find(|x| x.0 == tab).map_or("", |x| t(x.2));
         ui::heading(ui, title, ui::TEXT_XL);
@@ -1609,6 +1731,11 @@ impl Settings {
                 );
                 device_row(ui, store, names, ins, &mut audio.input);
             });
+        }
+        #[cfg(windows)]
+        if tab == Tab::Audio {
+            caption(ui, t("Уровни сейчас"));
+            levels_card(ui, meter, &audio.output, &audio.input, rec.mic);
         }
         if tab == Tab::Audio && rec.format != RecordFormat::Mp4 {
             ui.label(t("Звук пишется только в MP4."));
@@ -2247,28 +2374,43 @@ impl Settings {
         }
     }
 
-    fn text(&mut self, ui: &mut egui::Ui) {
+    fn ocr_tab(&mut self, ui: &mut egui::Ui) {
+        use snapling_translate::paddle;
         let p = ui::pal(ui.ctx());
-        ui::heading(ui, t("Текст и перевод"), ui::TEXT_XL);
-        let store = &mut self.store;
+        ui::heading(ui, t("Распознавание текста"), ui::TEXT_XL);
+        let root = self.hooks.models.clone();
+        let installed = paddle::installed(&root);
+        let paddle_on = !cfg!(windows) || self.cfg.ocr.engine == Engine::Paddle;
+        let mut action: Option<(Option<snapling_translate::Lang>, bool)> = None;
         card(ui, |ui| {
             if cfg!(windows) {
-                let hint = t("PaddleOCR медленнее, модель ~11 МБ скачивается с вопросом.");
-                row(ui, t("Распознавание"), hint, |ui| {
+                let hint = t(
+                    "Windows — встроенный, быстрый. PaddleOCR — запасной, если Windows плохо читает.",
+                );
+                row(ui, t("Движок"), hint, |ui| {
                     let e = &mut self.cfg.ocr.engine;
                     let items = [Engine::Windows.name(), Engine::Paddle.name()];
                     if let Some(i) = segmented(ui, &items, usize::from(*e == Engine::Paddle), 30.0)
                     {
                         *e = [Engine::Windows, Engine::Paddle][i];
-                        store.set("ocr", "engine", ["windows", "paddle"][i]);
+                        self.store.set("ocr", "engine", ["windows", "paddle"][i]);
                     }
                 });
                 divider(ui);
             }
-            let v = &mut self.cfg.ocr.panel;
+            if paddle_on {
+                let hint = model_state(installed, paddle::DOWNLOAD_MB);
+                row(ui, t("Модель PaddleOCR"), &hint, |ui| {
+                    if let Some(remove) = self.model_button(ui, paddle::FOLDER, installed) {
+                        action = Some((None, remove));
+                    }
+                });
+                divider(ui);
+            }
             let title = t("Показывать окно с текстом");
             let hint = t("После распознавания. Текст в любом случае попадает в буфер.");
-            Self::flag(ui, store, title, hint, v, ("ocr", "panel"));
+            let v = &mut self.cfg.ocr.panel;
+            Self::flag(ui, &mut self.store, title, hint, v, ("ocr", "panel"));
             divider(ui);
             row(ui, t("Языки текста"), "", |ui| {
                 let lang = &mut self.cfg.ocr.language;
@@ -2280,10 +2422,35 @@ impl Settings {
                 let items = [t("Как в Windows"), t("Русский"), t("Английский")];
                 if let Some(i) = segmented(ui, &items, now, 30.0) {
                     *lang = ["auto", "ru", "en"][i].to_string();
-                    store.set("ocr", "language", lang.clone());
+                    self.store.set("ocr", "language", lang.clone());
                 }
             });
         });
+        if paddle_on && !installed {
+            ui.label(
+                RichText::new(t(
+                    "Модель скачается сама при первом распознавании, нужен интернет.",
+                ))
+                .size(ui::TEXT_S)
+                .color(p.warn),
+            );
+        }
+        let ctx = ui.ctx().clone();
+        self.model_action(&ctx, &root, action);
+    }
+
+    fn translate_tab(&mut self, ui: &mut egui::Ui) {
+        use snapling_translate::{DIRECTIONS, LANGS, lang_name};
+        let p = ui::pal(ui.ctx());
+        ui::heading(ui, t("Перевод"), ui::TEXT_XL);
+        let root = self.hooks.models.clone();
+        let mut action: Option<(Option<snapling_translate::Lang>, bool)> = None;
+        let used: u32 = DIRECTIONS
+            .iter()
+            .filter(|d| d.installed(&root))
+            .map(|d| d.mb)
+            .sum();
+        caption(ui, t("Как переводить"));
         let online = self.cfg.translate.online;
         let by_button = t(
             "Появится кнопка в окне перевода. Текст уходит только по ней, первый раз \
@@ -2296,8 +2463,8 @@ impl Settings {
         let opts = [
             (
                 Online::Off,
-                t("На устройстве"),
-                t("OPUS-MT, без интернета. Модели ru↔en по ~117 МБ, скачиваются с вопросом."),
+                t("На этом компьютере"),
+                t("Без интернета. Нужно скачать языки ниже."),
                 p.soft,
                 "off",
             ),
@@ -2311,9 +2478,12 @@ impl Settings {
             (Online::Yandex, t("Яндекс, онлайн"), paid, p.warn, "yandex"),
             (Online::Google, t("Google, онлайн"), paid, p.warn, "google"),
         ];
-        for pair in opts.chunks(2) {
-            ui.columns(2, |cols| {
-                for (ui, &(v, title, note, color, key)) in cols.iter_mut().zip(pair) {
+        for (g, group) in [&opts[..1], &opts[1..]].into_iter().enumerate() {
+            if g == 1 {
+                caption(ui, t("Через интернет"));
+            }
+            ui.columns(group.len(), |cols| {
+                for (ui, &(v, title, note, color, key)) in cols.iter_mut().zip(group) {
                     let on = online == v;
                     let r = Frame::new()
                         .fill(if on { p.tone } else { p.card })
@@ -2339,21 +2509,83 @@ impl Settings {
                         .response;
                     if r.interact(Sense::click()).clicked() && !on {
                         self.cfg.translate.online = v;
-                        store.set("translate", "online", key);
+                        self.store.set("translate", "online", key);
                     }
                 }
             });
         }
-        ui.label(
-            RichText::new(t(
-                "Ключ вводится в окне перевода. Хранится в диспетчере учётных данных Windows, \
-                 не попадает в логи и config.",
-            ))
-            .size(ui::TEXT_S)
-            .color(p.muted),
-        );
-        {
-            caption(ui, t("Прокси"));
+        if online == Online::Off {
+            caption(ui, t("Языки"));
+            ui.label(
+                RichText::new(t(
+                    "Скачай язык, с которого или на который переводишь. Перевод с немецкого на \
+                     русский требует двух языков: немецкого и русского, он идёт через английский.",
+                ))
+                .size(ui::TEXT_S)
+                .color(p.muted),
+            );
+            card(ui, |ui| {
+                let langs = LANGS
+                    .iter()
+                    .filter(|l| l.0 != "en")
+                    .filter(|l| DIRECTIONS.iter().any(|d| d.from == l.0 || d.to == l.0));
+                for (i, (code, _)) in langs.enumerate() {
+                    if i > 0 {
+                        divider(ui);
+                    }
+                    let dirs: Vec<_> = DIRECTIONS
+                        .iter()
+                        .filter(|d| d.from == *code || d.to == *code)
+                        .collect();
+                    let mb: u32 = dirs.iter().map(|d| d.mb).sum();
+                    let installed = dirs.iter().all(|d| d.installed(&root));
+                    let way = if dirs.len() == 2 {
+                        t("с английским в обе стороны")
+                    } else {
+                        t("только на английский")
+                    };
+                    let hint = format!("{}, {way}", model_state(installed, mb));
+                    row(ui, lang_name(code), &hint, |ui| {
+                        if let Some(remove) = self.model_button(ui, code, installed) {
+                            action = Some((Some(code), remove));
+                        }
+                    });
+                }
+            });
+            ui.label(
+                RichText::new(tf("Занято на диске: {0} МБ", &[("0", &used)]))
+                    .size(ui::TEXT_S)
+                    .color(p.soft),
+            );
+            ui.label(
+                RichText::new(t("Перевод на этом компьютере делает OPUS-MT."))
+                    .size(ui::TEXT_XS)
+                    .color(p.muted),
+            );
+        } else {
+            let keys = if cfg!(windows) {
+                t(
+                    "Ключ API вводится в окне перевода, хранится в диспетчере учётных данных \
+                     Windows, не попадает в логи и config.",
+                )
+            } else {
+                t(
+                    "Ключ API вводится в окне перевода, хранится в системном хранилище ключей, \
+                     не попадает в логи и config.",
+                )
+            };
+            ui.label(RichText::new(keys).size(ui::TEXT_S).color(p.muted));
+            let note = if used > 0 {
+                tf(
+                    "Для онлайн-перевода языки не нужны. Скачанные языки занимают {0} МБ.",
+                    &[("0", &used)],
+                )
+            } else {
+                t("Для онлайн-перевода языки скачивать не нужно.").to_string()
+            };
+            ui.label(RichText::new(note).size(ui::TEXT_S).color(p.muted));
+        }
+        egui::CollapsingHeader::new(t("Прокси")).show(ui, |ui| {
             let r = ui.add(
                 TextEdit::singleline(&mut self.proxy)
                     .font(ui::mono(ui::TEXT_S))
@@ -2369,13 +2601,15 @@ impl Settings {
             }
             ui.label(
                 RichText::new(t(
-                    "Для онлайн-перевода и скачивания моделей: http, https, socks4, socks5, можно \
-                     с логином. Хранится там же, где ключ. Пусто — без прокси.",
+                    "Для онлайн-перевода и скачивания языков и моделей: http, https, socks4, \
+                     socks5, можно с логином. Хранится там же, где ключ. Пусто — без прокси.",
                 ))
                 .size(ui::TEXT_S)
                 .color(p.muted),
             );
-        }
+        });
+        let ctx = ui.ctx().clone();
+        self.model_action(&ctx, &root, action);
     }
 
     fn privacy(&mut self, ui: &mut egui::Ui) {
@@ -2664,90 +2898,18 @@ impl Settings {
         r.inner.clicked().then_some(installed)
     }
 
-    fn models_tab(&mut self, ui: &mut egui::Ui) {
-        use snapling_translate::{DIRECTIONS, LANGS, Lang, lang_name, paddle};
-        let p = ui::pal(ui.ctx());
-        ui::heading(ui, t("Модели"), ui::TEXT_XL);
-        let root = self.hooks.models.clone();
-        let mut action: Option<(Option<Lang>, bool)> = None;
-        let state = |installed: bool, mb: u32| {
-            if installed {
-                tf("Скачано · {0} МБ на диске", &[("0", &mb)])
-            } else {
-                tf("Не скачано · {0} МБ", &[("0", &mb)])
-            }
-        };
-        let used: u32 = DIRECTIONS
-            .iter()
-            .filter(|d| d.installed(&root))
-            .map(|d| d.mb)
-            .sum();
-        ui.label(
-            RichText::new(tf(
-                "Модели работают без интернета и занимают место на диске. Скачивай только то, \
-                 что нужно. Для перевода через DeepL, Яндекс или Google они не нужны. Сейчас \
-                 занято {0} МБ.",
-                &[("0", &used)],
-            ))
-            .color(p.soft),
-        );
-        caption(ui, t("Распознавание текста"));
-        card(ui, |ui| {
-            let installed = paddle::installed(&root);
-            let hint = format!(
-                "{}. {}",
-                state(installed, paddle::DOWNLOAD_MB),
-                t("Запасной движок: встроенный в Windows обычно быстрее и точнее.")
-            );
-            row(ui, "PaddleOCR", &hint, |ui| {
-                if let Some(remove) = self.model_button(ui, paddle::FOLDER, installed) {
-                    action = Some((None, remove));
-                }
-            });
-        });
-        caption(ui, t("Перевод без интернета"));
-        ui.label(
-            RichText::new(t(
-                "Скачай язык, с которого или на который переводишь. Перевод с немецкого на \
-                 русский требует двух языков: немецкого и русского, он идёт через английский.",
-            ))
-            .size(ui::TEXT_S)
-            .color(p.muted),
-        );
-        card(ui, |ui| {
-            let langs = LANGS
-                .iter()
-                .filter(|l| l.0 != "en")
-                .filter(|l| DIRECTIONS.iter().any(|d| d.from == l.0 || d.to == l.0));
-            for (i, (code, _)) in langs.enumerate() {
-                if i > 0 {
-                    divider(ui);
-                }
-                let dirs: Vec<_> = DIRECTIONS
-                    .iter()
-                    .filter(|d| d.from == *code || d.to == *code)
-                    .collect();
-                let mb: u32 = dirs.iter().map(|d| d.mb).sum();
-                let installed = dirs.iter().all(|d| d.installed(&root));
-                let way = if dirs.len() == 2 {
-                    t("с английским в обе стороны")
-                } else {
-                    t("только на английский")
-                };
-                let hint = format!("{}, {way}", state(installed, mb));
-                row(ui, lang_name(code), &hint, |ui| {
-                    if let Some(remove) = self.model_button(ui, code, installed) {
-                        action = Some((Some(code), remove));
-                    }
-                });
-            }
-        });
-        let ctx = ui.ctx().clone();
+    fn model_action(
+        &mut self,
+        ctx: &egui::Context,
+        root: &Path,
+        action: Option<(Option<snapling_translate::Lang>, bool)>,
+    ) {
+        use snapling_translate::{DIRECTIONS, paddle};
         match action {
             Some((None, false)) => {
                 let via = (self.hooks.get_proxy)();
                 let files = paddle::FILES.len();
-                self.start_fetch(&ctx, paddle::FOLDER, files, move |models, progress| {
+                self.start_fetch(ctx, paddle::FOLDER, files, move |models, progress| {
                     paddle::download(models, via.as_deref(), progress)
                 });
             }
@@ -2759,7 +2921,7 @@ impl Settings {
                 let of_code = |d: &&snapling_translate::Direction| d.from == code || d.to == code;
                 let files =
                     DIRECTIONS.iter().filter(of_code).count() * snapling_translate::FILES.len();
-                self.start_fetch(&ctx, code, files, move |models, progress| {
+                self.start_fetch(ctx, code, files, move |models, progress| {
                     DIRECTIONS
                         .iter()
                         .filter(|d| d.from == code || d.to == code)

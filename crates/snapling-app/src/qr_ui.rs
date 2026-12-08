@@ -118,24 +118,34 @@ impl eframe::App for Results {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 for (i, text) in self.texts.iter().enumerate() {
                     ui.push_id(i, |ui| {
-                        egui::Frame::group(ui.style()).show(ui, |ui| {
-                            let mut shown = text.as_str();
-                            ui.add(
-                                egui::TextEdit::multiline(&mut shown).desired_width(f32::INFINITY),
-                            );
-                            ui.horizontal(|ui| {
-                                if ui::tone(ui, t("Копировать текст"), None, ui::BTN_S).clicked()
-                                {
-                                    self.status = match (self.copy)(text) {
-                                        Ok(()) => t("Скопировано").into(),
-                                        Err(e) => tf("Не удалось скопировать: {e}", &[("e", &e)]),
-                                    };
-                                }
-                                if snapling_core::qr::web_link(text) {
-                                    ui.hyperlink_to(t("Открыть ссылку"), text);
-                                }
+                        let p = ui::pal(ui.ctx());
+                        egui::Frame::new()
+                            .fill(p.card)
+                            .stroke(egui::Stroke::new(1.0, p.line))
+                            .corner_radius(12)
+                            .inner_margin(12)
+                            .show(ui, |ui| {
+                                let mut shown = text.as_str();
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut shown)
+                                        .desired_width(f32::INFINITY),
+                                );
+                                ui.horizontal(|ui| {
+                                    if ui::tone(ui, t("Копировать текст"), None, ui::BTN_S)
+                                        .clicked()
+                                    {
+                                        self.status = match (self.copy)(text) {
+                                            Ok(()) => t("Скопировано").into(),
+                                            Err(e) => {
+                                                tf("Не удалось скопировать: {e}", &[("e", &e)])
+                                            }
+                                        };
+                                    }
+                                    if snapling_core::qr::web_link(text) {
+                                        ui.hyperlink_to(t("Открыть ссылку"), text);
+                                    }
+                                });
                             });
-                        });
                     });
                 }
             });

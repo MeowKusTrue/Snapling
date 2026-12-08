@@ -756,6 +756,18 @@ pub fn crop_corners(painter: &egui::Painter, rect: Rect) {
     }
 }
 
+/// Key cap: mono 12, ghost fill, radius 4.
+pub fn keycap(ui: &mut Ui, text: &str) {
+    let p = pal(ui.ctx());
+    let g = ui
+        .painter()
+        .layout_no_wrap(text.into(), mono(TEXT_XS), p.soft);
+    let (rect, _) = ui.allocate_exact_size(g.size() + vec2(12.0, 2.0), Sense::hover());
+    ui.painter().rect_filled(rect, 4.0, p.ghost);
+    ui.painter()
+        .galley(rect.center() - g.size() / 2.0, g, p.soft);
+}
+
 /// Tool button of a vertical rail: blue when active, dim when disabled.
 pub fn rail_button(ui: &mut Ui, glyph: &str, on: bool, enabled: bool, tip: &str) -> Response {
     let sense = if enabled {

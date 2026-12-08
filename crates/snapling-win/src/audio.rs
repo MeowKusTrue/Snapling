@@ -525,6 +525,47 @@ impl Source {
     }
 }
 
+/// Level meter of the chosen speakers and microphone; nothing is kept but the last peak.
+pub struct Meter {
+    sources: Vec<Result<Source, String>>,
+}
+
+impl Meter {
+    pub fn start(output: &str, input: &str) -> Self {
+        set_devices(output, input);
+        Self {
+            sources: vec![Source::start(Kind::Loopback), Source::start(Kind::Mic)],
+        }
+    }
+
+    /// Peak since the last call (speakers, microphone), or why a source does not work.
+    pub fn peaks(&self) -> Vec<Result<f32, String>> {
+        self.sources
+            .iter()
+            .map(|s| {
+                let s = s.as_ref().map_err(Clone::clone)?;
+                if let Some(e) = s.lost.lock().ok().and_then(|g| g.clone()) {
+                    return Err(e);
+                }
+                let mut q = s.queue.lock().map_err(|e| e.to_string())?;
+                Ok(q.drain(..).fold(0.0f32, |m, v| m.max(v.abs())))
+            })
+            .collect()
+    }
+}
+
+impl Drop for Meter {
+    fn drop(&mut self) {
+        let ok: Vec<_> = self.sources.drain(..).flatten().collect();
+        for s in &ok {
+            s.stop.store(true, Ordering::Relaxed);
+        }
+        for s in ok {
+            let _ = s.thread.join();
+        }
+    }
+}
+
 unsafe fn default_id(loopback: bool) -> windows::core::Result<String> {
     unsafe {
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;

@@ -383,7 +383,8 @@ mod live {
     use super::*;
 
     /// `cargo test --release -p snapling-win webcam_live -- --ignored --nocapture`: lists the
-    /// cameras and reads the first for 2 s; nothing is saved.
+    /// cameras, reads the first for 2 s and keeps its last frame as a PNG in the temp folder
+    /// (not deleted).
     #[test]
     #[ignore]
     fn webcam_live() {
@@ -394,16 +395,18 @@ mod live {
         };
         let cam = Webcam::start(link).expect("start");
         std::thread::sleep(Duration::from_secs(2));
-        let size = cam
-            .shared
-            .frame
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|f| (f.w, f.h));
+        let frame = cam.shared.frame.lock().unwrap().take();
         println!(
-            "frames {}, size {size:?}",
-            cam.shared.count.load(Ordering::Acquire)
+            "frames {}, size {:?}, wider than tall {:?}, no mirroring in webcam.rs",
+            cam.shared.count.load(Ordering::Acquire),
+            frame.as_ref().map(|f| (f.w, f.h)),
+            frame.as_ref().map(|f| f.w > f.h)
         );
+        if let Some(f) = frame {
+            let png = snapling_core::storage::encode_png(&f.bgra, f.w, f.h).unwrap();
+            let path = std::env::temp_dir().join("snapling-webcam-live.png");
+            std::fs::write(&path, &png).unwrap();
+            println!("png {} bytes: {}", png.len(), path.display());
+        }
     }
 }

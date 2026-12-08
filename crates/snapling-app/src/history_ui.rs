@@ -417,11 +417,7 @@ impl History {
         let when = history::when(&e.time, &self.now);
         let width = area
             .painter()
-            .layout_no_wrap(
-                when.clone(),
-                egui::FontId::proportional(ui::TEXT_XS),
-                p.muted,
-            )
+            .layout_no_wrap(when.clone(), ui::mono(ui::TEXT_XS), p.muted)
             .size()
             .x;
         area.scope(|ui| {
@@ -434,14 +430,15 @@ impl History {
             );
         });
         area.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(RichText::new(when).size(ui::TEXT_XS).color(p.muted));
+            ui.label(
+                RichText::new(when)
+                    .font(ui::mono(ui::TEXT_XS))
+                    .color(p.muted),
+            );
         });
+        ui::outline(ui, rect, 12.0);
         if self.selected == Some(index) {
-            let stroke = egui::Stroke::new(2.0, ui::ACCENT);
-            let kind = egui::StrokeKind::Inside;
-            ui.painter().rect_stroke(rect, 12.0, stroke, kind);
-        } else {
-            ui::outline(ui, rect, 12.0);
+            ui::crop_corners(ui.painter(), rect);
         }
         if r.double_clicked() {
             Some(Act::Big(index))
@@ -520,7 +517,7 @@ impl History {
         ui::short(
             ui,
             RichText::new(self.meta(&e))
-                .size(ui::TEXT_XS)
+                .font(ui::mono(ui::TEXT_XS))
                 .color(p.muted),
         );
         ui.spacing_mut().item_spacing.y = 10.0;
@@ -593,7 +590,7 @@ impl History {
                     ui.label(RichText::new(Self::title(&e)).font(ui::semi(ui::TEXT_S)));
                     ui.label(
                         RichText::new(self.meta(&e))
-                            .size(ui::TEXT_XS)
+                            .font(ui::mono(ui::TEXT_XS))
                             .color(p.muted),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -789,7 +786,7 @@ impl History {
                     Frame::new()
                         .fill(p.main)
                         .stroke(egui::Stroke::new(1.0, p.line))
-                        .corner_radius(14)
+                        .corner_radius(12)
                         .inner_margin(12)
                         .show(ui, |ui| {
                             ui.set_min_height(ui.available_height());

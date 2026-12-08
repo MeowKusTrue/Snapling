@@ -46,7 +46,6 @@ const COLORS: [[u8; 3]; 8] = [
     [17, 17, 17],
     [255, 255, 255],
 ];
-const RAIL_H: f32 = 567.0;
 const ZOOM_STEP: f32 = 1.25;
 const ZOOM_RANGE: (f32, f32) = (0.1, 8.0);
 
@@ -545,69 +544,106 @@ impl Editor {
             })
     }
 
-    fn top_bar(&mut self, ctx: &egui::Context) {
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let ctx = &ctx;
         let p = ui::pal(ctx);
-        let width = ctx.content_rect().width() - 32.0;
+        let compact = ctx.content_rect().width() < 1320.0;
         let (mut copy, mut save_as, mut text, mut original) = (false, false, false, false);
         let mut hide = false;
+        let mut pick = None;
+        let (mut undo, mut redo) = (false, false);
         let idle = self.hiding.is_none();
-        let (w, h) = (self.base.width(), self.base.height());
-        egui::Area::new(egui::Id::new("top"))
-            .anchor(Align2::LEFT_TOP, vec2(16.0, 16.0))
-            .order(egui::Order::Middle)
-            .show(ctx, |ui| {
-                Self::panel(ctx, 12, Margin::symmetric(0, 0)).show(ui, |ui| {
-                    ui.set_width(width);
-                    ui.set_height(52.0);
-                    ui::drag_area(ui, ui.max_rect());
-                    let size = vec2(width, 52.0);
-                    let row = egui::Layout::left_to_right(egui::Align::Center);
-                    ui.allocate_ui_with_layout(size, row, |ui| {
-                        ui.add_space(16.0);
-                        ui::draw_logo(ui, 16.0);
-                        let right = egui::Layout::right_to_left(egui::Align::Center);
-                        ui.with_layout(right, |ui| {
-                            ui.add_space(10.0);
-                            ui::window_buttons(ui, 38.0);
-                            let (d, _) = ui.allocate_exact_size(vec2(9.0, 22.0), Sense::hover());
-                            ui.painter()
-                                .vline(d.center().x, d.y_range(), Stroke::new(1.0, p.line));
-                            copy = ui::primary(ui, t("Копировать и закрыть"), None, 38.0).clicked();
-                            save_as = ui::tone(ui, t("Сохранить как…"), None, 38.0).clicked();
-                            text = ui::ghost_text(ui, t("Текст и перевод"), 38.0).clicked();
-                            let label = format!("{} {}", icon::EYE_SLASH, t("Скрыть личное"));
-                            hide = ui
-                                .add_enabled_ui(idle, |ui| ui::ghost_text(ui, &label, 38.0))
-                                .inner
-                                .on_hover_text(t(
-                                    "Найти почту, телефоны, карты и ключи и закрасить",
-                                ))
-                                .clicked();
-                            original = ui::ghost_text(ui, t("Оригинал"), 38.0)
-                                .on_hover_text(t("Сохранить снимок без пометок и обрезки"))
-                                .clicked();
-                            let left = egui::Layout::left_to_right(egui::Align::Center);
-                            ui.with_layout(left, |ui| {
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 1.0;
-                                    ui.add_space(9.0);
-                                    let name = if self.app.is_empty() {
-                                        t("Снимок").to_string()
-                                    } else {
-                                        tf("Снимок · {0}", &[("0", &self.app)])
-                                    };
-                                    ui::short(ui, RichText::new(name).font(ui::semi(ui::TEXT_S)));
-                                    let sub = format!("{w} × {h}");
-                                    ui::short(
-                                        ui,
-                                        RichText::new(sub).size(ui::TEXT_XS).color(p.muted),
-                                    );
-                                });
-                            });
-                        });
+        egui::Panel::top("top")
+            .exact_size(52.0)
+            .show_separator_line(false)
+            .frame(Frame::new().fill(p.bg).inner_margin(Margin {
+                left: 16,
+                right: 8,
+                top: 0,
+                bottom: 0,
+            }))
+            .show(ui, |ui| {
+                let rect = ui.max_rect();
+                ui::drag_area(ui, rect);
+                ui.painter().hline(
+                    rect.x_range(),
+                    rect.bottom() - 0.5,
+                    Stroke::new(1.0, p.line),
+                );
+                let row = egui::Layout::left_to_right(egui::Align::Center);
+                ui.allocate_ui_with_layout(vec2(rect.width(), 52.0), row, |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui::draw_logo(ui, 16.0);
+                    ui.add_space(10.0);
+                    for (tool, glyph, tip, _) in TOOLS {
+                        let name = format!("{} ({})", t(tip), key_name(tool));
+                        if ui::rail_button(ui, glyph, self.tool == tool, true, &name).clicked() {
+                            pick = Some(tool);
+                        }
+                    }
+                    let (d, _) = ui.allocate_exact_size(vec2(17.0, 20.0), Sense::hover());
+                    ui.painter()
+                        .vline(d.center().x, d.y_range(), Stroke::new(1.0, p.line));
+                    undo = ui::rail_button(
+                        ui,
+                        icon::ARROW_COUNTER_CLOCKWISE,
+                        false,
+                        self.history.can_undo(),
+                        t("Отменить (Ctrl+Z)"),
+                    )
+                    .clicked();
+                    redo = ui::rail_button(
+                        ui,
+                        icon::ARROW_CLOCKWISE,
+                        false,
+                        self.history.can_redo(),
+                        t("Повторить (Ctrl+Y)"),
+                    )
+                    .clicked();
+                    let right = egui::Layout::right_to_left(egui::Align::Center);
+                    ui.with_layout(right, |ui| {
+                        if compact {
+                            if ui::ghost_icon(ui, icon::X, 36.0, t("Закрыть")).clicked() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        } else {
+                            ui::window_buttons(ui, 36.0);
+                        }
+                        ui.add_space(6.0);
+                        copy = ui::primary(ui, t("Копировать и закрыть"), None, 36.0).clicked();
+                        ui.add_space(4.0);
+                        let tip = t("Сохранить как…");
+                        save_as = if compact {
+                            ui::ghost_icon(ui, icon::FLOPPY_DISK, 36.0, tip).clicked()
+                        } else {
+                            ui::ghost_text(ui, tip, 36.0).clicked()
+                        };
+                        let tip = t("Текст и перевод");
+                        text = if compact {
+                            ui::ghost_icon(ui, icon::TEXT_AA, 36.0, tip).clicked()
+                        } else {
+                            ui::ghost_text(ui, tip, 36.0).clicked()
+                        };
+                        hide = ui
+                            .add_enabled_ui(idle, |ui| {
+                                ui::ghost_icon(ui, icon::EYE_SLASH, 36.0, t("Скрыть личное"))
+                            })
+                            .inner
+                            .clicked();
+                        original = ui::ghost_icon(ui, icon::IMAGE, 36.0, t("Оригинал")).clicked();
                     });
                 });
             });
+        if let Some(t) = pick {
+            self.set_tool(t);
+        }
+        if undo {
+            self.undo();
+        }
+        if redo {
+            self.redo();
+        }
         if copy && self.copy() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -633,58 +669,6 @@ impl Editor {
         }
     }
 
-    fn rail(&mut self, ctx: &egui::Context) {
-        let p = ui::pal(ctx);
-        let top = ((ctx.content_rect().height() - RAIL_H) / 2.0).max(84.0);
-        let mut pick = None;
-        let (mut undo, mut redo) = (false, false);
-        egui::Area::new(egui::Id::new("rail"))
-            .fixed_pos(Pos2::new(16.0, top))
-            .order(egui::Order::Middle)
-            .show(ctx, |ui| {
-                Self::panel(ctx, 12, Margin::same(6)).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 3.0;
-                    for (tool, glyph, tip, _) in TOOLS {
-                        let name = format!("{} ({})", t(tip), key_name(tool));
-                        if ui::rail_button(ui, glyph, self.tool == tool, true, &name).clicked() {
-                            pick = Some(tool);
-                        }
-                    }
-                    let (d, _) = ui.allocate_exact_size(vec2(36.0, 9.0), Sense::hover());
-                    ui.painter().hline(
-                        (d.left() + 6.0)..=(d.right() - 6.0),
-                        d.center().y,
-                        Stroke::new(1.0, p.line),
-                    );
-                    undo = ui::rail_button(
-                        ui,
-                        icon::ARROW_COUNTER_CLOCKWISE,
-                        false,
-                        self.history.can_undo(),
-                        t("Отменить (Ctrl+Z)"),
-                    )
-                    .clicked();
-                    redo = ui::rail_button(
-                        ui,
-                        icon::ARROW_CLOCKWISE,
-                        false,
-                        self.history.can_redo(),
-                        t("Повторить (Ctrl+Y)"),
-                    )
-                    .clicked();
-                });
-            });
-        if let Some(t) = pick {
-            self.set_tool(t);
-        }
-        if undo {
-            self.undo();
-        }
-        if redo {
-            self.redo();
-        }
-    }
-
     fn inspector_title(&self) -> &'static str {
         if let Some(e) = self.picked.and_then(|i| self.history.doc.elements.get(i)) {
             return match e.kind {
@@ -706,8 +690,9 @@ impl Editor {
             .map_or("", |x| t(x.2))
     }
 
-    fn inspector(&mut self, ctx: &egui::Context) {
-        let p = ui::pal(ctx);
+    fn inspector(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let p = ui::pal(&ctx);
         let picked = self.picked.and_then(|i| self.history.doc.elements.get(i));
         let arrow = picked.map_or(self.tool == Tool::Arrow, |e| {
             matches!(e.kind, Kind::Arrow(..) | Kind::Curve(..))
@@ -745,11 +730,32 @@ impl Editor {
         let mut new_arrow = None;
         let mut new_blur = None;
         let title = self.inspector_title();
-        egui::Area::new(egui::Id::new("inspector"))
-            .anchor(Align2::RIGHT_TOP, vec2(-16.0, 88.0))
-            .order(egui::Order::Middle)
-            .show(ctx, |ui| {
-                Self::panel(ctx, 12, Margin::same(16)).show(ui, |ui| {
+        let hints = [
+            (
+                t(TOOLS.iter().find(|x| x.0 == self.tool).map_or("", |x| x.2)),
+                key_name(self.tool).to_string(),
+            ),
+            (t("Отменить действие"), "Ctrl Z".to_string()),
+            (t("Копировать и закрыть"), "Ctrl C".to_string()),
+        ];
+        egui::Panel::right("inspector")
+            .exact_size(248.0)
+            .frame(Frame::new().fill(p.bg).inner_margin(Margin::symmetric(16, 20)))
+            .show(ui, |ui| {
+                    egui::Panel::bottom("hints")
+                        .show_separator_line(false)
+                        .frame(Frame::NONE)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 8.0;
+                            for (name, key) in &hints {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(*name).size(ui::TEXT_XS).color(p.muted));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui::keycap(ui, key);
+                                    });
+                                });
+                            }
+                        });
                     ui.set_width(216.0);
                     ui.spacing_mut().item_spacing.y = 8.0;
                     ui.label(RichText::new(title).font(ui::semi(ui::TEXT_M)));
@@ -766,20 +772,18 @@ impl Editor {
                         return;
                     }
                     if !blur {
-                        ui.add_space(6.0);
+                        ui.add_space(16.0);
                         ui.label(RichText::new(t("Цвет")).size(ui::TEXT_XS).color(p.muted));
-                        for row in COLORS.chunks(4) {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 16.0;
-                                for &c in row {
-                                    if swatch(ui, c, c == color).clicked() {
-                                        new_color = Some(c);
-                                    }
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 40.0 / 7.0;
+                            for &c in &COLORS {
+                                if swatch(ui, c, c == color).clicked() {
+                                    new_color = Some(c);
                                 }
-                            });
-                        }
+                            }
+                        });
                     } else {
-                        ui.add_space(6.0);
+                        ui.add_space(16.0);
                         ui.label(RichText::new(t("Вид")).size(ui::TEXT_XS).color(p.muted));
                         let items = [t("Кубики"), t("Гаусс")];
                         let now = usize::from(self.blur.gauss);
@@ -799,8 +803,14 @@ impl Editor {
                             });
                         }
                     }
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(t("Толщина")).size(ui::TEXT_XS).color(p.muted));
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(t("Толщина")).size(ui::TEXT_XS).color(p.muted));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let v = format!("{} px", size.round());
+                            ui.label(RichText::new(v).font(ui::mono(ui::TEXT_XS)).color(p.muted));
+                        });
+                    });
                     ui.spacing_mut().slider_width = 216.0;
                     let r = ui.add(egui::Slider::new(&mut size, 1.0..=16.0).show_value(false));
                     if r.drag_started() || r.clicked() {
@@ -809,7 +819,7 @@ impl Editor {
                         size_step = Some((size, false));
                     }
                     if arrow {
-                        ui.add_space(6.0);
+                        ui.add_space(16.0);
                         ui.label(RichText::new(t("Наконечник")).size(ui::TEXT_XS).color(p.muted));
                         let now = Head::ALL.iter().position(|h| *h == arrow_now.head);
                         let items = [t("Острый"), t("Мягкий"), t("Двойной")];
@@ -840,7 +850,7 @@ impl Editor {
                         }
                     }
                     if step {
-                        ui.add_space(6.0);
+                        ui.add_space(16.0);
                         ui.label(RichText::new(t("Вид")).size(ui::TEXT_XS).color(p.muted));
                         egui::Grid::new("numbering styles").num_columns(4).spacing([6.0, 6.0]).show(ui, |ui| {
                             for (i, style) in StepStyle::ALL.into_iter().enumerate() {
@@ -852,7 +862,7 @@ impl Editor {
                         ui.label(t("Клик — следующий номер · колесо — размер"));
                     }
                     if text {
-                        ui.add_space(6.0);
+                        ui.add_space(16.0);
                         ui.label(RichText::new(t("Шрифт")).size(ui::TEXT_XS).color(p.muted));
                         let bundled = t("Встроенный");
                         let shown = if font_now.is_empty() {
@@ -876,7 +886,6 @@ impl Editor {
                             });
                     }
                 });
-            });
         if let Some(c) = new_color {
             self.color = c;
             if let Some(i) = self.picked {
@@ -956,23 +965,22 @@ impl Editor {
         let p = ui::pal(ctx);
         let percent = (k * ctx.pixels_per_point() * 100.0).round();
         let (mut out, mut fit, mut into) = (false, false, false);
+        let (w, h) = (self.base.width(), self.base.height());
         egui::Area::new(egui::Id::new("zoom"))
-            .anchor(Align2::LEFT_BOTTOM, vec2(112.0, -24.0))
+            .anchor(Align2::LEFT_BOTTOM, vec2(8.0, -8.0))
             .order(egui::Order::Middle)
             .show(ctx, |ui| {
-                Self::panel(ctx, 12, Margin::same(4)).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        out = ui::ghost_icon(ui, icon::MINUS, 30.0, t("Уменьшить")).clicked();
-                        let label = RichText::new(format!("{percent}%"))
-                            .font(ui::mono(ui::TEXT_S))
-                            .color(p.soft);
-                        let b = egui::Button::new(label)
-                            .frame(false)
-                            .min_size(vec2(52.0, 30.0));
-                        fit = ui.add(b).on_hover_text(t("По размеру окна")).clicked();
-                        into = ui::ghost_icon(ui, icon::PLUS, 30.0, t("Увеличить")).clicked();
-                    });
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    out = ui::ghost_icon(ui, icon::MINUS, 28.0, t("Уменьшить")).clicked();
+                    let label = RichText::new(format!("{w} × {h} · {percent}%"))
+                        .font(ui::mono(ui::TEXT_XS))
+                        .color(p.muted);
+                    let b = egui::Button::new(label)
+                        .frame(false)
+                        .min_size(vec2(0.0, 28.0));
+                    fit = ui.add(b).on_hover_text(t("По размеру окна")).clicked();
+                    into = ui::ghost_icon(ui, icon::PLUS, 28.0, t("Увеличить")).clicked();
                 });
             });
         if out || into {
@@ -1018,21 +1026,9 @@ impl Editor {
             self.dirty = false;
         }
         let all = ui.max_rect();
-        let p = ui::pal(ui.ctx());
-        let dot = p.text.gamma_multiply(0.07);
-        let mut y = all.top() + 10.0;
-        while y < all.bottom() {
-            let mut x = all.left() + 10.0;
-            while x < all.right() {
-                ui.painter().circle_filled(Pos2::new(x, y), 1.0, dot);
-                x += 20.0;
-            }
-            y += 20.0;
-        }
-        // Space the floating panels leave free.
         let view = Rect::from_min_max(
-            Pos2::new(all.left() + 88.0, all.top() + 88.0),
-            Pos2::new(all.right() - 280.0, all.bottom() - 72.0),
+            Pos2::new(all.left() + 32.0, all.top() + 32.0),
+            Pos2::new(all.right() - 32.0, all.bottom() - 48.0),
         );
         let ppp = ui.ctx().pixels_per_point();
         let mut k = self.zoom.unwrap_or_else(|| self.fit(view, ppp));
@@ -1072,12 +1068,12 @@ impl Editor {
 
         let rect = Rect::from_center_size(view.center() + self.pan, vec2(iw * k, ih * k));
         let shadow = epaint::Shadow {
-            offset: [0, 30],
-            blur: 80,
+            offset: [0, 12],
+            blur: 32,
             spread: 0,
-            color: Color32::from_black_alpha(130),
+            color: Color32::from_black_alpha(115),
         };
-        ui.painter().add(shadow.as_shape(rect, 10));
+        ui.painter().add(shadow.as_shape(rect, 6));
         let resp = ui.interact(rect, ui.id().with("shot"), Sense::click_and_drag());
         let to_img = |p: Pos2| Pt {
             x: ((p.x - rect.min.x) / k).clamp(0.0, iw),
@@ -1088,7 +1084,7 @@ impl Editor {
 
         if let Some(t) = &self.tex {
             egui::Image::new((t.id(), rect.size()))
-                .corner_radius(10)
+                .corner_radius(6)
                 .paint_at(ui, rect);
         }
         let handle = self.text_handle();
@@ -1401,20 +1397,24 @@ fn color_name(c: [u8; 3]) -> String {
     format!("{name} #{:02X}{:02X}{:02X}", c[0], c[1], c[2])
 }
 
-/// Round color button, 32 px; the selected one gets a ring.
 fn swatch(ui: &mut egui::Ui, c: [u8; 3], on: bool) -> egui::Response {
-    let (rect, r) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::click());
+    let (rect, r) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
     let name = color_name(c);
     r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, &name));
-    ui::focus_ring(ui, &r, rect.shrink(2.0), 19.0);
+    ui::focus_ring(ui, &r, rect.expand(2.0), 13.0);
+    let p = ui::pal(ui.ctx());
     let center = rect.center();
-    ui.painter().circle_filled(center, 16.0, rgb(c));
+    ui.painter().circle_filled(center, 11.0, rgb(c));
+    ui.painter()
+        .circle_stroke(center, 10.5, Stroke::new(1.0, p.text.gamma_multiply(0.25)));
     if on {
-        let ring = Stroke::new(2.0, rgb(c));
-        ui.painter().circle_stroke(center, 18.5, ring);
+        ui.painter()
+            .circle_stroke(center, 12.0, Stroke::new(2.0, p.bg));
+        ui.painter()
+            .circle_stroke(center, 13.75, Stroke::new(1.5, p.text));
     } else if r.hovered() {
-        let ring = Stroke::new(1.5, ui::pal(ui.ctx()).soft);
-        ui.painter().circle_stroke(center, 18.0, ring);
+        ui.painter()
+            .circle_stroke(center, 12.0, Stroke::new(1.5, p.soft));
     }
     r.on_hover_text(name)
 }
@@ -1427,14 +1427,17 @@ impl eframe::App for Editor {
         self.shortcuts(ui.ctx());
         let ctx = ui.ctx().clone();
         ui::frame_edges(&ctx);
-        let fill = ui::pal(&ctx).well;
+        let fill = if ui.visuals().dark_mode {
+            Color32::from_rgb(0x0C, 0x0C, 0x0E)
+        } else {
+            ui::pal(&ctx).well
+        };
         let mut k = 1.0;
+        self.top_bar(ui);
+        self.inspector(ui);
         egui::CentralPanel::default()
             .frame(Frame::new().fill(fill))
             .show(ui, |ui| k = self.canvas(ui));
-        self.top_bar(&ctx);
-        self.rail(&ctx);
-        self.inspector(&ctx);
         self.zoom_pill(&ctx, k);
         self.close_modal(&ctx);
     }

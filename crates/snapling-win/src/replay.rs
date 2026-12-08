@@ -460,4 +460,65 @@ mod live {
         );
         run.stop();
     }
+
+    /// `cargo test --release -p snapling-win replay_with_record_live -- --ignored --nocapture`:
+    /// the replay buffer at 30 fps and a 3 s recording at the same time; both are saved.
+    #[test]
+    #[ignore]
+    fn replay_with_record_live() {
+        let rec = Record {
+            format: RecordFormat::Mp4,
+            system_audio: false,
+            mic: false,
+            ..Record::default()
+        };
+        let rep = ReplayCfg {
+            enabled: true,
+            seconds: 15,
+            fps: 30,
+            max_mb: 512,
+            mic: false,
+            auto_games: false,
+        };
+        let results = Results::default();
+        let a = std::env::temp_dir().join("snapling-both-replay.mp4");
+        let b = std::env::temp_dir().join("snapling-both-record.mp4");
+        let _rm = crate::Rm(vec![a.clone(), b.clone()]);
+        let run = Replay::start(rec, rep, 0, results.clone());
+        let area = snapling_core::selection::Rect {
+            left: 0,
+            top: 0,
+            width: 640,
+            height: 360,
+        };
+        let rc = crate::record::Recording::start(area, rec, b.clone(), 0);
+        std::thread::sleep(Duration::from_secs(3));
+        rc.stop();
+        let done = rc.join().unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        println!(
+            "replay error {:?}, record errors {:?}",
+            run.error(),
+            done.sound_errors
+        );
+        assert!(run.error().is_none(), "replay error");
+        run.save(a.clone(), Vec::new());
+        let until = Instant::now() + Duration::from_secs(30);
+        let saved = loop {
+            if let Some(s) = locked(&results).pop() {
+                break s;
+            }
+            assert!(Instant::now() < until, "save did not finish");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        run.stop();
+        let saved = saved.expect("replay save failed");
+        let rb = std::fs::metadata(&b).unwrap().len();
+        let pb = std::fs::metadata(&a).unwrap().len();
+        println!(
+            "replay {pb} bytes ({} s), record {rb} bytes ({} s)",
+            saved.seconds, done.seconds
+        );
+        assert!(pb > 0 && rb > 0);
+    }
 }

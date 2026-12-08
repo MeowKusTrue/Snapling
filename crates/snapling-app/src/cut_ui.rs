@@ -307,8 +307,7 @@ impl Cutter {
                 x(*m) - 1.0..=x(*m) + 1.0,
                 rect.expand2(egui::vec2(0.0, 3.0)).y_range(),
             );
-            ui.painter()
-                .rect_filled(tick, 1.0, egui::Color32::from_rgb(255, 196, 61));
+            ui.painter().rect_filled(tick, 1.0, p.warn);
         }
         if let Some(m) = self.mark {
             let line = egui::Rect::from_x_y_ranges(
@@ -323,7 +322,11 @@ impl Cutter {
         }
         ui.horizontal(|ui| {
             let now = format!("{} / {}", clock(self.pos), clock(end));
-            ui.label(egui::RichText::new(now).color(p.soft));
+            ui.label(
+                egui::RichText::new(now)
+                    .font(ui::mono(ui::TEXT_S))
+                    .color(p.soft),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let out = clock(self.edit.output_seconds());
                 ui.label(egui::RichText::new(tf("Итог: {t}", &[("t", &out)])).color(p.muted));

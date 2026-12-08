@@ -834,6 +834,130 @@ mod live {
         );
     }
 
+    fn area_640() -> snapling_core::selection::Rect {
+        snapling_core::selection::Rect {
+            left: 0,
+            top: 0,
+            width: 640,
+            height: 360,
+        }
+    }
+
+    /// `cargo test --release -p snapling-win studio_live -- --ignored --nocapture`: 3 s with
+    /// `studio` and the cursor; checks the `.cursor` log and renders it again.
+    #[test]
+    #[ignore]
+    fn studio_live() {
+        use snapling_core::config::{Record, RecordFormat};
+        use snapling_core::studio::{self, Look, Track};
+        let path = std::env::temp_dir().join("snapling-studio-live.mp4");
+        let out = std::env::temp_dir().join("snapling-studio-live-out.mp4");
+        let side = studio::sidecar(&path);
+        let _rm = crate::Rm(vec![path.clone(), side.clone(), out.clone()]);
+        let rec = Record {
+            format: RecordFormat::Mp4,
+            studio: true,
+            cursor: true,
+            mic: false,
+            ..Record::default()
+        };
+        let run = super::Recording::start(area_640(), rec, path.clone(), 0);
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        run.stop();
+        let done = run.join().unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        assert!(size > 0, "empty mp4");
+        let log = std::fs::metadata(&side).expect("no .cursor file").len();
+        assert!(log > 0, "empty .cursor");
+        let track = Track::load(&path).expect("cursor log without samples");
+        println!(
+            "{} s, mp4 {size} bytes, cursor {log} bytes, {} points, area {}x{}, errors {:?}",
+            done.seconds,
+            track.samples.len(),
+            track.w,
+            track.h,
+            done.sound_errors
+        );
+        let seconds = crate::export::duration(&path).unwrap();
+        let look = Look::default();
+        let segs = studio::from_clicks(&track.clicks(), seconds);
+        let bytes = crate::studio_render::render(
+            &crate::studio_render::Job {
+                src: &path,
+                join: None,
+                track: &track,
+                look: &look,
+                segs: &segs,
+                duration: seconds,
+                ranges: &[(0.0, seconds)],
+                speed: 1.0,
+            },
+            &out,
+            |_| {},
+        )
+        .unwrap();
+        assert!(bytes > 0 && std::fs::metadata(&out).unwrap().len() > 0);
+        println!("render {bytes} bytes");
+    }
+
+    /// `cargo test --release -p snapling-win hide_apps_live -- --ignored --nocapture`: with
+    /// powershell.exe hidden, `rects()` covers the screen centre and so does a 2 s recording.
+    #[test]
+    #[ignore]
+    fn hide_apps_live() {
+        use snapling_core::config::{Record, RecordFormat};
+        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                crate::hide::set_apps(&[]);
+            }
+        }
+        let _off = Off;
+        let path = std::env::temp_dir().join("snapling-hide-live.mp4");
+        let _rm = crate::Rm(vec![path.clone()]);
+        crate::hide::set_apps(&["powershell.exe".into()]);
+        let (cx, cy) = unsafe {
+            (
+                GetSystemMetrics(SM_CXSCREEN) / 2,
+                GetSystemMetrics(SM_CYSCREEN) / 2,
+            )
+        };
+        let rects = crate::hide::rects();
+        let at_centre = rects
+            .iter()
+            .any(|r| (r.left..r.right()).contains(&cx) && (r.top..r.bottom()).contains(&cy));
+        println!("rects {}, covers centre {at_centre}", rects.len());
+        assert!(!rects.is_empty() && at_centre);
+        let shot = crate::grab(0, 0, 640, 360, false).unwrap();
+        let px = (180 * 640 + 320) * 4;
+        println!("grab centre BGRA {:?}", &shot[px..px + 4]);
+        assert_eq!(shot[px..px + 4], crate::hide::FILL);
+        let rec = Record {
+            format: RecordFormat::Mp4,
+            mic: false,
+            system_audio: false,
+            ..Record::default()
+        };
+        let run = super::Recording::start(area_640(), rec, path.clone(), 0);
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        run.stop();
+        let done = run.join().unwrap();
+        let (w, h, rgba) = crate::export::frame_at(&path, 0.5, 640).unwrap();
+        let i = ((h / 2 * w + w / 2) * 4) as usize;
+        let [r, g, b] = [rgba[i], rgba[i + 1], rgba[i + 2]];
+        let [fb, fg, fr, _] = crate::hide::FILL;
+        println!(
+            "{} s, {w}x{h}, centre RGB ({r},{g},{b}), fill RGB ({fr},{fg},{fb})",
+            done.seconds
+        );
+        let near = |a: u8, c: u8| a.abs_diff(c) <= 16;
+        assert!(
+            near(r, fr) && near(g, fg) && near(b, fb),
+            "not the cover colour"
+        );
+    }
+
     /// `[SNAP_SPLIT=1] cargo test -p snapling-win split_audio_live -- --ignored --nocapture`: 3 s of a 128x128
     /// corner with speakers and microphone on separate tracks; prints the audio track count.
     #[test]

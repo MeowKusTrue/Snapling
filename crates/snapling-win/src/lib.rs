@@ -1384,8 +1384,69 @@ mod tests {
     }
 }
 
+/// Removes the files when dropped, also after a failed assert.
+#[cfg(test)]
+pub(crate) struct Rm(pub Vec<std::path::PathBuf>);
+
+#[cfg(test)]
+impl Drop for Rm {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 #[cfg(test)]
 mod live {
+    /// `cargo test --release -p snapling-win game_in_front_live -- --ignored --nocapture`: prints
+    /// what `game_in_front` looks at; asserts nothing.
+    #[test]
+    #[ignore]
+    fn game_in_front_live() {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_STYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsZoomed, WS_CAPTION,
+            WS_THICKFRAME,
+        };
+        let hwnd = unsafe { GetForegroundWindow() };
+        let mut r = RECT::default();
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let ok = unsafe { GetWindowRect(hwnd, &mut r) }.is_ok()
+            && unsafe {
+                GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi)
+            }
+            .as_bool();
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+        println!(
+            "game_in_front {}, d3d_fullscreen {}, exe {:?}, rect {},{} {},{} monitor {},{} {},{} \
+             covers {}, zoomed {}, caption_or_frame {}",
+            super::game_in_front(),
+            super::fullscreen_game(),
+            super::exe_stem(hwnd),
+            r.left,
+            r.top,
+            r.right,
+            r.bottom,
+            mi.rcMonitor.left,
+            mi.rcMonitor.top,
+            mi.rcMonitor.right,
+            mi.rcMonitor.bottom,
+            ok && r.left <= mi.rcMonitor.left
+                && r.top <= mi.rcMonitor.top
+                && r.right >= mi.rcMonitor.right
+                && r.bottom >= mi.rcMonitor.bottom,
+            unsafe { IsZoomed(hwnd) }.as_bool(),
+            style & (WS_CAPTION | WS_THICKFRAME).0 != 0
+        );
+    }
+
     #[test]
     #[ignore = "captures the real screen"]
     fn capture_timing() {

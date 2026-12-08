@@ -54,6 +54,7 @@ impl eframe::App for Pin {
     }
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        ui::preview(&ctx);
         let (scroll, ctrl, close) = ctx.input(|i| {
             (
                 i.raw

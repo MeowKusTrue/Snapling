@@ -62,6 +62,8 @@ pub(crate) struct Mp4 {
     height: u32,
     /// The sound track, when there is one.
     sound: Option<u32>,
+    /// Extra tracks: speakers alone, microphone alone.
+    split: Option<(u32, u32)>,
     /// Sound frames written so far.
     heard: u64,
 }
@@ -118,6 +120,8 @@ pub(crate) struct Mp4Cfg<'a> {
     pub fps: u32,
     pub quality: u8,
     pub sound: bool,
+    /// With `sound`: also speakers and microphone on tracks of their own.
+    pub split: bool,
     pub gpu: Option<(&'a IMFDXGIDeviceManager, bool)>,
     pub gop: u32,
     /// Video bits per second; 0 picks one from `quality`.
@@ -135,6 +139,7 @@ impl Mp4 {
             fps,
             quality,
             sound,
+            split,
             gpu,
             gop,
             bitrate,
@@ -187,13 +192,18 @@ impl Mp4 {
                 input
             };
             writer.SetInputMediaType(stream, &input, params.as_ref())?;
-            let sound = if sound {
+            let add = || -> windows::core::Result<u32> {
                 let track = writer.AddStream(&audio_type(true)?)?;
                 writer.SetInputMediaType(track, &audio_type(false)?, None)?;
-                Some(track)
+                Ok(track)
+            };
+            let sound_track = if sound { Some(add()?) } else { None };
+            let split = if sound && split {
+                Some((add()?, add()?))
             } else {
                 None
             };
+            let sound = sound_track;
             writer.BeginWriting()?;
             Ok(Self {
                 writer,
@@ -201,6 +211,7 @@ impl Mp4 {
                 width,
                 height,
                 sound,
+                split,
                 heard: 0,
             })
         }
@@ -291,6 +302,25 @@ impl Mp4 {
             return Ok(());
         };
         let frames = (samples.len() / audio::CHANNELS as usize) as u64;
+        self.write_track(track, samples, frames)?;
+        self.heard += frames;
+        Ok(())
+    }
+
+    /// Mix, speakers and microphone of the same stretch, on tracks 1 to 3.
+    fn push_split(&mut self, mix: (Vec<f32>, Vec<f32>, Vec<f32>)) -> windows::core::Result<()> {
+        let (Some(a), Some((b, c))) = (self.sound, self.split) else {
+            return Ok(());
+        };
+        let frames = (mix.0.len() / audio::CHANNELS as usize) as u64;
+        self.write_track(a, &mix.0, frames)?;
+        self.write_track(b, &mix.1, frames)?;
+        self.write_track(c, &mix.2, frames)?;
+        self.heard += frames;
+        Ok(())
+    }
+
+    fn write_track(&self, track: u32, samples: &[f32], frames: u64) -> windows::core::Result<()> {
         if frames == 0 {
             return Ok(());
         }
@@ -310,7 +340,6 @@ impl Mp4 {
             sample.AddBuffer(&buffer)?;
             sample.SetSampleTime(at(self.heard))?;
             sample.SetSampleDuration(at(self.heard + frames) - at(self.heard))?;
-            self.heard += frames;
             self.writer.WriteSample(track, &sample)
         }
     }
@@ -324,8 +353,13 @@ impl Mp4 {
     ) -> Result<(), String> {
         let want = (active.saturating_sub(lag).as_secs_f64() * f64::from(audio::RATE)) as u64;
         let frames = want.saturating_sub(self.heard) as usize;
-        self.push_sound(&mix.take(frames * audio::CHANNELS as usize))
-            .map_err(|e| e.to_string())
+        let n = frames * audio::CHANNELS as usize;
+        if self.split.is_some() {
+            self.push_split(mix.take_split(n))
+        } else {
+            self.push_sound(&mix.take(n))
+        }
+        .map_err(|e| e.to_string())
     }
 
     pub(crate) fn finish(self) -> windows::core::Result<()> {
@@ -505,6 +539,7 @@ fn record(area: Rect, rec: Record, path: PathBuf, flags: &Flags) -> Result<Finis
                 fps,
                 quality: rec.quality,
                 sound: !mix.is_empty(),
+                split: rec.split_audio && mix.both(),
                 gpu: None,
                 gop: 0,
                 bitrate: 0,
@@ -707,6 +742,7 @@ mod tests {
             fps: 15,
             quality: 1,
             sound: true,
+            split: false,
             gpu: None,
             gop: 0,
             bitrate: 0,
@@ -771,6 +807,35 @@ mod live {
             done.sound_errors,
             path.display()
         );
+    }
+
+    /// `[SNAP_SPLIT=1] cargo test -p snapling-win split_audio_live -- --ignored --nocapture`: 3 s of a 128x128
+    /// corner with speakers and microphone on separate tracks; prints the audio track count.
+    #[test]
+    #[ignore]
+    fn split_audio_live() {
+        use snapling_core::config::{Record, RecordFormat};
+        let path = std::env::temp_dir().join("snapling-split.mp4");
+        let rec = Record {
+            format: RecordFormat::Mp4,
+            mic: true,
+            split_audio: std::env::var("SNAP_SPLIT").is_ok(),
+            ..Record::default()
+        };
+        let area = snapling_core::selection::Rect {
+            left: 0,
+            top: 0,
+            width: 128,
+            height: 128,
+        };
+        let run = super::Recording::start(area, rec, path.clone(), 0);
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        run.stop();
+        let done = run.join().unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let tracks = bytes.windows(4).filter(|w| *w == b"mp4a").count();
+        let _ = std::fs::remove_file(&path);
+        println!("audio tracks {tracks}, errors {:?}", done.sound_errors);
     }
 
     /// `SNAP_ZOOM_AREA=l,t,w,h cargo test --release -p snapling-win zoom_live -- --ignored

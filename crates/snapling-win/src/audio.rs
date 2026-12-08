@@ -44,6 +44,7 @@ type Queue = Arc<Mutex<VecDeque<f32>>>;
 
 struct Source {
     queue: Queue,
+    mic: bool,
     stop: Arc<AtomicBool>,
     /// Set while the device is gone and not yet back.
     lost: Arc<Mutex<Option<String>>>,
@@ -331,20 +332,35 @@ impl Mixer {
         self.sources.is_empty()
     }
 
+    /// Both a speaker source and a microphone are open.
+    pub fn both(&self) -> bool {
+        self.sources.iter().any(|s| s.mic) && self.sources.iter().any(|s| !s.mic)
+    }
+
     /// Exactly `samples` interleaved samples of the mix; a quiet or late source adds silence.
     pub fn take(&self, samples: usize) -> Vec<f32> {
+        self.take_split(samples).0
+    }
+
+    /// The mix, then the speakers alone, then the microphone alone.
+    pub fn take_split(&self, samples: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
         let mut out = vec![0.0f32; samples];
+        let mut sys = vec![0.0f32; samples];
+        let mut mic = vec![0.0f32; samples];
         for s in &self.sources {
             let Ok(mut q) = s.queue.lock() else { continue };
             let n = samples.min(q.len());
-            for (o, v) in out.iter_mut().zip(q.drain(..n)) {
-                *o += v;
+            let part = if s.mic { &mut mic } else { &mut sys };
+            for (p, v) in part.iter_mut().zip(q.drain(..n)) {
+                *p += v;
             }
         }
-        for o in &mut out {
-            *o = o.clamp(-1.0, 1.0);
+        for ((o, a), b) in out.iter_mut().zip(&mut sys).zip(&mut mic) {
+            *o = (*a + *b).clamp(-1.0, 1.0);
+            *a = a.clamp(-1.0, 1.0);
+            *b = b.clamp(-1.0, 1.0);
         }
-        out
+        (out, sys, mic)
     }
 
     /// Throws away what came in, while the recording is paused.
@@ -373,7 +389,8 @@ impl Source {
         let (q, flag) = (queue.clone(), stop.clone());
         let lost = Arc::new(Mutex::new(None));
         let gone = lost.clone();
-        let what = if matches!(kind, Kind::Mic) {
+        let mic = matches!(kind, Kind::Mic);
+        let what = if mic {
             snapling_core::i18n::t("микрофон")
         } else {
             snapling_core::i18n::t("системный звук")
@@ -423,6 +440,7 @@ impl Source {
         match rx.recv() {
             Ok(Ok(())) => Ok(Self {
                 queue,
+                mic,
                 stop,
                 lost,
                 thread,

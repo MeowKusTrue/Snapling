@@ -110,6 +110,8 @@ quality = 1
 # Звук в MP4: то, что играет в колонках, и микрофон. В GIF звука нет.
 system_audio = true
 mic = false
+# Только MP4 с системным звуком и микрофоном: дорожка 1 — общий звук, 2 — система, 3 — микрофон.
+split_audio = false
 # Звук системы: all — весь, only — только приложение exe, except — всё, кроме него.
 app_audio = "all"
 # Только MP4: подсвечивать клики мыши кольцом.
@@ -308,6 +310,8 @@ pub struct Record {
     pub system_audio: bool,
     /// MP4 only: the default microphone.
     pub mic: bool,
+    /// MP4 only: speakers and microphone also on tracks of their own.
+    pub split_audio: bool,
     /// MP4 only: which programs' sound goes in; the program is `[app_audio] exe`.
     pub app_audio: AppAudio,
     pub scale: Scale,
@@ -441,6 +445,7 @@ impl Default for Record {
             quality: 1,
             system_audio: true,
             mic: false,
+            split_audio: false,
             app_audio: AppAudio::All,
             scale: Scale::Source,
             monitor: 0,

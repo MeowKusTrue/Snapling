@@ -1409,6 +1409,15 @@ impl Settings {
                     &mut rec.mic,
                     ("record", "mic"),
                 );
+                divider(ui);
+                Self::flag(
+                    ui,
+                    store,
+                    t("Отдельные дорожки звука"),
+                    t("Дорожка 1 — общий звук, 2 — система, 3 — микрофон"),
+                    &mut rec.split_audio,
+                    ("record", "split_audio"),
+                );
             });
             caption(ui, t("На записи"));
             card(ui, |ui| {

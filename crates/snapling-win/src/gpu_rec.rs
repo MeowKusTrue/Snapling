@@ -595,6 +595,7 @@ pub(crate) fn record(
         fps,
         quality: rec.quality,
         sound: !mix.is_empty(),
+        split: rec.split_audio && mix.both() && matches!(dest, Dest::File(_)),
         gpu: Some((&gpu.manager, hw)),
         gop,
         bitrate: 0,

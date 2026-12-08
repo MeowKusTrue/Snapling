@@ -226,6 +226,34 @@ fn lines(mut found: Vec<(Area, String)>) -> String {
 
 /// Recognized lines joined with `\n`; empty when there is no text. Blocks: call off the UI thread.
 pub fn recognize(models: &Path, bgra: &[u8], width: u32, height: u32) -> Result<String, String> {
+    Ok(lines(read_all(models, bgra, width, height)?.0))
+}
+
+/// Text and box `[x, y, w, h]` of every line, in the shot's own pixels. Blocks: call off the UI thread.
+pub fn recognize_boxes(
+    models: &Path,
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<Vec<(String, [u32; 4])>, String> {
+    let (found, k) = read_all(models, bgra, width, height)?;
+    Ok(found
+        .into_iter()
+        .map(|(b, s)| {
+            let (x, y) = (b.x / k, b.y / k);
+            let w = (b.x + b.w).div_ceil(k) - x;
+            let h = (b.y + b.h).div_ceil(k) - y;
+            (s, [x, y, w, h])
+        })
+        .collect())
+}
+
+fn read_all(
+    models: &Path,
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<(Vec<(Area, String)>, u32), String> {
     if !installed(models) {
         return Err(t("Модель распознавания не установлена").into());
     }
@@ -243,7 +271,7 @@ pub fn recognize(models: &Path, bgra: &[u8], width: u32, height: u32) -> Result<
             found.push((b, text));
         }
     }
-    Ok(lines(found))
+    Ok((found, k))
 }
 
 #[cfg(test)]

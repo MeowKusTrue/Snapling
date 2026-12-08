@@ -123,6 +123,9 @@ keys = "off"
 zoom = false
 # Во сколько раз приближать, 1.25–4.
 zoom_level = 2.0
+# Только MP4: «Студия» — запись без курсора, с логом курсора и кликов рядом. Курсор, зум и фон
+# делаются в редакторе. Автозум и подсветка кликов на самой записи выключаются.
+studio = false
 # Кнопка «Сжать» у готового MP4: во сколько МБ уложиться.
 share_mb = 10
 # Только MP4: картинка с веб-камеры в углу кадра. Камера включается только на время записи.
@@ -324,6 +327,8 @@ pub struct Record {
     pub zoom: bool,
     /// How many times `zoom` magnifies, 1.25..4.
     pub zoom_level: f32,
+    /// MP4 only: no cursor in the picture, a log of it beside the file for the editor.
+    pub studio: bool,
     /// «Сжать» on a finished MP4: the size to fit, MB.
     pub share_mb: u32,
     /// MP4 only: the webcam in a corner of the frame.
@@ -453,6 +458,7 @@ impl Default for Record {
             keys: KeysMode::Off,
             zoom: false,
             zoom_level: 2.0,
+            studio: false,
             share_mb: 10,
             webcam: false,
             webcam_corner: Corner::BottomRight,

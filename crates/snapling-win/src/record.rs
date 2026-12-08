@@ -439,6 +439,7 @@ impl Recording {
             let file = path.clone();
             let res = record(area, rec, path, &shared);
             if res.is_err() {
+                let _ = std::fs::remove_file(snapling_core::studio::sidecar(&file));
                 let _ = std::fs::remove_file(file);
             }
             shared.done.store(true, Ordering::Release);
@@ -523,6 +524,9 @@ fn record(area: Rect, rec: Record, path: PathBuf, flags: &Flags) -> Result<Finis
                 }
                 if rec.webcam {
                     sound_errors.push("webcam: not drawn on the legacy path".into());
+                }
+                if rec.studio {
+                    sound_errors.push("studio: not available on the legacy path".into());
                 }
                 fallback = e;
             }

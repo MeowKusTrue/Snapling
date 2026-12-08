@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 
 type SaveAs = fn(&[u8], u32, u32, &str) -> Result<Option<PathBuf>, String>;
 
+type Lines = Result<Vec<(String, [u32; 4])>, String>;
+
 /// Platform side: clipboard, the configured save folder, OCR.
 pub struct Hooks {
     pub copy: fn(&[u8], u32, u32) -> Result<(), String>,
@@ -29,6 +31,8 @@ pub struct Hooks {
     pub save_as: SaveAs,
     /// OCR, then the translation window.
     pub text: fn(&[u8], u32, u32),
+    /// PaddleOCR lines with boxes `[x, y, w, h]`; blocks.
+    pub lines: fn(&[u8], u32, u32) -> Lines,
     pub warn: fn(&str),
 }
 
@@ -161,6 +165,8 @@ struct Editor {
     status: String,
     /// A save running on its thread.
     saving: Option<std::thread::JoinHandle<Result<PathBuf, String>>>,
+    /// «Скрыть личное»: OCR running on its thread.
+    hiding: Option<std::thread::JoinHandle<Result<Vec<[f32; 4]>, String>>>,
     /// The doc as last saved or copied; `None` after a failed save.
     saved: Option<annotate::Doc>,
     confirm_close: bool,
@@ -208,6 +214,7 @@ impl Editor {
             pan: Vec2::ZERO,
             status: String::new(),
             saving: None,
+            hiding: None,
             ctx,
         }
     }
@@ -331,6 +338,51 @@ impl Editor {
                 }
             }
         }
+    }
+
+    fn hide_private(&mut self) {
+        if self.hiding.is_some() {
+            return;
+        }
+        let (bgra, w, h) = annotate::export(&self.base, &annotate::Doc::default());
+        let (lines, ctx) = (self.hooks.lines, self.ctx.clone());
+        self.hiding = Some(std::thread::spawn(move || {
+            let found = lines(&bgra, w, h).map(|l| snapling_core::private::find(&l));
+            ctx.request_repaint();
+            found
+        }));
+        self.status = t("Ищу личное…").into();
+    }
+
+    fn poll_hide(&mut self, ctx: &egui::Context) {
+        if !self.hiding.as_ref().is_some_and(|h| h.is_finished()) {
+            if self.hiding.is_some() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            return;
+        }
+        let found = self.hiding.take().map(std::thread::JoinHandle::join);
+        self.status = match found {
+            Some(Ok(Ok(boxes))) if !boxes.is_empty() => {
+                let count = boxes.len();
+                self.history.change(|d| {
+                    for [x, y, w, h] in boxes {
+                        let kind = Kind::Redact(Pt { x, y }, Pt { x: x + w, y: y + h });
+                        d.elements.push(Element {
+                            kind,
+                            color: [0, 0, 0],
+                            size: 5.0,
+                        });
+                    }
+                });
+                self.picked = None;
+                self.dirty = true;
+                tf("Скрыто: {n}", &[("n", &count)])
+            }
+            Some(Ok(Ok(_))) => t("Личное не найдено").into(),
+            Some(Ok(Err(e))) => tf("Не удалось распознать: {e}", &[("e", &e)]),
+            _ => t("Не удалось распознать").into(),
+        };
     }
 
     fn unsaved(&self) -> bool {
@@ -497,6 +549,8 @@ impl Editor {
         let p = ui::pal(ctx);
         let width = ctx.content_rect().width() - 32.0;
         let (mut copy, mut save_as, mut text, mut original) = (false, false, false, false);
+        let mut hide = false;
+        let idle = self.hiding.is_none();
         let (w, h) = (self.base.width(), self.base.height());
         egui::Area::new(egui::Id::new("top"))
             .anchor(Align2::LEFT_TOP, vec2(16.0, 16.0))
@@ -521,6 +575,14 @@ impl Editor {
                             copy = ui::primary(ui, t("Копировать и закрыть"), None, 38.0).clicked();
                             save_as = ui::tone(ui, t("Сохранить как…"), None, 38.0).clicked();
                             text = ui::ghost_text(ui, t("Текст и перевод"), 38.0).clicked();
+                            let label = format!("{} {}", icon::EYE_SLASH, t("Скрыть личное"));
+                            hide = ui
+                                .add_enabled_ui(idle, |ui| ui::ghost_text(ui, &label, 38.0))
+                                .inner
+                                .on_hover_text(t(
+                                    "Найти почту, телефоны, карты и ключи и закрасить",
+                                ))
+                                .clicked();
                             original = ui::ghost_text(ui, t("Оригинал"), 38.0)
                                 .on_hover_text(t("Сохранить снимок без пометок и обрезки"))
                                 .clicked();
@@ -559,6 +621,10 @@ impl Editor {
                 Ok(None) => String::new(),
                 Err(e) => tf("Не удалось сохранить: {e}", &[("e", &e)]),
             };
+        }
+        if hide {
+            self.commit_text();
+            self.hide_private();
         }
         if text {
             let (bgra, w, h) = self.export();
@@ -1357,6 +1423,7 @@ impl eframe::App for Editor {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         ui::preview(ui.ctx());
         self.poll_save();
+        self.poll_hide(ui.ctx());
         self.shortcuts(ui.ctx());
         let ctx = ui.ctx().clone();
         ui::frame_edges(&ctx);

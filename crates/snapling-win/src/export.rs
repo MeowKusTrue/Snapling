@@ -421,16 +421,72 @@ pub fn to_gif(src: &Path, dst: &Path, share_mb: u32) -> Result<(u64, Option<u32>
     run(dst, |p| gif(src, p, share_mb))
 }
 
-/// `src` without the gaps between `ranges` (seconds, sorted), `speed` times faster, into `dst`;
-/// sound stays only at speed 1. `progress` gets 0..1. Returns the size in bytes. Blocking.
+/// Makes the picture of a frame: BGRA, its size, seconds into `src`; the result goes to the last
+/// argument, same size.
+pub(crate) type FrameFx<'a> = &'a mut dyn FnMut(&[u8], u32, u32, f64, &mut Vec<u8>);
+
+/// `src` without the gaps between `ranges` (seconds, sorted), `speed` times faster, then `join`
+/// shrunk to fit on black, into `dst`; sound stays only at speed 1. `progress` gets 0..1.
+/// Returns the size in bytes. Blocking.
 pub fn cut(
     src: &Path,
     dst: &Path,
     ranges: &[(f64, f64)],
     speed: f64,
+    join: Option<&Path>,
     progress: impl Fn(f32),
 ) -> Result<u64, String> {
-    run(dst, |p| trim(src, p, ranges, speed, progress)).map(|r| r.0)
+    cut_fx(src, dst, ranges, speed, join, None, progress)
+}
+
+/// [`cut`] with every frame of `src` run through `fx`.
+pub(crate) fn cut_fx(
+    src: &Path,
+    dst: &Path,
+    ranges: &[(f64, f64)],
+    speed: f64,
+    join: Option<&Path>,
+    fx: Option<FrameFx>,
+    progress: impl Fn(f32),
+) -> Result<u64, String> {
+    run(dst, |p| trim(src, p, ranges, speed, join, fx, progress)).map(|r| r.0)
+}
+
+/// `path` after `end` (100 ns) of `mp4`, scaled to fit `to` and centred on black.
+fn append(mp4: &mut Mp4, path: &Path, to: (u32, u32), end: i64, sound: bool) -> Result<(), String> {
+    let mut j = Source::open(path, sound)?;
+    let k = (f64::from(to.0) / f64::from(j.width.max(1)))
+        .min(f64::from(to.1) / f64::from(j.height.max(1)));
+    let fit_to = |v: u32, max: u32| (((f64::from(v) * k) as u32) & !1).clamp(2, max);
+    let (fw, fh) = (fit_to(j.width, to.0), fit_to(j.height, to.1));
+    j.scale_to(fw, fh);
+    let mut canvas = vec![0u8; to.0 as usize * to.1 as usize * 4];
+    for px in canvas.as_chunks_mut::<4>().0 {
+        px[3] = 255;
+    }
+    let (ox, oy) = ((to.0 - fw) / 2, (to.1 - fh) / 2);
+    while let Some(item) = j.next()? {
+        match item {
+            Item::Video {
+                bgra,
+                w,
+                h,
+                at,
+                span,
+            } => {
+                let cols = (w.min(to.0 - ox) * 4) as usize;
+                for y in 0..h.min(to.1 - oy) {
+                    let d = ((oy + y) * to.0 + ox) as usize * 4;
+                    let s = (y * w) as usize * 4;
+                    canvas[d..d + cols].copy_from_slice(&bgra[s..s + cols]);
+                }
+                mp4.push(&canvas, to.0, nanos(end + at), nanos(span))
+                    .map_err(err)?;
+            }
+            Item::Sound(f, _) => mp4.push_sound(&f).map_err(err)?,
+        }
+    }
+    Ok(())
 }
 
 fn trim(
@@ -438,6 +494,8 @@ fn trim(
     dst: &Path,
     ranges: &[(f64, f64)],
     speed: f64,
+    join: Option<&Path>,
+    mut fx: Option<FrameFx>,
     progress: impl Fn(f32),
 ) -> Result<(), String> {
     let speed = speed.max(0.1);
@@ -469,6 +527,7 @@ fn trim(
     let gap = 10_000_000 / i64::from(s.fps.max(1));
     let mut base = 0i64;
     let (mut written, mut last_out) = (0u64, None::<i64>);
+    let mut shot = Vec::new();
     for &(a, b) in ranges {
         s.seek(a)?;
         let (from, end) = ((a * 1e7) as i64, (b * 1e7) as i64);
@@ -491,13 +550,20 @@ fn trim(
                             continue;
                         }
                         last_out = Some(out);
-                        let (px, w) = fit(bgra, w, h, to);
+                        let (px, w) = match fx.as_mut() {
+                            Some(f) => {
+                                f(&bgra, w, h, at as f64 / 1e7, &mut shot);
+                                fit(std::mem::take(&mut shot), w, h, to)
+                            }
+                            None => fit(bgra, w, h, to),
+                        };
                         let span = if speed > 1.0 {
                             scaled(span).max(gap)
                         } else {
                             scaled(span)
                         };
                         mp4.push(&px, w, nanos(out), nanos(span)).map_err(err)?;
+                        shot = px;
                         progress(((base + at - from) as f64 / total).min(1.0) as f32);
                     }
                 }
@@ -536,6 +602,9 @@ fn trim(
             }
         }
         base += end - from;
+    }
+    if let Some(j) = join {
+        append(&mut mp4, j, to, scaled(base), s.audio.is_some())?;
     }
     mp4.finish().map_err(err)
 }
@@ -690,6 +759,7 @@ mod live {
                 &dst,
                 &[(1.0, 4.0), (8.0, 12.0)],
                 speed,
+                None,
                 |_| {},
             )
             .unwrap();

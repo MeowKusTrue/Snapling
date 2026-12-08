@@ -13,6 +13,8 @@ mod icon;
 mod pin_ui;
 mod qr_ui;
 mod settings;
+#[cfg(windows)]
+mod studio_ui;
 mod translate_ui;
 mod ui;
 

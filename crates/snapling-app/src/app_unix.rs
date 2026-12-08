@@ -683,6 +683,14 @@ pub fn editor_hooks() -> crate::editor::Hooks {
             };
             std::thread::spawn(move || recognize(&config(), &img, true));
         },
+        lines: |bgra, width, height| {
+            let models = models_dir();
+            if !paddle::installed(&models) {
+                let progress = snapling_translate::Progress::default();
+                paddle::download(&models, unix::secret_get(PROXY).as_deref(), &progress)?;
+            }
+            paddle::recognize_boxes(&models, bgra, width, height)
+        },
         warn: unix::warn,
     }
 }

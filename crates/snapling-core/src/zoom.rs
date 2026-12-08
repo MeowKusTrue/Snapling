@@ -54,33 +54,22 @@ impl Camera {
         )
     }
 
-    /// `now` in seconds on any steady clock; points in area pixels.
-    pub fn update(&mut self, now: f32, cursor: (f32, f32), click: Option<(f32, f32)>) -> View {
+    fn tick(&mut self, now: f32) -> f32 {
         let dt = self.last.map_or(0.0, |l| (now - l).max(0.0));
         self.last = Some(now);
-        if (cursor.0 - self.cursor.0).hypot(cursor.1 - self.cursor.1) > STILL {
-            self.cursor = cursor;
-            self.active = now;
-        }
-        if let Some(c) = click {
-            self.target = self.level;
-            self.to = c;
-            self.active = now;
-        } else if self.target > 1.0 {
-            if now - self.active > IDLE {
-                self.target = 1.0;
-                self.to = (self.area.0 / 2.0, self.area.1 / 2.0);
-            } else {
-                let (hw, hh) = (
-                    self.area.0 / self.target / 2.0 * DEAD,
-                    self.area.1 / self.target / 2.0 * DEAD,
-                );
-                self.to.0 +=
-                    (cursor.0 - self.to.0 - hw).max(0.0) + (cursor.0 - self.to.0 + hw).min(0.0);
-                self.to.1 +=
-                    (cursor.1 - self.to.1 - hh).max(0.0) + (cursor.1 - self.to.1 + hh).min(0.0);
-            }
-        }
+        dt
+    }
+
+    fn follow(&mut self, cursor: (f32, f32)) {
+        let (hw, hh) = (
+            self.area.0 / self.target / 2.0 * DEAD,
+            self.area.1 / self.target / 2.0 * DEAD,
+        );
+        self.to.0 += (cursor.0 - self.to.0 - hw).max(0.0) + (cursor.0 - self.to.0 + hw).min(0.0);
+        self.to.1 += (cursor.1 - self.to.1 - hh).max(0.0) + (cursor.1 - self.to.1 + hh).min(0.0);
+    }
+
+    fn finish(&mut self, dt: f32) -> View {
         self.to = self.clamp(self.to, self.target);
         let (kp, kz) = (1.0 - (-dt / PAN).exp(), 1.0 - (-dt / ZOOM).exp());
         self.zoom += (self.target - self.zoom) * kz;
@@ -94,6 +83,44 @@ impl Camera {
             w,
             h,
         }
+    }
+
+    /// `now` in seconds on any steady clock; points in area pixels.
+    pub fn update(&mut self, now: f32, cursor: (f32, f32), click: Option<(f32, f32)>) -> View {
+        let dt = self.tick(now);
+        if (cursor.0 - self.cursor.0).hypot(cursor.1 - self.cursor.1) > STILL {
+            self.cursor = cursor;
+            self.active = now;
+        }
+        if let Some(c) = click {
+            self.target = self.level;
+            self.to = c;
+            self.active = now;
+        } else if self.target > 1.0 {
+            if now - self.active > IDLE {
+                self.target = 1.0;
+                self.to = (self.area.0 / 2.0, self.area.1 / 2.0);
+            } else {
+                self.follow(cursor);
+            }
+        }
+        self.finish(dt)
+    }
+
+    /// For a finished recording: zoomed while `on` (towards `cursor` when it turns on, then
+    /// following it), full view otherwise.
+    pub fn drive(&mut self, now: f32, cursor: (f32, f32), on: bool) -> View {
+        let dt = self.tick(now);
+        if !on {
+            self.target = 1.0;
+            self.to = (self.area.0 / 2.0, self.area.1 / 2.0);
+        } else if self.target == 1.0 {
+            self.target = self.level;
+            self.to = cursor;
+        } else {
+            self.follow(cursor);
+        }
+        self.finish(dt)
     }
 }
 
@@ -139,6 +166,20 @@ mod tests {
         assert!(v.x <= 1800.0 && 1800.0 <= v.x + v.w && v.y <= 1000.0 && 1000.0 <= v.y + v.h);
         assert!((v.w / v.h - 1920.0 / 1080.0).abs() < 1e-3);
         let v = run(&mut c, 2.0, 6.0, (1800.0, 1000.0), None);
+        assert!((v.w - 1920.0).abs() < 2.0);
+    }
+
+    #[test]
+    fn drive_zooms_while_on_and_returns() {
+        let mut c = Camera::new((1920.0, 1080.0), 2.0);
+        let mut v = c.drive(0.0, (1800.0, 1000.0), true);
+        for i in 1..=120 {
+            v = c.drive(i as f32 / 60.0, (1800.0, 1000.0), true);
+        }
+        assert!((v.w - 960.0).abs() < 5.0);
+        for i in 121..=360 {
+            v = c.drive(i as f32 / 60.0, (1800.0, 1000.0), false);
+        }
         assert!((v.w - 1920.0).abs() < 2.0);
     }
 

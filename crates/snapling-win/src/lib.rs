@@ -67,6 +67,8 @@ pub mod record;
 pub mod replay;
 pub mod secret;
 pub mod spelling;
+mod studio_log;
+pub mod studio_render;
 pub mod targets;
 pub mod toast;
 pub mod uia;
@@ -640,6 +642,11 @@ pub fn pick_folder() -> Option<String> {
 /// Native picker of one WAV file; `None` when cancelled.
 pub fn pick_wav() -> Option<String> {
     open_dialog(Some((w!("WAV"), w!("*.wav"))))
+}
+
+/// Native picker of one MP4 file; `None` when cancelled.
+pub fn pick_mp4() -> Option<String> {
+    open_dialog(Some((w!("MP4"), w!("*.mp4"))))
 }
 
 /// Native picker of a settings file; `None` when cancelled.

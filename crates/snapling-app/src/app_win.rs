@@ -767,6 +767,16 @@ pub fn editor_hooks() -> crate::editor::Hooks {
                 bgra: bgra.to_vec(),
             });
         },
+        lines: |bgra, width, height| {
+            use snapling_translate::paddle as engine;
+            let models = models_dir();
+            if !engine::installed(&models) {
+                let proxy = snapling_win::secret::get(DEEPL_PROXY);
+                let progress = snapling_translate::Progress::default();
+                engine::download(&models, proxy.as_deref(), &progress)?;
+            }
+            engine::recognize_boxes(&models, bgra, width, height)
+        },
         warn: snapling_win::warn,
     }
 }
@@ -1440,6 +1450,7 @@ fn finish_jobs() {
         match run.join() {
             Ok(done) if discard => {
                 info!("recording cancelled");
+                let _ = std::fs::remove_file(snapling_core::studio::sidecar(&done.path));
                 let _ = std::fs::remove_file(&done.path);
                 play(Sound::Error);
             }
@@ -1879,6 +1890,13 @@ pub fn run() {
                 .map(|e| e.path)
                 .filter(|p| !p.is_empty() && Path::new(p).is_file())
                 .collect();
+            let side: Vec<String> = files
+                .iter()
+                .map(|p| snapling_core::studio::sidecar(Path::new(p)))
+                .filter(|p| p.is_file())
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            let files = [files, side].concat();
             if cfg.history.delete_files && !files.is_empty() {
                 std::thread::spawn(move || match snapling_win::to_recycle_bin(&files) {
                     Ok(()) => info!("gallery: {} files to the recycle bin", files.len()),

@@ -8,6 +8,7 @@ use crate::audio::Mixer;
 use crate::dup::{copy_frame, find_output};
 use crate::input_fx::{Cam, Fx, Painter, view_rect};
 use crate::record::{Finished, Flags, GRAB_TIMEOUT, Mp4, Mp4Cfg, Stats, video_type};
+use crate::studio_log::CursorLog;
 use crate::webcam::{self, Webcam};
 use snapling_core::config::Record;
 use snapling_core::i18n::t;
@@ -510,6 +511,20 @@ pub(crate) fn record(
         return Err(Fail::Early("SNAP_REC_PATH=legacy".into()));
     }
     let early = Fail::Early;
+    let live;
+    let rec = if rec.studio {
+        live = Record {
+            cursor: false,
+            clicks: false,
+            zoom: false,
+            webcam: false,
+            keys: snapling_core::config::KeysMode::Off,
+            ..*rec
+        };
+        &live
+    } else {
+        rec
+    };
     let (stop, paused) = (&flags.stop, &flags.paused);
     let wanted = RECT {
         left: area.left,
@@ -621,6 +636,8 @@ pub(crate) fn record(
         std::thread::sleep(Duration::from_millis(5));
     }
     mix.skip();
+    let log = (rec.studio && matches!(dest, Dest::File(_)))
+        .then(|| CursorLog::start((area.left, area.top), (w as i32, h as i32)));
 
     let lag = Duration::from_millis(150);
     let step_ns = 1_000_000_000 / u64::from(fps);
@@ -642,6 +659,9 @@ pub(crate) fn record(
     while !stop.load(Ordering::Relaxed) && limit.is_none_or(|l| begin.elapsed() - held < l) {
         if paused.load(Ordering::Relaxed) {
             let from = Instant::now();
+            if let Some(l) = &log {
+                l.pause(true);
+            }
             while paused.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
                 let _ = gpu.poll();
                 if let Some(f) = &fx {
@@ -649,6 +669,9 @@ pub(crate) fn record(
                 }
                 mix.skip();
                 std::thread::sleep(Duration::from_millis(30));
+            }
+            if let Some(l) = &log {
+                l.pause(false);
             }
             held += from.elapsed();
             last_ok = Instant::now();
@@ -737,6 +760,10 @@ pub(crate) fn record(
         }
         next = n + 1;
     }
+    let studio_note = log.and_then(|l| {
+        let Dest::File(video) = dest else { return None };
+        l.finish(video, w, h).err().map(|e| format!("studio: {e}"))
+    });
     let sound = if fault {
         Ok(())
     } else {
@@ -761,7 +788,12 @@ pub(crate) fn record(
             Dest::File(p) => p.to_path_buf(),
             Dest::Stream(_) => PathBuf::new(),
         },
-        sound_errors: mix.errors().into_iter().chain(cam_note).collect(),
+        sound_errors: mix
+            .errors()
+            .into_iter()
+            .chain(cam_note)
+            .chain(studio_note)
+            .collect(),
         last: Image {
             x: area.left,
             y: area.top,

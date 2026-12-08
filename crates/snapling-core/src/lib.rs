@@ -12,6 +12,7 @@ pub mod keys;
 pub mod ocr;
 pub mod pin;
 pub mod preset;
+pub mod private;
 pub mod project;
 pub mod qr;
 pub mod record;
@@ -19,6 +20,8 @@ pub mod selection;
 pub mod sound;
 pub mod spelling;
 pub mod storage;
+pub mod studio;
+pub mod studio_comp;
 pub mod zoom;
 
 pub const APP_NAME: &str = "Snapling";

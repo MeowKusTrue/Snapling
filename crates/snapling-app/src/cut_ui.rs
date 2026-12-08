@@ -1,4 +1,5 @@
 //! Mini video editor: cut pieces out of a recording, change the speed, save a copy beside it.
+use crate::studio_ui::StudioUi;
 use crate::ui;
 use eframe::egui::{self, Frame, Key, Modifiers};
 use egui_phosphor::regular as icon;
@@ -55,9 +56,13 @@ struct Cutter {
     asked: f64,
     playing: bool,
     mark: Option<f64>,
+    studio: Option<StudioUi>,
+    join: Option<PathBuf>,
+    raw: Option<(f64, u32, u32, Vec<u8>)>,
+    redraw: bool,
     tex: Option<egui::TextureHandle>,
     ask: mpsc::Sender<f64>,
-    frames: mpsc::Receiver<(u32, u32, Vec<u8>)>,
+    frames: mpsc::Receiver<(f64, u32, u32, Vec<u8>)>,
     progress: Arc<AtomicU32>,
     saving: Option<mpsc::Receiver<Saved>>,
     done: Option<PathBuf>,
@@ -77,8 +82,8 @@ impl Cutter {
                 while let Ok(last) = asks.try_recv() {
                     at = last;
                 }
-                if let Ok(frame) = preview.frame(at) {
-                    if tx.send(frame).is_err() {
+                if let Ok((w, h, px)) = preview.frame(at) {
+                    if tx.send((at, w, h, px)).is_err() {
                         break;
                     }
                     ctx.request_repaint();
@@ -86,6 +91,7 @@ impl Cutter {
             }
         });
         let _ = ask.send(0.0);
+        let studio = StudioUi::load(&src, seconds);
         Self {
             src,
             edit: Edit::new(seconds),
@@ -93,6 +99,10 @@ impl Cutter {
             asked: 0.0,
             playing: false,
             mark: None,
+            studio,
+            join: None,
+            raw: None,
+            redraw: false,
             tex: None,
             ask,
             frames,
@@ -104,8 +114,19 @@ impl Cutter {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
-        while let Ok((w, h, px)) = self.frames.try_recv() {
-            let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px);
+        while let Ok(raw) = self.frames.try_recv() {
+            self.raw = Some(raw);
+            self.redraw = true;
+        }
+        if std::mem::take(&mut self.redraw)
+            && let Some((at, w, h, px)) = &self.raw
+        {
+            let composed = self
+                .studio
+                .as_mut()
+                .and_then(|s| s.compose(*at, *w, *h, px));
+            let px = composed.as_deref().unwrap_or(px);
+            let img = egui::ColorImage::from_rgba_unmultiplied([*w as usize, *h as usize], px);
             self.tex = Some(ctx.load_texture("cut", img, egui::TextureOptions::LINEAR));
         }
         if self.playing {
@@ -181,17 +202,46 @@ impl Cutter {
             .src
             .file_stem()
             .map(|s| s.to_string_lossy().to_string());
-        let name = format!("{} ({}).mp4", stem.unwrap_or_default(), t("обрезано"));
+        let studio = self
+            .studio
+            .as_ref()
+            .map(|s| (s.track.clone(), s.look, s.segs.clone()));
+        let suffix = if studio.is_some() {
+            t("студия")
+        } else {
+            t("обрезано")
+        };
+        let name = format!("{} ({suffix}).mp4", stem.unwrap_or_default());
+        let (join, duration) = (self.join.clone(), self.edit.duration);
         let dst = storage::unique(self.src.with_file_name(name));
         let (src, ranges, speed) = (self.src.clone(), self.edit.keep_ranges(), self.edit.speed);
         let (tx, rx) = mpsc::channel();
         let (progress, ctx) = (self.progress.clone(), ctx.clone());
         progress.store(0, Ordering::Relaxed);
         std::thread::spawn(move || {
-            let done = snapling_win::export::cut(&src, &dst, &ranges, speed, |f| {
+            let report = |f: f32| {
                 progress.store((f * 1000.0) as u32, Ordering::Relaxed);
                 ctx.request_repaint();
-            })
+            };
+            let done = match &studio {
+                Some((track, look, segs)) => snapling_win::studio_render::render(
+                    &snapling_win::studio_render::Job {
+                        src: &src,
+                        join: join.as_deref(),
+                        track,
+                        look,
+                        segs,
+                        duration,
+                        ranges: &ranges,
+                        speed,
+                    },
+                    &dst,
+                    report,
+                ),
+                None => {
+                    snapling_win::export::cut(&src, &dst, &ranges, speed, join.as_deref(), report)
+                }
+            }
             .map(|bytes| (dst.clone(), bytes));
             let _ = tx.send(done);
             ctx.request_repaint();
@@ -226,6 +276,10 @@ impl Cutter {
                 rect.expand2(egui::vec2(0.0, 3.0)).y_range(),
             );
             ui.painter().rect_filled(line, 1.0, p.text);
+        }
+        if let Some(s) = self.studio.as_mut() {
+            ui.add_space(4.0);
+            self.redraw |= s.blocks(ui, self.pos);
         }
         ui.horizontal(|ui| {
             let now = format!("{} / {}", clock(self.pos), clock(end));
@@ -303,6 +357,17 @@ impl Cutter {
                 })
                 .response
                 .on_hover_text(t("Звук сохраняется только при скорости 1×"));
+            if ui::tone(ui, t("Склеить"), None, ui::BTN_S).clicked()
+                && let Some(file) = snapling_win::pick_mp4()
+            {
+                self.join = Some(PathBuf::from(file));
+            }
+            if let Some(name) = self.join.as_ref().and_then(|j| j.file_name()) {
+                ui.label(egui::RichText::new(name.to_string_lossy()).color(p.muted));
+                if ui::ghost_icon(ui, icon::X, 32.0, t("Убрать склейку")).clicked() {
+                    self.join = None;
+                }
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let ready = !self.edit.keep_ranges().is_empty();
                 ui.add_enabled_ui(ready, |ui| {
@@ -360,6 +425,18 @@ impl eframe::App for Cutter {
             .show(ui, |ui| {
                 ui.add_enabled_ui(self.saving.is_none(), |ui| self.controls(ui));
             });
+        if let Some(s) = self.studio.as_mut() {
+            let (pos, idle, mut redraw) = (self.pos, self.saving.is_none(), false);
+            egui::Panel::right("studio-panel")
+                .exact_size(250.0)
+                .frame(Frame::new().fill(p.bg).inner_margin(12))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.add_enabled_ui(idle, |ui| redraw = s.panel(ui, pos));
+                    });
+                });
+            self.redraw |= redraw;
+        }
         egui::CentralPanel::default()
             .frame(Frame::new().fill(p.well))
             .show(ui, |ui| {

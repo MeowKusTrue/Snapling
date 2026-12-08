@@ -914,28 +914,48 @@ pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
         .inner
 }
 
-/// A row of a card: text on the left, control on the right.
+/// A row of a card: text on the left, control on the right. When the control leaves the text
+/// too little room, it moves under the text instead of running off the card.
 pub fn row(ui: &mut Ui, title: &str, hint: &str, add: impl FnOnce(&mut Ui)) {
     let p = pal(ui.ctx());
+    let id = ui.id().with(("row-control", title));
     Frame::new()
         .inner_margin(Margin::symmetric(16, 9))
         .show(ui, |ui| {
-            let height = if hint.is_empty() { 34.0 } else { 40.0 };
-            let size = vec2(ui.available_width(), height);
-            ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
-                add(ui);
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    if hint.is_empty() {
+            let control: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(0.0);
+            let label = |ui: &mut Ui| {
+                if hint.is_empty() {
+                    short(ui, RichText::new(title));
+                } else {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
                         short(ui, RichText::new(title));
-                    } else {
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            short(ui, RichText::new(title));
-                            wrapped(ui, RichText::new(hint).size(TEXT_XS).color(p.muted));
-                        });
-                    }
-                });
-            });
+                        wrapped(ui, RichText::new(hint).size(TEXT_XS).color(p.muted));
+                    });
+                }
+            };
+            let measured = if control + 200.0 > ui.available_width() && control > 0.0 {
+                ui.vertical(|ui| {
+                    label(ui);
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| ui.scope(add).response.rect.width())
+                        .inner
+                })
+                .inner
+            } else {
+                let height = if hint.is_empty() { 34.0 } else { 40.0 };
+                let size = vec2(ui.available_width(), height);
+                ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+                    let w = ui.scope(add).response.rect.width();
+                    ui.with_layout(Layout::left_to_right(Align::Center), label);
+                    w
+                })
+                .inner
+            };
+            if (measured - control).abs() > 0.5 {
+                ui.data_mut(|d| d.insert_temp(id, measured));
+                ui.ctx().request_repaint();
+            }
         });
 }
 

@@ -82,6 +82,9 @@ pub(crate) enum Fail {
 
 const FIRST_SECOND: Duration = Duration::from_secs(1);
 
+/// Highest frame rate asked of the capture; the monitor's refresh rate caps it further.
+pub const MAX_FPS: u32 = 360;
+
 fn err(what: &'static str) -> impl FnOnce(windows::core::Error) -> String {
     move |e| format!("{what}: {e}")
 }
@@ -581,7 +584,10 @@ pub(crate) fn record(
         bottom: wanted.top - m.top + h as i32,
     };
     let hz = crate::monitors::hz_of(hmon);
-    let fps = rec.fps.clamp(1, 200).min(if hz > 0 { hz } else { 200 });
+    let fps = rec
+        .fps
+        .clamp(1, MAX_FPS)
+        .min(if hz > 0 { hz } else { MAX_FPS });
     let dst = snapling_core::fmp4::out_size(w, h, rec.scale);
     let mut fx = Fx::start(rec);
     let hdr = crate::monitors::hdr_of(hmon);

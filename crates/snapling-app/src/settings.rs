@@ -111,34 +111,36 @@ fn record_summary(ui: &mut egui::Ui, rec: &snapling_core::config::Record, monito
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 24.0;
-                let (rect, _) = ui.allocate_exact_size(vec2(264.0, 148.0), Sense::hover());
-                let paint = ui.painter();
-                paint.rect_filled(rect, 6.0, Color32::from_rgb(0x26, 0x26, 0x2B));
-                let at = |x: f32, y: f32, w: f32, h: f32| {
-                    egui::Rect::from_min_size(rect.min + vec2(x, y), vec2(w, h))
-                };
-                for (r, c) in [
-                    (at(14.0, 14.0, 120.0, 86.0), 0x34),
-                    (at(150.0, 30.0, 100.0, 96.0), 0x3B),
-                ] {
-                    paint.rect_filled(r, 4.0, Color32::from_gray(c));
+                if ui.available_width() >= 264.0 + 24.0 + 332.0 {
+                    let (rect, _) = ui.allocate_exact_size(vec2(264.0, 148.0), Sense::hover());
+                    let paint = ui.painter();
+                    paint.rect_filled(rect, 6.0, Color32::from_rgb(0x26, 0x26, 0x2B));
+                    let at = |x: f32, y: f32, w: f32, h: f32| {
+                        egui::Rect::from_min_size(rect.min + vec2(x, y), vec2(w, h))
+                    };
+                    for (r, c) in [
+                        (at(14.0, 14.0, 120.0, 86.0), 0x34),
+                        (at(150.0, 30.0, 100.0, 96.0), 0x3B),
+                    ] {
+                        paint.rect_filled(r, 4.0, Color32::from_gray(c));
+                    }
+                    paint.rect_filled(rect, 6.0, Color32::from_black_alpha(140));
+                    let area = at(60.0, 22.0, 150.0, 92.0);
+                    paint.rect_stroke(
+                        area,
+                        0.0,
+                        egui::Stroke::new(1.0, ui::ACCENT.gamma_multiply(0.5)),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui::crop_corners(paint, area);
+                    paint.text(
+                        area.left_bottom() + vec2(0.0, 4.0),
+                        egui::Align2::LEFT_TOP,
+                        format!("{w} × {h}"),
+                        ui::mono(11.0),
+                        Color32::from_rgb(0xFF, 0xB0, 0x66),
+                    );
                 }
-                paint.rect_filled(rect, 6.0, Color32::from_black_alpha(140));
-                let area = at(60.0, 22.0, 150.0, 92.0);
-                paint.rect_stroke(
-                    area,
-                    0.0,
-                    egui::Stroke::new(1.0, ui::ACCENT.gamma_multiply(0.5)),
-                    egui::StrokeKind::Inside,
-                );
-                ui::crop_corners(paint, area);
-                paint.text(
-                    area.left_bottom() + vec2(0.0, 4.0),
-                    egui::Align2::LEFT_TOP,
-                    format!("{w} × {h}"),
-                    ui::mono(11.0),
-                    Color32::from_rgb(0xFF, 0xB0, 0x66),
-                );
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing = vec2(32.0, 16.0);
                     let cell = |ui: &mut egui::Ui, name: &str, value: String, big: bool| {
@@ -301,6 +303,36 @@ const TABS: [(Tab, &str, &str); 11] = [
 const NAV_GROUPS: [(usize, &str); 3] = [(1, n("Захват")), (6, n("Текст")), (8, n("Программа"))];
 /// Narrowest the settings panel gets by dragging its edge.
 const PANEL_MIN: f32 = 640.0;
+
+/// Frame rates offered for video; the monitor's refresh rate caps them when recording.
+const FPS: &[u32] = &[
+    15, 24, 30, 48, 60, 75, 90, 100, 120, 144, 165, 180, 200, 240, 288, 360,
+];
+
+/// Few choices: a segmented row; many: a list, so the row never outgrows the page.
+fn fps_pick(ui: &mut egui::Ui, salt: &str, all: &[u32], now: u32) -> Option<u32> {
+    if all.len() <= 4 {
+        let names: Vec<String> = all.iter().map(u32::to_string).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let at = all.iter().position(|v| *v == now).unwrap_or(usize::MAX);
+        return segmented(ui, &names, at, 30.0).map(|i| all[i]);
+    }
+    let mut picked = None;
+    egui::ComboBox::from_id_salt(salt)
+        .selected_text(format!("{now} {}", t("к/с")))
+        .width(120.0)
+        .show_ui(ui, |ui| {
+            for v in all {
+                if ui
+                    .selectable_label(*v == now, format!("{v} {}", t("к/с")))
+                    .clicked()
+                {
+                    picked = Some(*v);
+                }
+            }
+        });
+    picked
+}
 const REPO: &str = "https://github.com/MeowKusTrue/Snapling";
 /// The first key press with its modifiers, as a combo `Hotkey::parse` takes; modifiers alone and
 /// keys without a hotkey name are skipped.
@@ -723,30 +755,33 @@ impl Settings {
         if self.tab != Tab::Audio || ui.ctx().input(|i| i.viewport().focused == Some(false)) {
             self.meter = None;
         }
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            Frame::new()
-                .inner_margin(Margin::symmetric(24, 22))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 14.0;
-                    match self.tab {
-                        Tab::General => self.general(ui),
-                        Tab::Capture => self.capture(ui),
-                        Tab::Record | Tab::Audio | Tab::Effects | Tab::Replay => {
-                            self.record_tab(ui)
+        let width = ui.max_rect().width();
+        egui::ScrollArea::vertical()
+            .max_width(width)
+            .show(ui, |ui| {
+                Frame::new()
+                    .inner_margin(Margin::symmetric(24, 22))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 14.0;
+                        match self.tab {
+                            Tab::General => self.general(ui),
+                            Tab::Capture => self.capture(ui),
+                            Tab::Record | Tab::Audio | Tab::Effects | Tab::Replay => {
+                                self.record_tab(ui)
+                            }
+                            Tab::Hotkeys => self.hotkeys(ui),
+                            Tab::Ocr => self.ocr_tab(ui),
+                            Tab::Translate => self.translate_tab(ui),
+                            Tab::Privacy => self.privacy(ui),
+                            Tab::About => self.about(ui),
                         }
-                        Tab::Hotkeys => self.hotkeys(ui),
-                        Tab::Ocr => self.ocr_tab(ui),
-                        Tab::Translate => self.translate_tab(ui),
-                        Tab::Privacy => self.privacy(ui),
-                        Tab::About => self.about(ui),
-                    }
-                    if !self.store.error.is_empty() {
-                        let e = &self.store.error;
-                        ui.label(RichText::new(e).size(ui::TEXT_S).color(p.warn));
-                    }
-                });
-        });
+                        if !self.store.error.is_empty() {
+                            let e = &self.store.error;
+                            ui.label(RichText::new(e).size(ui::TEXT_S).color(p.warn));
+                        }
+                    });
+            });
     }
 
     /// The panel over the gallery, sliding in from the side of the settings.
@@ -810,7 +845,9 @@ impl Settings {
                             });
                         });
                         ui.scope_builder(egui::UiBuilder::new().max_rect(page), |ui| {
+                            ui.set_clip_rect(page.intersect(ui.clip_rect()));
                             ui.set_height(body.height());
+                            ui.set_max_width(page.width());
                             self.page(ui);
                         });
                         let side = 34.0;
@@ -1683,14 +1720,11 @@ impl Settings {
                         let all: &[u32] = if rec.format == RecordFormat::Gif {
                             &[10, 15, 30]
                         } else {
-                            &[15, 30, 60, 90, 120, 144, 165, 200]
+                            FPS
                         };
-                        let names: Vec<String> = all.iter().map(u32::to_string).collect();
-                        let names: Vec<&str> = names.iter().map(String::as_str).collect();
-                        let now = all.iter().position(|v| *v == rec.fps).unwrap_or(1);
-                        if let Some(i) = segmented(ui, &names, now, 30.0) {
-                            rec.fps = all[i];
-                            store.set("record", "fps", i64::from(all[i]));
+                        if let Some(v) = fps_pick(ui, "record_fps", all, rec.fps) {
+                            rec.fps = v;
+                            store.set("record", "fps", i64::from(v));
                         }
                     },
                 );
@@ -2316,13 +2350,9 @@ impl Settings {
                     }
                     divider(ui);
                     row(ui, t("Кадров в секунду"), "", |ui| {
-                        let all = [15, 30, 60, 90, 120, 144, 165, 200];
-                        let names: Vec<String> = all.iter().map(u32::to_string).collect();
-                        let names: Vec<&str> = names.iter().map(String::as_str).collect();
-                        let now = all.iter().position(|v| *v == rep.fps).unwrap_or(2);
-                        if let Some(i) = segmented(ui, &names, now, 30.0) {
-                            rep.fps = all[i];
-                            store.set("replay", "fps", i64::from(all[i]));
+                        if let Some(v) = fps_pick(ui, "replay_fps", FPS, rep.fps) {
+                            rep.fps = v;
+                            store.set("replay", "fps", i64::from(v));
                         }
                     });
                     divider(ui);

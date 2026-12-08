@@ -117,6 +117,8 @@ clicks = false
 # Только MP4: клавиши внизу кадра. "off" — нет, "shortcuts" — только сочетания (Ctrl+S, Esc, F5),
 # "all" — всё, что печатаете, включая пароли.
 keys = "off"
+# Кнопка «Сжать» у готового MP4: во сколько МБ уложиться.
+share_mb = 10
 
 [replay]
 # Повтор экрана: последние секунды всегда в памяти, по Ctrl+Alt+F10 уходят в MP4.
@@ -297,6 +299,8 @@ pub struct Record {
     pub clicks: bool,
     /// MP4 only: pressed keys in a pill at the bottom.
     pub keys: KeysMode,
+    /// «Сжать» on a finished MP4: the size to fit, MB.
+    pub share_mb: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -381,6 +385,7 @@ impl Default for Record {
             monitor: 0,
             clicks: false,
             keys: KeysMode::Off,
+            share_mb: 10,
         }
     }
 }
@@ -895,8 +900,20 @@ impl Config {
         key: &str,
         value: impl Into<toml::Value>,
     ) -> Result<(), String> {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let text = set_value(&text, section, key, value.into());
+        Self::update_many(path, section, &[(key, value.into())])
+    }
+
+    /// Same for several keys of one section in a single write.
+    pub fn update_many(
+        path: &Path,
+        section: &str,
+        pairs: &[(&str, toml::Value)],
+    ) -> Result<(), String> {
+        let mut text =
+            std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        for (key, value) in pairs {
+            text = set_value(&text, section, key, value.clone());
+        }
         toml::from_str::<Config>(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         let part = path.with_extension(format!("toml.{}.part", std::process::id()));
         std::fs::write(&part, text)

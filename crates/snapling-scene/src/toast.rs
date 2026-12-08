@@ -8,6 +8,10 @@ pub enum ToastAction {
     /// The folder, or the file selected in it when there is one.
     Folder,
     CopyPath,
+    /// Video only: a copy that fits the size of `[record] share_mb`.
+    Compress,
+    /// Video only: a GIF of the first seconds.
+    Gif,
 }
 
 pub struct Toast<'a> {
@@ -19,8 +23,16 @@ pub struct Toast<'a> {
     pub hover: Option<ToastAction>,
     /// The shot has a file: «Show» and «Path» instead of «Folder».
     pub file: bool,
+    /// The file is a video: «Compress» and «GIF» instead of the editor and the text.
+    pub video: bool,
 }
 
+const VIDEO_BUTTONS: [(ToastAction, &str); 4] = [
+    (ToastAction::Compress, n("Сжать")),
+    (ToastAction::Gif, n("GIF")),
+    (ToastAction::Folder, n("Показать")),
+    (ToastAction::CopyPath, n("Путь")),
+];
 pub(crate) const TOAST: (f32, f32) = (430.0, 96.0);
 pub(crate) const TOAST_THUMB: (f32, f32) = (116.0, 76.0);
 const TOAST_BUTTONS: [(ToastAction, &str); 3] = [
@@ -39,10 +51,18 @@ pub fn toast_size(s: f32) -> (u32, u32) {
     ((TOAST.0 * s).ceil() as u32, (TOAST.1 * s).ceil() as u32)
 }
 
-pub(crate) fn toast_buttons(s: f32, file: bool) -> Vec<(Rect, ToastAction, &'static str)> {
+pub(crate) fn toast_buttons(
+    s: f32,
+    file: bool,
+    video: bool,
+) -> Vec<(Rect, ToastAction, &'static str)> {
     let mut x = 138.0 * s;
     let y = 56.0 * s;
-    let list: &[_] = if file { &FILE_BUTTONS } else { &TOAST_BUTTONS };
+    let list: &[_] = match (file, video) {
+        (true, true) => &VIDEO_BUTTONS,
+        (true, false) => &FILE_BUTTONS,
+        _ => &TOAST_BUTTONS,
+    };
     list.iter()
         .map(|&(a, label)| {
             let label = t(label);
@@ -55,8 +75,8 @@ pub(crate) fn toast_buttons(s: f32, file: bool) -> Vec<(Rect, ToastAction, &'sta
 }
 
 /// The button under a point of the notification.
-pub fn toast_at(s: f32, file: bool, p: Point) -> Option<ToastAction> {
-    toast_buttons(s, file)
+pub fn toast_at(s: f32, file: bool, video: bool, p: Point) -> Option<ToastAction> {
+    toast_buttons(s, file, video)
         .into_iter()
         .find(|(b, ..)| b.contains(p))
         .map(|(_, a, _)| a)
@@ -140,7 +160,7 @@ pub fn draw_toast(pm: &mut PixmapMut<'_>, tt: &Toast<'_>) {
     );
     let sub = fit_text(&f.regular, tt.sub, 12.0 * s, right - x);
     text(pm, &f.regular, &sub, x, 42.0 * s, 12.0 * s, ICON_MUTED);
-    for (i, (b, a, label)) in toast_buttons(s, tt.file).into_iter().enumerate() {
+    for (i, (b, a, label)) in toast_buttons(s, tt.file, tt.video).into_iter().enumerate() {
         let on = tt.hover == Some(a);
         let fill = match (i, on) {
             (0, true) => Some([59, 108, 245, 90]),

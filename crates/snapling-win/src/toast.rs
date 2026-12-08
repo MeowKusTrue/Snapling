@@ -34,6 +34,7 @@ struct State {
     scale: f32,
     hover: Option<ToastAction>,
     file: bool,
+    video: bool,
     on_click: OnClick,
 }
 
@@ -117,8 +118,8 @@ fn place() -> (i32, i32, f32) {
     (r.right - w as i32 - gap, r.bottom - h as i32 - gap, scale)
 }
 
-/// `file`: the shot has a saved file, so the buttons offer it.
-pub fn show(img: Image, title: String, sub: String, file: bool, on_click: OnClick) {
+/// `file`: the shot has a saved file, so the buttons offer it; `video`: it is a recording.
+pub fn show(img: Image, title: String, sub: String, file: bool, video: bool, on_click: OnClick) {
     let hwnd = HWND_TOAST.get();
     if hwnd.is_invalid() {
         return;
@@ -132,6 +133,7 @@ pub fn show(img: Image, title: String, sub: String, file: bool, on_click: OnClic
             scale,
             hover: None,
             file,
+            video,
             on_click,
         })
     });
@@ -224,6 +226,7 @@ fn render(hwnd: HWND) {
                 shot: (&s.img.bgra, s.img.width, s.img.height),
                 hover: s.hover,
                 file: s.file,
+                video: s.video,
             };
             draw_toast(pm, &toast);
         });
@@ -232,8 +235,9 @@ fn render(hwnd: HWND) {
 
 fn action_at(lp: LPARAM) -> Option<ToastAction> {
     let p = crate::lparam_point(lp);
-    let (scale, file) = STATE.with(|s| s.borrow().as_ref().map(|s| (s.scale, s.file)))?;
-    toast_at(scale, file, p)
+    let (scale, file, video) =
+        STATE.with(|s| s.borrow().as_ref().map(|s| (s.scale, s.file, s.video)))?;
+    toast_at(scale, file, video, p)
 }
 
 fn cursor_inside(hwnd: HWND) -> bool {

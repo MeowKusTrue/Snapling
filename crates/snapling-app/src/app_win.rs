@@ -5,6 +5,7 @@ use snapling_core::config::{
 };
 use snapling_core::hotkey::{self, Hotkey};
 use snapling_core::i18n::{t, tf};
+use snapling_core::preset::Preset;
 use snapling_core::selection::{Point, Rect};
 use snapling_core::sound::{self, Sound};
 use snapling_core::{annotate, history, storage};
@@ -32,6 +33,22 @@ const CONFIG_POLL_MS: u32 = 400;
 type LongDone = (Result<snapling_win::Image, String>, String);
 static LONG_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LONG_SHOT: Mutex<Option<LongDone>> = Mutex::new(None);
+/// What «Compress» or «GIF» made: the file, its size, whether it is a GIF, the second a GIF was
+/// cut at, the size asked for.
+struct Exported {
+    path: PathBuf,
+    bytes: u64,
+    gif: bool,
+    cut: Option<u32>,
+    mb: u32,
+}
+
+fn is_mp4(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+}
+
+static EXPORTS: Mutex<Vec<Result<Exported, String>>> = Mutex::new(Vec::new());
+static EXPORT_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 thread_local! {
     /// Last confirmed region in screen coordinates, for "repeat region".
@@ -226,13 +243,22 @@ fn menu_rows(cfg: &Config, recording: bool, open: bool) -> Vec<MenuRow> {
     let opt = |c, s: &str, on| MenuRow::Opt(c, s.to_string(), on);
     let quality = [t("Низкое"), t("Среднее"), t("Высокое")][usize::from(r.quality.min(2))];
     if open {
-        return vec![
+        let mut rows = vec![
             MenuRow::Item(
                 MenuIcon::RecordOpts,
                 t("Параметры записи").to_string(),
                 "‹".to_string(),
             ),
             MenuRow::Line,
+        ];
+        rows.extend(
+            Preset::ALL
+                .iter()
+                .zip(20u8..)
+                .map(|(p, code)| opt(code, p.title(), p.matches(&r))),
+        );
+        rows.push(MenuRow::Line);
+        rows.extend([
             opt(0, "GIF", r.format == RecordFormat::Gif),
             opt(1, "MP4", r.format == RecordFormat::Mp4),
             opt(2, "15 fps", r.fps == 15),
@@ -242,7 +268,8 @@ fn menu_rows(cfg: &Config, recording: bool, open: bool) -> Vec<MenuRow> {
             opt(8, t("Системный звук"), r.system_audio),
             opt(9, t("Микрофон"), r.mic),
             opt(10, t("Все настройки записи…"), false),
-        ];
+        ]);
+        return rows;
     }
     let mut rows = vec![
         act(MenuIcon::Region, Action::CaptureRegion),
@@ -301,6 +328,11 @@ fn set_record_option(cfg: &mut Config, code: u8) {
         ),
         8 => Config::update(&path, "record", "system_audio", !r.system_audio),
         9 => Config::update(&path, "record", "mic", !r.mic),
+        20..=23 => Config::update_many(
+            &path,
+            "record",
+            &Preset::ALL[usize::from(code - 20)].pairs(r),
+        ),
         _ => return,
     };
     match res {
@@ -439,7 +471,14 @@ fn deliver(
     let auto_save = SAVE.with(|s| s.borrow().as_ref().is_some_and(|(_, c)| c.auto_save));
     let saved = Saved::default();
     if TOAST.get() && !EDITOR_ON_CAPTURE.get() && !snapling_win::fullscreen_game() {
-        notify(&img, &app, copied, auto_save.then(|| saved.clone()), "");
+        notify(
+            &img,
+            &app,
+            copied,
+            auto_save.then(|| saved.clone()),
+            "",
+            false,
+        );
     }
     match (auto_save, EDITOR_ON_CAPTURE.get()) {
         (true, true) => {
@@ -458,7 +497,14 @@ fn deliver(
 
 /// Notification with the shot; its buttons get the image, so nothing stays behind after it.
 /// `saved`: the file the shot is being written to.
-fn notify(img: &snapling_win::Image, app: &str, copied: bool, saved: Option<Saved>, note: &str) {
+fn notify(
+    img: &snapling_win::Image,
+    app: &str,
+    copied: bool,
+    saved: Option<Saved>,
+    note: &str,
+    video: bool,
+) {
     let shot = snapling_win::Image {
         bgra: img.bgra.clone(),
         ..*img
@@ -485,7 +531,10 @@ fn notify(img: &snapling_win::Image, app: &str, copied: bool, saved: Option<Save
         title.to_string(),
         sub,
         file,
+        video && file,
         Box::new(move |action, img| match action {
+            ToastAction::Compress => export_video(path(), false),
+            ToastAction::Gif => export_video(path(), true),
             ToastAction::Editor => open_editor(img, app),
             ToastAction::Text => recognize(img),
             ToastAction::Folder => match path() {
@@ -1090,12 +1139,16 @@ fn notify_replay(title: &str, sub: &str, file: Option<PathBuf>) {
         bgra: [0x1A, 0x1A, 0x1A, 0xFF].repeat(16 * 9),
     };
     let has_file = file.is_some();
+    let video = file.as_deref().is_some_and(is_mp4);
     snapling_win::toast::show(
         shot,
         title.to_string(),
         sub.to_string(),
         has_file,
+        video,
         Box::new(move |action, _| match action {
+            ToastAction::Compress => export_video(file.clone(), false),
+            ToastAction::Gif => export_video(file.clone(), true),
             ToastAction::Folder => match &file {
                 Some(p) => select_in_explorer(p),
                 None => open_shots_folder(),
@@ -1168,6 +1221,94 @@ fn toggle_replay(cfg: &mut Config) {
             }
         }
         Err(e) => warn!("config: {e}"),
+    }
+}
+
+/// «Compress» and «GIF» of a toast: a new file next to `src`, made on a thread of its own.
+fn export_video(src: Option<PathBuf>, gif: bool) {
+    let Some(src) = src else {
+        return snapling_win::warn(t("Файл ещё не сохранён."));
+    };
+    let mb = RECORD.get().share_mb.max(1);
+    let sub = src.to_string_lossy().to_string();
+    if !gif && std::fs::metadata(&src).is_ok_and(|m| snapling_core::export::fits(m.len(), mb)) {
+        let title = tf("Файл уже меньше {n} МБ", &[("n", &mb)]);
+        return notify_replay(&title, &sub, Some(src));
+    }
+    if is_recording() {
+        play(Sound::Error);
+        return notify_replay(t("Сначала остановите запись"), &sub, Some(src));
+    }
+    if EXPORT_BUSY.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return play(Sound::Error);
+    }
+    let dst = if gif {
+        storage::unique(src.with_extension("gif"))
+    } else {
+        let stem = src.file_stem().map(|s| s.to_string_lossy().to_string());
+        let name = format!("{} ({mb} {}).mp4", stem.unwrap_or_default(), t("МБ"));
+        storage::unique(src.with_file_name(name))
+    };
+    let title = if gif {
+        t("Делаю GIF…")
+    } else {
+        t("Сжимаю…")
+    };
+    notify_replay(title, &sub, Some(src.clone()));
+    let thread = snapling_win::record::this_thread();
+    std::thread::spawn(move || {
+        let done = if gif {
+            snapling_win::export::to_gif(&src, &dst, mb)
+        } else {
+            snapling_win::export::compress(&src, &dst, mb).map(|bytes| (bytes, None))
+        };
+        EXPORTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(done.map(|(bytes, cut)| Exported {
+                path: dst,
+                bytes,
+                gif,
+                cut,
+                mb,
+            }));
+        EXPORT_BUSY.store(false, std::sync::atomic::Ordering::Relaxed);
+        snapling_win::record::wake(thread);
+    });
+}
+
+fn poll_exports() {
+    let done = std::mem::take(&mut *EXPORTS.lock().unwrap_or_else(|e| e.into_inner()));
+    for res in done {
+        match res {
+            Ok(x) => {
+                info!("export {} bytes: {}", x.bytes, x.path.display());
+                play(Sound::Copy);
+                let size = format!("{:.1}", x.bytes as f64 / 1e6);
+                let title = match (x.gif, x.cut) {
+                    (true, Some(s)) => tf("GIF готов (обрезан до {n} с)", &[("n", &s)]),
+                    (true, None) => tf("GIF готов: {n} МБ", &[("n", &size)]),
+                    _ if !snapling_core::export::fits(x.bytes * 10 / 11, x.mb) => tf(
+                        "Сжато, но больше {n} МБ: {m} МБ",
+                        &[("n", &x.mb), ("m", &size)],
+                    ),
+                    _ => tf("Сжато: {n} МБ", &[("n", &size)]),
+                };
+                let sub = x.path.to_string_lossy().to_string();
+                notify_replay(&title, &sub, Some(x.path));
+            }
+            Err(e) if e == snapling_win::export::TOO_LONG => {
+                play(Sound::Error);
+                let mb = RECORD.get().share_mb;
+                let title = tf("Слишком длинное видео для {n} МБ", &[("n", &mb)]);
+                notify_replay(&title, "", None);
+            }
+            Err(e) => {
+                error!("export: {e}");
+                play(Sound::Error);
+                notify_replay(t("Не удалось обработать видео"), &e, None);
+            }
+        }
     }
 }
 
@@ -1303,7 +1444,14 @@ fn finish_jobs() {
                 let note = done.sound_errors.join("; ");
                 if TOAST.get() || !note.is_empty() {
                     let saved = Saved::new(std::sync::Mutex::new(Some(done.path.clone())));
-                    notify(&done.last, &app, copied, Some(saved), &note);
+                    notify(
+                        &done.last,
+                        &app,
+                        copied,
+                        Some(saved),
+                        &note,
+                        is_mp4(&done.path),
+                    );
                 }
             }
             Err(_) if discard => {
@@ -1748,6 +1896,7 @@ pub fn run() {
             snapling_win::record::WM_JOB_DONE => {
                 finish_jobs();
                 poll_replay();
+                poll_exports();
             }
             WM_HOTKEY if msg.wParam.0 as i32 == RECORD_GO => {
                 if let Some((area, app, _)) = WAITING.with(|w| w.borrow_mut().take()) {

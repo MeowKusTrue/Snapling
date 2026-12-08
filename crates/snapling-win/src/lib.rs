@@ -53,6 +53,7 @@ use windows::core::{HSTRING, PCWSTR, w};
 pub mod audio;
 pub mod countdown;
 pub mod dup;
+pub mod export;
 mod gpu_rec;
 mod input_fx;
 pub mod menu;

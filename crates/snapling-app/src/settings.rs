@@ -13,6 +13,7 @@ use snapling_core::config::{
 use snapling_core::hotkey::{self, Hotkey};
 use snapling_core::i18n;
 use snapling_core::i18n::{n, t, tf};
+use snapling_core::preset::Preset;
 use snapling_core::sound::Sound;
 use snapling_core::storage;
 use snapling_translate::Progress;
@@ -226,6 +227,12 @@ struct Store {
 impl Store {
     fn set(&mut self, section: &str, key: &str, value: impl Into<toml::Value>) {
         self.error = Config::update(&self.path, section, key, value)
+            .err()
+            .unwrap_or_default();
+    }
+
+    fn set_many(&mut self, section: &str, pairs: &[(&str, toml::Value)]) {
+        self.error = Config::update_many(&self.path, section, pairs)
             .err()
             .unwrap_or_default();
     }
@@ -1196,6 +1203,22 @@ impl Settings {
         let app = &mut self.cfg.app_audio;
         let (list_hook, apps) = (self.hooks.audio_apps, &mut self.audio_apps);
         ui::heading(ui, t("Запись"), ui::TEXT_XL);
+        caption(ui, t("Пресеты"));
+        card(ui, |ui| {
+            row(
+                ui,
+                t("Быстрая настройка"),
+                t("Формат, звук, клики и качество одним нажатием."),
+                |ui| {
+                    let titles: Vec<&str> = Preset::ALL.iter().map(|p| p.title()).collect();
+                    let now = Preset::ALL.iter().position(|p| p.matches(rec));
+                    if let Some(i) = segmented(ui, &titles, now.unwrap_or(usize::MAX), 30.0) {
+                        store.set_many("record", &Preset::ALL[i].pairs(*rec));
+                        Preset::ALL[i].apply(rec);
+                    }
+                },
+            );
+        });
         caption(ui, t("Видео"));
         card(ui, |ui| {
             let hint = if rec.format == RecordFormat::Gif {
@@ -1438,6 +1461,23 @@ impl Settings {
                     }
                 },
             );
+            if cfg!(windows) {
+                divider(ui);
+                row(
+                    ui,
+                    t("Сжать до, МБ"),
+                    t("Размер копии, которую делает кнопка «Сжать» у готового MP4."),
+                    |ui| {
+                        let all = [5, 8, 10, 25, 50];
+                        let now = all.iter().position(|v| *v == rec.share_mb);
+                        let items = ["5", "8", "10", "25", "50"];
+                        if let Some(i) = segmented(ui, &items, now.unwrap_or(usize::MAX), 30.0) {
+                            rec.share_mb = all[i];
+                            store.set("record", "share_mb", i64::from(all[i]));
+                        }
+                    },
+                );
+            }
         });
         if cfg!(windows) {
             caption(ui, t("Повтор"));

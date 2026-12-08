@@ -563,6 +563,7 @@ pub(crate) fn record(
         sound: !mix.is_empty(),
         gpu: Some((&gpu.manager, hw)),
         gop,
+        bitrate: 0,
     })
     .map_err(|e| Fail::Early(e.to_string()))?;
     let (encoder, on_card) = mp4.encoder();

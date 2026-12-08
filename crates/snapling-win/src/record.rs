@@ -49,7 +49,7 @@ pub fn this_thread() -> u32 {
     unsafe { GetCurrentThreadId() }
 }
 
-pub(crate) fn wake(thread: u32) {
+pub fn wake(thread: u32) {
     let _ = unsafe { PostThreadMessageW(thread, WM_JOB_DONE, WPARAM(0), LPARAM(0)) };
 }
 
@@ -67,7 +67,7 @@ pub(crate) struct Mp4 {
 }
 
 /// 16-bit PCM in, or AAC out at 192 kbit/s.
-fn audio_type(aac: bool) -> windows::core::Result<IMFMediaType> {
+pub(crate) fn audio_type(aac: bool) -> windows::core::Result<IMFMediaType> {
     unsafe {
         let t = MFCreateMediaType()?;
         t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
@@ -120,6 +120,8 @@ pub(crate) struct Mp4Cfg<'a> {
     pub sound: bool,
     pub gpu: Option<(&'a IMFDXGIDeviceManager, bool)>,
     pub gop: u32,
+    /// Video bits per second; 0 picks one from `quality`.
+    pub bitrate: u32,
 }
 
 impl Mp4 {
@@ -135,6 +137,7 @@ impl Mp4 {
             sound,
             gpu,
             gop,
+            bitrate,
         } = c;
         unsafe {
             // Fragmented MP4: what is written stays playable if Snapling or Windows goes down.
@@ -159,7 +162,8 @@ impl Mp4 {
             let busy = u64::from(fps.min(60) + fps.saturating_sub(60) / 2);
             let pixels = u64::from(width) * u64::from(height) * busy;
             let bits = (pixels << quality.min(2)) / 10;
-            out.SetUINT32(&MF_MT_AVG_BITRATE, bits.clamp(500_000, 80_000_000) as u32)?;
+            let auto = bits.clamp(500_000, 80_000_000) as u32;
+            out.SetUINT32(&MF_MT_AVG_BITRATE, if bitrate > 0 { bitrate } else { auto })?;
             let stream = writer.AddStream(&out)?;
             let mut params = None;
             let input = if gpu.is_some() {
@@ -203,7 +207,7 @@ impl Mp4 {
     }
 
     /// One frame of `src_width` wide BGRA, taken `at` into the recording, shown for `span`.
-    fn push(
+    pub(crate) fn push(
         &mut self,
         bgra: &[u8],
         src_width: u32,
@@ -496,6 +500,7 @@ fn record(area: Rect, rec: Record, path: PathBuf, flags: &Flags) -> Result<Finis
                 sound: !mix.is_empty(),
                 gpu: None,
                 gop: 0,
+                bitrate: 0,
             });
             Sink::Mp4(made.map_err(|e| e.to_string())?)
         }
@@ -697,6 +702,7 @@ mod tests {
             sound: true,
             gpu: None,
             gop: 0,
+            bitrate: 0,
         })
         .unwrap();
         for i in 0..150u8 {

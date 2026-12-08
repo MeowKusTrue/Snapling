@@ -127,7 +127,7 @@ fn roots(list: &[(u32, u32, String)], exe: &str) -> Vec<u32> {
         .collect()
 }
 
-fn processes() -> Vec<(u32, u32, String)> {
+pub(crate) fn processes() -> Vec<(u32, u32, String)> {
     let mut out = Vec::new();
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {

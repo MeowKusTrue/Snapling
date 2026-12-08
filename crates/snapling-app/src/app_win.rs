@@ -43,6 +43,37 @@ struct Exported {
     mb: u32,
     /// «Клип в буфер»: the result goes to the clipboard.
     share: bool,
+    /// Sampled frames that show personal data.
+    private: usize,
+}
+
+/// Of ~6 frames across the video, how many show personal data. 0 when the local OCR model is
+/// not installed: it is never downloaded for this.
+fn private_frames(src: &Path) -> usize {
+    use snapling_translate::paddle as engine;
+    const N: usize = 6;
+    let models = models_dir();
+    if !engine::installed(&models) {
+        return 0;
+    }
+    let Ok(secs) = snapling_win::export::duration(src) else {
+        return 0;
+    };
+    let Ok(mut preview) = snapling_win::export::Preview::open(src, 1920) else {
+        return 0;
+    };
+    (0..N)
+        .filter(|i| {
+            let Ok((w, h, mut px)) = preview.frame(secs * (*i as f64 + 0.5) / N as f64) else {
+                return false;
+            };
+            for p in px.as_chunks_mut::<4>().0 {
+                p.swap(0, 2);
+            }
+            engine::recognize_boxes(&models, &px, w, h)
+                .is_ok_and(|l| !snapling_core::private::find(&l).is_empty())
+        })
+        .count()
 }
 
 fn is_mp4(p: &Path) -> bool {
@@ -152,7 +183,17 @@ impl RecMarks {
     }
 }
 
-type ReplayKey = (bool, u8, bool, AppAudio, String, Scale, u32, ReplayCfg);
+type ReplayKey = (
+    bool,
+    u8,
+    bool,
+    AppAudio,
+    String,
+    Scale,
+    u32,
+    ReplayCfg,
+    bool,
+);
 
 fn play(s: Sound) {
     let Some((cfg, wavs)) = SOUND.lock().ok().and_then(|g| g.clone()) else {
@@ -870,6 +911,7 @@ pub fn settings_hooks() -> crate::settings::Hooks {
             Ok(())
         },
         audio_apps: snapling_win::audio::audio_apps,
+        window_apps: snapling_win::hide::running_apps,
         webcams: snapling_win::webcam::cameras,
         monitors: || {
             snapling_win::monitor_list()
@@ -970,6 +1012,7 @@ fn capture_rect(screen_rect: Option<Rect>, kind: &'static str) {
     {
         warn!("game capture: {e}");
     }
+    snapling_win::hide::cover(&mut img.bgra, img.width, img.height, (img.x, img.y));
     let Some(r) = screen_rect else {
         return deliver(img, t0, app, kind, false);
     };
@@ -1222,6 +1265,7 @@ fn apply_replay(cfg: &Config) {
     }
     snapling_win::audio::set_app_exe(&cfg.app_audio.exe);
     snapling_win::webcam::set_device(&cfg.webcam.device);
+    snapling_win::hide::set_apps(&cfg.privacy.hide_apps);
     let key = (cfg.replay.enabled || GAME_ON.get()).then_some((
         r.cursor,
         r.quality,
@@ -1231,6 +1275,7 @@ fn apply_replay(cfg: &Config) {
         r.scale,
         r.monitor,
         cfg.replay,
+        !cfg.privacy.hide_apps.is_empty(),
     ));
     if REPLAY_KEY.with_borrow(|k| *k == key) {
         return;
@@ -1339,7 +1384,10 @@ fn export_video(src: Option<PathBuf>, gif: bool, share: bool) {
     let sub = src.to_string_lossy().to_string();
     if !gif && std::fs::metadata(&src).is_ok_and(|m| snapling_core::export::fits(m.len(), mb)) {
         if share {
-            return clip_ready(src);
+            clip_ready(src.clone());
+            let thread = snapling_win::record::this_thread();
+            std::thread::spawn(move || warn_private(&src, src.clone(), thread));
+            return;
         }
         let title = tf("Файл уже меньше {n} МБ", &[("n", &mb)]);
         return notify_replay(&title, &sub, Some(src));
@@ -1372,6 +1420,7 @@ fn export_video(src: Option<PathBuf>, gif: bool, share: bool) {
         } else {
             snapling_win::export::compress(&src, &dst, mb).map(|bytes| (bytes, None))
         };
+        let (ok, out) = (done.is_ok(), dst.clone());
         EXPORTS.lock().unwrap_or_else(|e| e.into_inner()).push(
             done.map(|(bytes, cut)| {
                 if !gif {
@@ -1387,13 +1436,37 @@ fn export_video(src: Option<PathBuf>, gif: bool, share: bool) {
                     cut,
                     mb,
                     share,
+                    private: 0,
                 }
             })
-            .map_err(|e| (e, src)),
+            .map_err(|e| (e, src.clone())),
         );
         EXPORT_BUSY.store(false, std::sync::atomic::Ordering::Relaxed);
         snapling_win::record::wake(thread);
+        if ok {
+            warn_private(&src, out, thread);
+        }
     });
+}
+
+/// After the file is ready: looks at `src` for personal data and, if found, queues the warning.
+fn warn_private(src: &Path, path: PathBuf, thread: u32) {
+    let private = std::panic::catch_unwind(|| private_frames(src)).unwrap_or(0);
+    if private > 0 {
+        EXPORTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Ok(Exported {
+                path,
+                bytes: 0,
+                gif: false,
+                cut: None,
+                mb: 0,
+                share: false,
+                private,
+            }));
+        snapling_win::record::wake(thread);
+    }
 }
 
 fn clip_ready(path: PathBuf) {
@@ -1448,7 +1521,10 @@ fn mark() {
 fn poll_exports() {
     let done = std::mem::take(&mut *EXPORTS.lock().unwrap_or_else(|e| e.into_inner()));
     for res in done {
+        let warn = res.as_ref().ok().filter(|x| x.private > 0);
+        let warn = warn.map(|x| (x.path.clone(), x.private));
         match res {
+            Ok(x) if x.bytes == 0 => {}
             Ok(x) if x.share => clip_ready(x.path),
             Ok(x) => {
                 info!("export {} bytes: {}", x.bytes, x.path.display());
@@ -1478,6 +1554,14 @@ fn poll_exports() {
                 play(Sound::Error);
                 notify_replay(t("Не удалось обработать видео"), &e, Some(src));
             }
+        }
+        if let Some((path, n)) = warn {
+            let title = tf(
+                "Похоже, в видео есть личные данные ({n} кадров). Проверьте перед отправкой.",
+                &[("n", &n)],
+            );
+            let sub = path.to_string_lossy().to_string();
+            notify_replay(&title, &sub, Some(path));
         }
     }
 }

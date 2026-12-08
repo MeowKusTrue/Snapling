@@ -94,6 +94,8 @@ pub struct Hooks {
     pub monitors: fn() -> Vec<MonitorOpt>,
     /// Programs that play sound now.
     pub audio_apps: fn() -> Vec<String>,
+    /// Programs with a visible window now.
+    pub window_apps: fn() -> Vec<String>,
     /// Cameras as (name, symbolic link).
     pub webcams: fn() -> Vec<(String, String)>,
 }
@@ -262,6 +264,8 @@ struct Settings {
     proxy: String,
     /// Programs offered for `[app_audio] exe`; read again each time the list opens.
     audio_apps: Option<Vec<String>>,
+    /// Programs offered for `[privacy] hide_apps`; read again each time the list opens.
+    window_apps: Option<Vec<String>>,
     /// Cameras, listed once when the options first show.
     webcams: Option<(Vec<(String, String)>, std::time::Instant)>,
     /// Row of the model being downloaded and its result.
@@ -294,6 +298,7 @@ impl Settings {
             autostart: (hooks.autostart)(),
             proxy: (hooks.get_proxy)().unwrap_or_default(),
             audio_apps: None,
+            window_apps: None,
             webcams: None,
             hooks,
             tab: if page == Page::Update {
@@ -2032,6 +2037,42 @@ impl Settings {
             let title = t("Скрывать выделение в демонстрации экрана");
             let hint = t("Discord, OBS и Teams не увидят окно выделения.");
             Self::flag(ui, store, title, hint, v, ("privacy", "hide_from_capture"));
+            divider(ui);
+            let (list_hook, pick) = (self.hooks.window_apps, &mut self.window_apps);
+            let apps = &mut self.cfg.privacy.hide_apps;
+            let hint = t(
+                "Окна этих программ закрываются на скриншотах и записи. Системные уведомления \
+                 Windows скрыть нельзя.",
+            );
+            row(ui, t("Скрытые программы"), hint, |ui| {
+                let list = egui::ComboBox::from_id_salt("hide_apps")
+                    .selected_text(t("Добавить"))
+                    .show_ui(ui, |ui| {
+                        for name in pick.get_or_insert_with(list_hook) {
+                            let known = apps.iter().any(|a| a.eq_ignore_ascii_case(name));
+                            if !known && ui.selectable_label(false, name.as_str()).clicked() {
+                                apps.push(name.clone());
+                                store.set("privacy", "hide_apps", apps.clone());
+                            }
+                        }
+                    });
+                if list.inner.is_none() {
+                    *pick = None;
+                }
+            });
+            let mut gone = None;
+            for (i, a) in apps.iter().enumerate() {
+                divider(ui);
+                row(ui, a, "", |ui| {
+                    if ui::ghost_icon(ui, icon::X, 30.0, t("Убрать")).clicked() {
+                        gone = Some(i);
+                    }
+                });
+            }
+            if let Some(i) = gone {
+                apps.remove(i);
+                store.set("privacy", "hide_apps", apps.clone());
+            }
         });
     }
 

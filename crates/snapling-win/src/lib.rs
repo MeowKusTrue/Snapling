@@ -55,6 +55,7 @@ pub mod countdown;
 pub mod dup;
 pub mod export;
 mod gpu_rec;
+pub mod hide;
 mod input_fx;
 pub mod menu;
 mod monitors;
@@ -1175,6 +1176,7 @@ pub(crate) fn grab(x: i32, y: i32, w: i32, h: i32, cursor: bool) -> Result<Vec<u
         for px in bgra.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
+        hide::cover(&mut bgra, w as u32, h as u32, (x, y));
         Ok(bgra)
     }
 }

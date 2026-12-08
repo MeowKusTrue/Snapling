@@ -6,6 +6,7 @@ use crate::webcam::Webcam;
 use snapling_core::config::{Corner, KeysMode, Record};
 use snapling_core::hotkey::Hotkey;
 use snapling_core::keys::{Key, Mods, Typed};
+use snapling_core::selection::Rect;
 use snapling_core::zoom::View;
 use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Mutex};
@@ -269,12 +270,9 @@ fn own_hotkeys() -> Vec<Hotkey> {
 }
 
 impl Fx {
-    /// `None` when the config wants nothing drawn, or the hooks did not start. A hook is set
-    /// only for what is wanted: the webcam alone needs none.
+    /// `None` when the thread did not start. Always on, for hidden programs added mid-recording.
+    /// A hook is set only for what is wanted.
     pub(crate) fn start(rec: &Record) -> Option<Self> {
-        if !rec.clicks && !rec.zoom && rec.keys == KeysMode::Off && !rec.webcam {
-            return None;
-        }
         let (want_keys, want_mouse) = (rec.keys != KeysMode::Off, rec.clicks || rec.zoom);
         let state = Arc::new(Mutex::new(State {
             clicks: Vec::with_capacity(MAX_CLICKS),
@@ -507,21 +505,27 @@ impl Painter {
         Ok(me)
     }
 
-    /// Draws what is visible now; `false` when nothing is, then `held` goes to the encoder as is.
+    /// Draws what is visible now: `Some(false)` when nothing is, then `held` goes to the encoder
+    /// as is. `None` when hidden windows could not be covered: the frame must not be encoded.
     pub(crate) fn apply(
         &self,
         ctx: &ID3D11DeviceContext,
         held: &ID3D11Texture2D,
         view: Option<View>,
-    ) -> bool {
+    ) -> Option<bool> {
         let now = Instant::now();
+        let area = Rect {
+            left: self.origin.0,
+            top: self.origin.1,
+            width: self.size.0 as i32,
+            height: self.size.1 as i32,
+        };
+        let mut hidden = crate::hide::rects();
+        hidden.retain(|h| h.intersect(area).is_some());
         let mut rings = [None; MAX_CLICKS];
         let mut key_alpha = 0.0f32;
         let mut fresh = None;
-        {
-            let Ok(mut s) = self.state.lock() else {
-                return false;
-            };
+        if let Ok(mut s) = self.state.lock() {
             s.clicks.retain(|c| now.duration_since(c.at) < RING);
             for (slot, c) in rings.iter_mut().zip(&s.clicks) {
                 *slot = Some(*c);
@@ -545,8 +549,8 @@ impl Painter {
             *self.text.borrow_mut() = (text, width);
         }
         let cam = self.cam.as_ref().filter(|c| c.cam.has_frame());
-        if key_alpha <= 0.0 && rings[0].is_none() && cam.is_none() {
-            return false;
+        if key_alpha <= 0.0 && rings[0].is_none() && cam.is_none() && hidden.is_empty() {
+            return Some(false);
         }
         unsafe {
             self.mt.Enter();
@@ -555,6 +559,23 @@ impl Painter {
                 self.upload(c);
             }
             self.d2d.BeginDraw();
+            let [b, g, r, _] = crate::hide::FILL.map(|c| f32::from(c) / 255.0);
+            self.brush.SetColor(&color(r, g, b, 1.0));
+            for h in &hidden {
+                let (x, y) = (
+                    (h.left - self.origin.0) as f32,
+                    (h.top - self.origin.1) as f32,
+                );
+                self.d2d.FillRectangle(
+                    &D2D_RECT_F {
+                        left: x,
+                        top: y,
+                        right: x + h.width as f32,
+                        bottom: y + h.height as f32,
+                    },
+                    &self.brush,
+                );
+            }
             if let Some(c) = cam {
                 self.draw_cam(c, view);
             }
@@ -579,7 +600,13 @@ impl Painter {
             }
             let ok = self.d2d.EndDraw(None, None).is_ok();
             self.mt.Leave();
-            ok
+            if ok {
+                Some(true)
+            } else if hidden.is_empty() {
+                Some(false)
+            } else {
+                None
+            }
         }
     }
 

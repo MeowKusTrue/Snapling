@@ -436,18 +436,20 @@ impl Gpu {
                     out
                 }
             };
+            let painted = match self.painter.as_ref() {
+                Some(p) => match p.apply(&self.ctx, &self.held, view) {
+                    Some(true) => Some(p),
+                    Some(false) => None,
+                    None => return Ok(None),
+                },
+                None => None,
+            };
             let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
-                pInputSurface: ManuallyDrop::new(Some(
-                    match self
-                        .painter
-                        .as_ref()
-                        .filter(|p| p.apply(&self.ctx, &self.held, view))
-                    {
-                        Some(p) => p.view.clone(),
-                        None => self.held_view.clone(),
-                    },
-                )),
+                pInputSurface: ManuallyDrop::new(Some(match painted {
+                    Some(p) => p.view.clone(),
+                    None => self.held_view.clone(),
+                })),
                 ..Default::default()
             };
             if let Some(v) = view {
@@ -572,6 +574,9 @@ pub(crate) fn record(
         fx.as_ref(),
     )
     .map_err(early)?;
+    if gpu.painter.is_none() && crate::hide::active() {
+        return Err(early("overlay unavailable, hidden programs".into()));
+    }
     if gpu.painter.is_none() {
         if rec.zoom {
             if let Some(f) = &fx {

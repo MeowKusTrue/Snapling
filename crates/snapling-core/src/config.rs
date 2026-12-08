@@ -187,6 +187,8 @@ select = "off"
 [privacy]
 # Прятать выделение от демонстрации экрана и записи (Discord, OBS, Teams). Windows 10 2004+.
 hide_from_capture = true
+# Окна этих программ закрываются на скриншотах и записи, например ["KeePassXC.exe"].
+hide_apps = []
 
 [ocr]
 # Язык распознавания текста (O в выделении): "auto" — по языкам Windows, или "ru", "en".
@@ -701,12 +703,14 @@ impl Default for SoundCfg {
 #[serde(default, deny_unknown_fields)]
 pub struct Privacy {
     pub hide_from_capture: bool,
+    pub hide_apps: Vec<String>,
 }
 
 impl Default for Privacy {
     fn default() -> Self {
         Self {
             hide_from_capture: true,
+            hide_apps: Vec::new(),
         }
     }
 }

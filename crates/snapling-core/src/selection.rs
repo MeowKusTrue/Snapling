@@ -27,6 +27,17 @@ impl Rect {
     pub fn contains(&self, p: Point) -> bool {
         p.x >= self.left && p.x < self.right() && p.y >= self.top && p.y < self.bottom()
     }
+    /// The common part; `None` when the rectangles do not overlap.
+    pub fn intersect(&self, o: Rect) -> Option<Rect> {
+        let (left, top) = (self.left.max(o.left), self.top.max(o.top));
+        let (right, bottom) = (self.right().min(o.right()), self.bottom().min(o.bottom()));
+        (right > left && bottom > top).then_some(Rect {
+            left,
+            top,
+            width: right - left,
+            height: bottom - top,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -372,6 +383,21 @@ mod tests {
 
     fn p(x: i32, y: i32) -> Point {
         Point { x, y }
+    }
+
+    #[test]
+    fn rect_intersect() {
+        let r = |left, top, width, height| Rect {
+            left,
+            top,
+            width,
+            height,
+        };
+        let a = r(0, 0, 100, 100);
+        assert_eq!(a.intersect(r(50, -20, 100, 60)), Some(r(50, 0, 50, 40)));
+        assert_eq!(a.intersect(r(10, 10, 5, 5)), Some(r(10, 10, 5, 5)));
+        assert_eq!(a.intersect(r(100, 0, 10, 10)), None);
+        assert_eq!(a.intersect(r(-30, -30, 30, 30)), None);
     }
     fn r(left: i32, top: i32, width: i32, height: i32) -> Rect {
         Rect {

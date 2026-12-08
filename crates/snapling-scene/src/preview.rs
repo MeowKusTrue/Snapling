@@ -261,7 +261,7 @@ fn render_replay_badge() {
         over_save: true,
     };
     for (name, open) in [("badge_dot", 0.0), ("badge_half", 0.5), ("badge_full", 1.0)] {
-        let (w, h) = badge_size(open, 2.0);
+        let (w, h) = badge_size(1.0, 2.0);
         let mut pm = tiny_skia::Pixmap::new(w, h).unwrap();
         pm.fill(tiny_skia::Color::from_rgba8(40, 60, 90, 255));
         draw_badge(&mut pm.as_mut(), &b, open, true, 2.0);

@@ -8,9 +8,13 @@ use snapling_scene::{BADGE_DOT, Badge, badge_on_save, badge_size, draw_badge};
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GetCursorPos, GetWindowRect, HWND_TOPMOST, KillTimer, MA_NOACTIVATE, SW_HIDE,
+    DefWindowProcW, GetCursorPos, HWND_TOPMOST, KillTimer, MA_NOACTIVATE, SW_HIDE,
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetTimer, SetWindowDisplayAffinity, SetWindowPos,
     ShowWindow, WDA_EXCLUDEFROMCAPTURE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
     WM_MOUSEMOVE, WM_TIMER, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
@@ -25,11 +29,15 @@ pub enum BadgeAsk {
 }
 
 const MARGIN: i32 = 24;
-/// Unfold and fold time.
-const ANIM: Duration = Duration::from_millis(180);
+/// Unfolding: quick start, soft landing.
+const OPEN_FOR: Duration = Duration::from_millis(240);
+/// Folding: a bit quicker, it gets out of the way.
+const FOLD_FOR: Duration = Duration::from_millis(170);
+const TICK_TIMER: usize = 1;
 const ANIM_TIMER: usize = 2;
-/// How long the cursor may be away before the badge folds again.
-const LINGER: Duration = Duration::from_millis(700);
+const LEAVE_TIMER: usize = 3;
+/// Grace after the cursor leaves, so a slip past the edge does not fold it.
+const LINGER: Duration = Duration::from_millis(120);
 const SAVED_FOR: Duration = Duration::from_millis(1800);
 
 #[derive(Default)]
@@ -45,7 +53,10 @@ struct State {
     /// Wanted state and how far the badge is unfolded now, 0..1.
     full: bool,
     open: f32,
-    tick: Option<Instant>,
+    /// Running animation: when it started and from where.
+    anim: Option<(Instant, f32)>,
+    /// Window rectangle last set, to move the window only when it really moves.
+    placed: Option<RECT>,
     over_save: bool,
     away: Option<Instant>,
     saved: Option<Instant>,
@@ -83,9 +94,16 @@ fn default_pos(zoom: f32) -> POINT {
     }
 }
 
-fn ease(k: f32) -> f32 {
-    let k = k.clamp(0.0, 1.0);
-    k * k * (3.0 - 2.0 * k)
+fn ease_out(k: f32) -> f32 {
+    1.0 - (1.0 - k).powi(4)
+}
+
+fn ease_in_out(k: f32) -> f32 {
+    if k < 0.5 {
+        4.0 * k * k * k
+    } else {
+        1.0 - (-2.0 * k + 2.0).powi(3) / 2.0
+    }
 }
 
 /// Opens to the left: the badge sits in the right half of its screen.
@@ -95,12 +113,12 @@ fn on_right(st: &State) -> bool {
     st.pos.x + dw / 2 > (work.left + work.right) / 2
 }
 
-/// Window rectangle for the state: the badge as far unfolded as it is now, opening away from
-/// the nearer screen edge, kept inside the work area.
+/// Window rectangle: the unfolded badge, opening away from the nearer screen edge, kept inside
+/// the work area. It never changes size while animating; only the pill inside grows.
 fn frame(st: &State) -> RECT {
     let s = st.scale;
     let (dw, dh) = badge_size(0.0, s);
-    let (w, h) = badge_size(ease(st.open), s);
+    let (w, h) = badge_size(1.0, s);
     let (dw, dh, w, h) = (dw as i32, dh as i32, w as i32, h as i32);
     let (work, _) = under_point(st.pos);
     let left = if on_right(st) {
@@ -110,6 +128,21 @@ fn frame(st: &State) -> RECT {
     };
     let left = left.clamp(work.left, (work.right - w).max(work.left));
     let top = (st.pos.y + (dh - h) / 2).clamp(work.top, (work.bottom - h).max(work.top));
+    RECT {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    }
+}
+
+/// The visible pill on the desktop, for telling whether the cursor is on it.
+fn pill(st: &State) -> RECT {
+    let r = frame(st);
+    let (w, h) = badge_size(st.open, st.scale);
+    let (w, h) = (w as i32, h as i32);
+    let left = if on_right(st) { r.right - w } else { r.left };
+    let top = r.top + (r.bottom - r.top - h) / 2;
     RECT {
         left,
         top,
@@ -136,30 +169,42 @@ fn since(ago: u64) -> (String, String) {
     (format!("{h:02}:{m:02}"), format!("{h:02}:{m:02}:{s:02}"))
 }
 
-/// Moves `open` toward the wanted state; true while still moving.
-fn step(st: &mut State) -> bool {
-    let to = if st.full { 1.0 } else { 0.0 };
-    let now = Instant::now();
-    let dt = st.tick.map_or(0.016, |t| (now - t).as_secs_f32());
-    st.tick = Some(now);
-    let d = dt / ANIM.as_secs_f32();
-    st.open = if st.open < to {
-        (st.open + d).min(to)
-    } else {
-        (st.open - d).max(to)
-    };
-    if st.open == to {
-        st.tick = None;
+/// Points the badge at folded or unfolded; animates from wherever it is now, so a quick
+/// in-and-out reverses smoothly instead of jumping.
+fn want(st: &mut State, full: bool) {
+    if st.full != full {
+        st.full = full;
+        st.anim = Some((Instant::now(), st.open));
     }
-    st.open != to
+    if !full {
+        st.over_save = false;
+    }
 }
 
-/// Starts the 60 fps timer when the badge has somewhere to go.
+/// Advances the animation; true while it still runs.
+fn step(st: &mut State) -> bool {
+    let Some((start, from)) = st.anim else {
+        return false;
+    };
+    let (to, dur, curve): (f32, Duration, fn(f32) -> f32) = if st.full {
+        (1.0, OPEN_FOR, ease_out)
+    } else {
+        (0.0, FOLD_FOR, ease_in_out)
+    };
+    let k = (start.elapsed().as_secs_f32() / dur.as_secs_f32()).min(1.0);
+    st.open = from + (to - from) * curve(k);
+    if k >= 1.0 {
+        st.open = to;
+        st.anim = None;
+    }
+    st.anim.is_some()
+}
+
+/// Starts frame ticks when an animation runs.
 fn animate(hwnd: HWND) {
-    let moving = STATE.with_borrow(|st| st.open != if st.full { 1.0 } else { 0.0 });
-    if moving {
+    if STATE.with_borrow(|st| st.anim.is_some()) {
         unsafe {
-            SetTimer(Some(hwnd), ANIM_TIMER, 16, None);
+            SetTimer(Some(hwnd), ANIM_TIMER, 1, None);
         }
     }
 }
@@ -194,17 +239,20 @@ fn render() {
             saved,
             over_save: st.over_save,
         };
-        let (open, right, s) = (ease(st.open), on_right(st), st.scale);
-        unsafe {
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                r.left,
-                r.top,
-                w as i32,
-                h as i32,
-                SWP_NOACTIVATE,
-            );
+        let (open, right, s) = (st.open, on_right(st), st.scale);
+        if st.placed != Some(r) {
+            st.placed = Some(r);
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    r.left,
+                    r.top,
+                    w as i32,
+                    h as i32,
+                    SWP_NOACTIVATE,
+                );
+            }
         }
         blit(hwnd, w, h, |pm| draw_badge(pm, &badge, open, right, s));
     });
@@ -238,7 +286,7 @@ pub fn show(seconds: u32, keys: &str, pos: Option<[i32; 2]>, size: u32) {
     render();
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        SetTimer(Some(hwnd), 1, 500, None);
+        SetTimer(Some(hwnd), TICK_TIMER, 500, None);
     }
 }
 
@@ -246,8 +294,9 @@ pub fn hide() {
     let hwnd = HWND_BADGE.get();
     STATE.with_borrow_mut(|st| st.begin = None);
     unsafe {
-        let _ = KillTimer(Some(hwnd), 1);
-        let _ = KillTimer(Some(hwnd), ANIM_TIMER);
+        for id in [TICK_TIMER, ANIM_TIMER, LEAVE_TIMER] {
+            let _ = KillTimer(Some(hwnd), id);
+        }
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
 }
@@ -265,16 +314,39 @@ pub fn asked() -> Option<BadgeAsk> {
     ASKED.take()
 }
 
-fn inside(hwnd: HWND, p: POINT) -> bool {
-    let mut r = RECT::default();
-    let ok = unsafe { GetWindowRect(hwnd, &mut r).is_ok() };
-    ok && p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
+fn on_pill(st: &State, p: POINT) -> bool {
+    let r = pill(st);
+    p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
+}
+
+/// Folds when the cursor has been off the pill for a moment.
+fn fold_if_away(hwnd: HWND) {
+    let at = cursor();
+    STATE.with_borrow_mut(|st| {
+        if st.drag.is_some() || !st.full || on_pill(st, at) {
+            st.away = None;
+            return;
+        }
+        let since = *st.away.get_or_insert_with(Instant::now);
+        if since.elapsed() >= LINGER {
+            st.away = None;
+            want(st, false);
+        }
+    });
+    animate(hwnd);
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_MOUSEMOVE => {
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            let _ = unsafe { TrackMouseEvent(&mut track) };
             let x = lparam_point(lp).x as f32;
             let now = cursor();
             let redraw = STATE.with_borrow_mut(|st| {
@@ -291,14 +363,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         };
                         st.full = false;
                         st.open = 0.0;
-                        st.tick = None;
+                        st.anim = None;
+                        st.over_save = false;
                         return true;
                     }
                     return false;
                 }
                 let over = st.open >= 1.0 && badge_on_save(x, st.scale);
-                let changed = !st.full || over != st.over_save;
-                st.full = true;
+                let changed = over != st.over_save;
+                want(st, true);
                 st.over_save = over;
                 changed
             });
@@ -329,25 +402,27 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             render();
         }
+        WM_MOUSELEAVE => {
+            STATE.with_borrow_mut(|st| st.away = Some(Instant::now()));
+            unsafe {
+                SetTimer(Some(hwnd), LEAVE_TIMER, LINGER.as_millis() as u32, None);
+            }
+        }
+        WM_TIMER if wp.0 == LEAVE_TIMER => {
+            let _ = unsafe { KillTimer(Some(hwnd), LEAVE_TIMER) };
+            fold_if_away(hwnd);
+        }
         WM_TIMER if wp.0 == ANIM_TIMER => {
             let moving = STATE.with_borrow_mut(step);
             if !moving {
                 let _ = unsafe { KillTimer(Some(hwnd), ANIM_TIMER) };
             }
             render();
+            // Paced by the compositor: one frame per refresh, no tearing or uneven steps.
+            let _ = unsafe { DwmFlush() };
         }
         WM_TIMER => {
-            let here = inside(hwnd, cursor());
-            STATE.with_borrow_mut(|st| {
-                if st.full && st.drag.is_none() && !here {
-                    let since = *st.away.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= LINGER {
-                        st.full = false;
-                        st.over_save = false;
-                        st.away = None;
-                    }
-                }
-            });
+            fold_if_away(hwnd);
             animate(hwnd);
             render();
         }

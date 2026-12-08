@@ -116,20 +116,25 @@ pub fn badge_size(open: f32, s: f32) -> (u32, u32) {
     )
 }
 
-/// The badge into a transparent BGRA buffer of `badge_size(open, s)`. `right`: it unfolds to
+/// The badge `open` of the way into a transparent BGRA buffer of `badge_size(1.0, s)`: the
+/// window keeps its full size and only the pill grows, so nothing jumps. `right`: it unfolds to
 /// the left, its right edge staying put.
 pub fn draw_badge(pm: &mut PixmapMut<'_>, b: &Badge<'_>, open: f32, right: bool, s: f32) {
-    let (w, h) = (pm.width() as f32, pm.height() as f32);
+    let (cw, ch) = (pm.width() as f32, pm.height() as f32);
+    let (w, h) = badge_size(open, s);
+    let (w, h) = (w as f32, h as f32);
+    let ox = if right { cw - w } else { 0.0 };
+    let oy = ((ch - h) / 2.0).round();
     let id = Transform::identity();
-    let Some(pill) = rrect(0.5, 0.5, w - 1.0, h - 1.0, (h - 1.0) / 2.0) else {
+    let Some(pill) = rrect(ox + 0.5, oy + 0.5, w - 1.0, h - 1.0, (h - 1.0) / 2.0) else {
         return;
     };
     pm.fill_path(&pill, &paint(SURFACE), FillRule::Winding, id, None);
     pm.stroke_path(&pill, &paint(HAIR), &stroke(1.0), id, None);
-    let folded = 1.0 - open * 3.0;
+    let folded = 1.0 - open * 2.5;
     if folded > 0.0 {
-        let cy = h / 2.0;
-        let x0 = if right { w - BADGE_DOT.0 * s } else { 0.0 };
+        let cy = oy + h / 2.0;
+        let x0 = if right { cw - BADGE_DOT.0 * s } else { 0.0 };
         let mark = if b.saved { OK } else { ACCENT };
         dot(pm, x0 + 14.0 * s, cy, s, fade(mark, folded));
         let f = fonts();
@@ -143,12 +148,11 @@ pub fn draw_badge(pm: &mut PixmapMut<'_>, b: &Badge<'_>, open: f32, right: bool,
             fade(FG, folded),
         );
     }
-    let shown = (open - 0.3) / 0.7;
+    let shown = (open - 0.25) / 0.75;
     if shown <= 0.0 {
         return;
     }
-    let (fw, fh) = badge_size(1.0, s);
-    let Some(mut full) = tiny_skia::Pixmap::new(fw, fh) else {
+    let Some(mut full) = tiny_skia::Pixmap::new(pm.width(), pm.height()) else {
         return;
     };
     full_contents(&mut full.as_mut(), b, s);
@@ -156,11 +160,9 @@ pub fn draw_badge(pm: &mut PixmapMut<'_>, b: &Badge<'_>, open: f32, right: bool,
         return;
     };
     mask.fill_path(&pill, FillRule::Winding, true, id);
-    let x = if right { w as i32 - fw as i32 } else { 0 };
-    let y = (h as i32 - fh as i32) / 2;
     let look = tiny_skia::PixmapPaint {
         opacity: shown.clamp(0.0, 1.0),
         ..Default::default()
     };
-    pm.draw_pixmap(x, y, full.as_ref(), &look, id, Some(&mask));
+    pm.draw_pixmap(0, 0, full.as_ref(), &look, id, Some(&mask));
 }

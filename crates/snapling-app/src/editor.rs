@@ -46,7 +46,7 @@ const COLORS: [[u8; 3]; 8] = [
     [17, 17, 17],
     [255, 255, 255],
 ];
-const RAIL_H: f32 = 626.0;
+const RAIL_H: f32 = 567.0;
 const ZOOM_STEP: f32 = 1.25;
 const ZOOM_RANGE: (f32, f32) = (0.1, 8.0);
 
@@ -556,15 +556,15 @@ impl Editor {
             .anchor(Align2::LEFT_TOP, vec2(16.0, 16.0))
             .order(egui::Order::Middle)
             .show(ctx, |ui| {
-                Self::panel(ctx, 16, Margin::symmetric(0, 0)).show(ui, |ui| {
+                Self::panel(ctx, 12, Margin::symmetric(0, 0)).show(ui, |ui| {
                     ui.set_width(width);
-                    ui.set_height(56.0);
+                    ui.set_height(52.0);
                     ui::drag_area(ui, ui.max_rect());
-                    let size = vec2(width, 56.0);
+                    let size = vec2(width, 52.0);
                     let row = egui::Layout::left_to_right(egui::Align::Center);
                     ui.allocate_ui_with_layout(size, row, |ui| {
                         ui.add_space(16.0);
-                        ui::draw_logo(ui, 22.0);
+                        ui::draw_logo(ui, 16.0);
                         let right = egui::Layout::right_to_left(egui::Align::Center);
                         ui.with_layout(right, |ui| {
                             ui.add_space(10.0);
@@ -642,7 +642,7 @@ impl Editor {
             .fixed_pos(Pos2::new(16.0, top))
             .order(egui::Order::Middle)
             .show(ctx, |ui| {
-                Self::panel(ctx, 16, Margin::same(6)).show(ui, |ui| {
+                Self::panel(ctx, 12, Margin::same(6)).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 3.0;
                     for (tool, glyph, tip, _) in TOOLS {
                         let name = format!("{} ({})", t(tip), key_name(tool));
@@ -650,7 +650,7 @@ impl Editor {
                             pick = Some(tool);
                         }
                     }
-                    let (d, _) = ui.allocate_exact_size(vec2(40.0, 9.0), Sense::hover());
+                    let (d, _) = ui.allocate_exact_size(vec2(36.0, 9.0), Sense::hover());
                     ui.painter().hline(
                         (d.left() + 6.0)..=(d.right() - 6.0),
                         d.center().y,
@@ -749,7 +749,7 @@ impl Editor {
             .anchor(Align2::RIGHT_TOP, vec2(-16.0, 88.0))
             .order(egui::Order::Middle)
             .show(ctx, |ui| {
-                Self::panel(ctx, 16, Margin::same(16)).show(ui, |ui| {
+                Self::panel(ctx, 12, Margin::same(16)).show(ui, |ui| {
                     ui.set_width(216.0);
                     ui.spacing_mut().item_spacing.y = 8.0;
                     ui.label(RichText::new(title).font(ui::semi(ui::TEXT_M)));

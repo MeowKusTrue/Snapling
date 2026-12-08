@@ -62,6 +62,120 @@ fn replay_mb(
     }
 }
 
+fn record_summary(ui: &mut egui::Ui, rec: &snapling_core::config::Record, monitors: &[MonitorOpt]) {
+    use snapling_core::config::Encoder;
+    let p = ui::pal(ui.ctx());
+    let size = monitors
+        .iter()
+        .find(|m| {
+            if rec.monitor == 0 {
+                m.primary
+            } else {
+                m.n == rec.monitor
+            }
+        })
+        .or_else(|| monitors.iter().find(|m| m.primary))
+        .map_or((1920, 1080), |m| m.size);
+    let (w, h) = snapling_core::fmp4::out_size(size.0, size.1, rec.scale);
+    let mp4 = rec.format == RecordFormat::Mp4;
+    let busy = u64::from(rec.fps.min(60) + rec.fps.saturating_sub(60) / 2);
+    let bits = ((u64::from(w) * u64::from(h) * busy) << rec.quality.min(2)) / 10;
+    let per_second = if rec.video_mbps > 0 {
+        u64::from(rec.video_mbps.min(200)) * 125_000
+    } else {
+        bits.clamp(500_000, 80_000_000) / 8
+    };
+    let mb = per_second * 60 / 1_000_000;
+    let video = if !mp4 {
+        "GIF".to_string()
+    } else {
+        let enc = match rec.encoder {
+            Encoder::Auto => t("авто"),
+            Encoder::Hardware => t("видеокарта"),
+            Encoder::Software => t("процессор"),
+        };
+        format!("H.264 · {enc}")
+    };
+    let sound = match (mp4 && rec.system_audio, mp4 && rec.mic) {
+        (true, true) => t("Система + микрофон").to_string(),
+        (true, false) => t("Система").to_string(),
+        (false, true) => t("Микрофон").to_string(),
+        _ => t("Без звука").to_string(),
+    };
+    Frame::new()
+        .fill(p.bg)
+        .stroke(egui::Stroke::new(1.0, p.line))
+        .corner_radius(12)
+        .inner_margin(Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 24.0;
+                let (rect, _) = ui.allocate_exact_size(vec2(264.0, 148.0), Sense::hover());
+                let paint = ui.painter();
+                paint.rect_filled(rect, 6.0, Color32::from_rgb(0x26, 0x26, 0x2B));
+                let at = |x: f32, y: f32, w: f32, h: f32| {
+                    egui::Rect::from_min_size(rect.min + vec2(x, y), vec2(w, h))
+                };
+                for (r, c) in [
+                    (at(14.0, 14.0, 120.0, 86.0), 0x34),
+                    (at(150.0, 30.0, 100.0, 96.0), 0x3B),
+                ] {
+                    paint.rect_filled(r, 4.0, Color32::from_gray(c));
+                }
+                paint.rect_filled(rect, 6.0, Color32::from_black_alpha(140));
+                let area = at(60.0, 22.0, 150.0, 92.0);
+                paint.rect_stroke(
+                    area,
+                    0.0,
+                    egui::Stroke::new(1.0, ui::ACCENT.gamma_multiply(0.5)),
+                    egui::StrokeKind::Inside,
+                );
+                ui::crop_corners(paint, area);
+                paint.text(
+                    area.left_bottom() + vec2(0.0, 4.0),
+                    egui::Align2::LEFT_TOP,
+                    format!("{w} × {h}"),
+                    ui::mono(11.0),
+                    Color32::from_rgb(0xFF, 0xB0, 0x66),
+                );
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(32.0, 16.0);
+                    let cell = |ui: &mut egui::Ui, name: &str, value: String, big: bool| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            ui.label(RichText::new(name).size(ui::TEXT_XS).color(p.muted));
+                            let (font, color) = if big {
+                                (ui::mono(ui::TEXT_L), p.text)
+                            } else {
+                                (egui::FontId::proportional(ui::TEXT_S), p.soft)
+                            };
+                            ui.add(
+                                egui::Label::new(RichText::new(value).font(font).color(color))
+                                    .extend(),
+                            );
+                        });
+                    };
+                    egui::Grid::new("record-summary")
+                        .spacing(vec2(32.0, 16.0))
+                        .min_col_width(150.0)
+                        .show(ui, |ui| {
+                            cell(ui, t("Кадров в секунду"), rec.fps.to_string(), true);
+                            let size = if mp4 {
+                                tf("≈ {n} МБ/мин", &[("n", &mb)])
+                            } else {
+                                "—".to_string()
+                            };
+                            cell(ui, t("Объём"), size, mp4);
+                            ui.end_row();
+                            cell(ui, t("Видео"), video, false);
+                            cell(ui, t("Звук"), sound, false);
+                        });
+                });
+            });
+        });
+}
+
 type Devices = Vec<(String, String)>;
 
 fn device_row(
@@ -163,9 +277,9 @@ enum Tab {
     Audio,
     Effects,
     Replay,
-    Hotkeys,
     Text,
     Models,
+    Hotkeys,
     Privacy,
     About,
 }
@@ -177,13 +291,14 @@ const TABS: [(Tab, &str, &str); 11] = [
     (Tab::Audio, icon::SPEAKER_HIGH, n("Звук")),
     (Tab::Effects, icon::SPARKLE, n("Эффекты")),
     (Tab::Replay, icon::GAME_CONTROLLER, n("Повтор и игры")),
-    (Tab::Hotkeys, icon::KEYBOARD, n("Горячие клавиши")),
     (Tab::Text, icon::TRANSLATE, n("Текст и перевод")),
     (Tab::Models, icon::DOWNLOAD_SIMPLE, n("Модели")),
+    (Tab::Hotkeys, icon::KEYBOARD, n("Горячие клавиши")),
     (Tab::Privacy, icon::SHIELD_CHECK, n("Приватность")),
     (Tab::About, icon::INFO, n("О программе")),
 ];
 
+const NAV_GROUPS: [(usize, &str); 3] = [(1, n("Захват")), (6, n("Текст")), (8, n("Программа"))];
 /// Narrowest the settings panel gets by dragging its edge.
 const PANEL_MIN: f32 = 640.0;
 const REPO: &str = "https://github.com/MeowKusTrue/Snapling";
@@ -420,28 +535,26 @@ impl Settings {
 
     fn nav_row(ui: &mut egui::Ui, glyph: &str, label: &str, on: bool) -> bool {
         let p = ui::pal(ui.ctx());
-        let (rect, r) =
-            ui.allocate_exact_size(vec2(ui.available_width(), ui::BTN_L), Sense::click());
+        let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
         let fill = if on {
             p.tone
         } else if r.hovered() {
-            p.ghost
+            p.tone.gamma_multiply(0.6)
         } else {
             Color32::TRANSPARENT
         };
-        ui.painter().rect_filled(rect, 9.0, fill);
+        ui.painter().rect_filled(rect, 8.0, fill);
+        if on {
+            ui::crop_corners(ui.painter(), rect);
+        }
         let color = if on { p.tone_text } else { p.soft };
-        let font = if on {
-            ui::semi(ui::TEXT_S)
-        } else {
-            egui::FontId::proportional(ui::TEXT_S)
-        };
+        let font = egui::FontId::proportional(ui::TEXT_S);
         let y = rect.center().y;
         ui.painter().text(
             egui::pos2(rect.left() + 10.0, y),
             egui::Align2::LEFT_CENTER,
             glyph,
-            ui::icon_font(ui::TEXT_M),
+            ui::icon_font(16.0),
             color,
         );
         ui.painter().text(
@@ -451,7 +564,7 @@ impl Settings {
             font,
             color,
         );
-        ui::focus_ring(ui, &r, rect, 9.0);
+        ui::focus_ring(ui, &r, rect, 8.0);
         r.widget_info(|| {
             egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, label)
         });
@@ -469,7 +582,16 @@ impl Settings {
             self.close_panel();
         }
         ui.add_space(6.0);
-        for (tab, glyph, label) in TABS {
+        let muted = ui::pal(ui.ctx()).muted;
+        for (i, (tab, glyph, label)) in TABS.into_iter().enumerate() {
+            if let Some((_, group)) = NAV_GROUPS.iter().find(|g| g.0 == i) {
+                ui.add_space(18.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(10.0);
+                    ui.label(RichText::new(t(group)).size(ui::TEXT_XS).color(muted));
+                });
+                ui.add_space(4.0);
+            }
             if Self::nav_row(ui, glyph, t(label), self.tab == tab) {
                 self.tab = tab;
                 ui::state_set_str("settings_tab_key", &format!("{tab:?}"));
@@ -767,6 +889,58 @@ impl Settings {
             let title = t("Уведомление после снимка");
             let key = ("capture", "toast");
             Self::flag(ui, store, title, "", &mut self.cfg.capture.toast, key);
+            divider(ui);
+            row(ui, t("Угол уведомления"), "", |ui| {
+                let names = [
+                    t("Справа снизу"),
+                    t("Слева снизу"),
+                    t("Справа сверху"),
+                    t("Слева сверху"),
+                ];
+                let cap = &mut self.cfg.capture;
+                let now = Corner::ALL
+                    .iter()
+                    .position(|c| *c == cap.toast_corner)
+                    .unwrap_or(0);
+                egui::ComboBox::from_id_salt("toast_corner")
+                    .selected_text(names[now])
+                    .show_ui(ui, |ui| {
+                        for (c, name) in Corner::ALL.iter().zip(names) {
+                            if ui.selectable_label(cap.toast_corner == *c, name).clicked() {
+                                cap.toast_corner = *c;
+                                store.set("capture", "toast_corner", c.key());
+                            }
+                        }
+                    });
+            });
+            divider(ui);
+            row(ui, t("Монитор уведомления"), "", |ui| {
+                let mut all = vec![
+                    (-1, t("Где курсор").to_string()),
+                    (0, t("Основной").to_string()),
+                ];
+                all.extend(
+                    (self.hooks.monitors)()
+                        .iter()
+                        .map(|m| (m.n as i32, m.label.clone())),
+                );
+                let cap = &mut self.cfg.capture;
+                let shown = all
+                    .iter()
+                    .find(|m| m.0 == cap.toast_monitor)
+                    .map_or(t("Где курсор"), |m| m.1.as_str());
+                egui::ComboBox::from_id_salt("toast_monitor")
+                    .selected_text(shown)
+                    .width(300.0)
+                    .show_ui(ui, |ui| {
+                        for (n, name) in &all {
+                            if ui.selectable_label(cap.toast_monitor == *n, name).clicked() {
+                                cap.toast_monitor = *n;
+                                store.set("capture", "toast_monitor", i64::from(*n));
+                            }
+                        }
+                    });
+            });
             divider(ui);
             let s = &mut self.cfg.sound;
             Self::flag(
@@ -1275,6 +1449,7 @@ impl Settings {
         let title = TABS.iter().find(|x| x.0 == tab).map_or("", |x| t(x.2));
         ui::heading(ui, title, ui::TEXT_XL);
         if tab == Tab::Record {
+            record_summary(ui, rec, &monitors);
             caption(ui, t("Пресеты"));
             card(ui, |ui| {
                 row(
@@ -1513,7 +1688,7 @@ impl Settings {
                     ui,
                     store,
                     t("Микрофон"),
-                    t("Микрофон по умолчанию в Windows."),
+                    t("Тот, что выбран в «Устройствах»."),
                     &mut rec.mic,
                     ("record", "mic"),
                 );

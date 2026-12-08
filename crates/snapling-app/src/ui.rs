@@ -13,9 +13,10 @@ use snapling_core::i18n::t;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub const ACCENT: Color32 = Color32::from_rgb(0x29, 0x5B, 0xE8);
-const ACCENT_HOVER: Color32 = Color32::from_rgb(0x3B, 0x6C, 0xF5);
-const SWITCH_ON: Color32 = Color32::from_rgb(0x2F, 0x63, 0xF0);
+pub const ACCENT: Color32 = Color32::from_rgb(0xFF, 0x8A, 0x1F);
+const ACCENT_HOVER: Color32 = Color32::from_rgb(0xFF, 0x9D, 0x42);
+const SWITCH_ON: Color32 = Color32::from_rgb(0xFF, 0x8A, 0x1F);
+const SWITCH_KNOB: Color32 = Color32::from_rgb(0x14, 0x14, 0x16);
 const CLOSE_HOVER: Color32 = Color32::from_rgb(0xC4, 0x2B, 0x1C);
 pub const RESIZE_EDGE: f32 = 6.0;
 
@@ -67,35 +68,35 @@ pub struct Pal {
 }
 
 const DARK: Pal = Pal {
-    bg: Color32::from_rgb(0x10, 0x14, 0x1D),
-    main: Color32::from_rgb(0x15, 0x1A, 0x25),
-    card: Color32::from_rgb(0x1C, 0x22, 0x30),
-    line: Color32::from_rgb(0x2A, 0x30, 0x3D),
-    text: Color32::from_rgb(0xF3, 0xF6, 0xFC),
-    muted: Color32::from_rgb(0xA3, 0xAE, 0xC2),
-    soft: Color32::from_rgb(0xC9, 0xD2, 0xE3),
-    tone: Color32::from_rgb(0x1E, 0x2A, 0x4C),
-    tone_text: Color32::from_rgb(0xB4, 0xC8, 0xFF),
-    ghost: Color32::from_rgb(0x26, 0x2C, 0x39),
-    well: Color32::from_rgb(0x0F, 0x13, 0x1B),
-    warn: Color32::from_rgb(0xFF, 0xB7, 0x74),
-    warn_bg: Color32::from_rgb(0x3A, 0x2A, 0x20),
-    ok: Color32::from_rgb(0x5B, 0xD3, 0xA8),
+    bg: Color32::from_rgb(0x11, 0x11, 0x13),
+    main: Color32::from_rgb(0x18, 0x18, 0x1B),
+    card: Color32::from_rgb(0x1F, 0x1F, 0x23),
+    line: Color32::from_rgb(0x2A, 0x2A, 0x2F),
+    text: Color32::from_rgb(0xED, 0xED, 0xEF),
+    muted: Color32::from_rgb(0x8B, 0x8B, 0x93),
+    soft: Color32::from_rgb(0xA1, 0xA1, 0xA8),
+    tone: Color32::from_rgb(0x23, 0x23, 0x27),
+    tone_text: Color32::from_rgb(0xED, 0xED, 0xEF),
+    ghost: Color32::from_rgb(0x2E, 0x2E, 0x34),
+    well: Color32::from_rgb(0x14, 0x14, 0x16),
+    warn: Color32::from_rgb(0xFF, 0xB0, 0x66),
+    warn_bg: Color32::from_rgb(0x2E, 0x21, 0x16),
+    ok: Color32::from_rgb(0x46, 0xC0, 0x8A),
 };
 
 const LIGHT: Pal = Pal {
-    bg: Color32::from_rgb(0xED, 0xF1, 0xF7),
-    main: Color32::from_rgb(0xF7, 0xF9, 0xFC),
+    bg: Color32::from_rgb(0xF4, 0xF4, 0xF5),
+    main: Color32::from_rgb(0xFA, 0xFA, 0xFA),
     card: Color32::WHITE,
-    line: Color32::from_rgb(0xD6, 0xDF, 0xEB),
-    text: Color32::from_rgb(0x17, 0x20, 0x33),
-    muted: Color32::from_rgb(0x53, 0x61, 0x79),
-    soft: Color32::from_rgb(0x3A, 0x47, 0x5E),
-    tone: Color32::from_rgb(0xDF, 0xE7, 0xFB),
-    tone_text: Color32::from_rgb(0x20, 0x49, 0xC7),
-    ghost: Color32::from_rgb(0xE3, 0xE8, 0xF0),
-    well: Color32::from_rgb(0xE3, 0xE8, 0xF0),
-    warn: Color32::from_rgb(0xA8, 0x5A, 0x00),
+    line: Color32::from_rgb(0xE4, 0xE4, 0xE7),
+    text: Color32::from_rgb(0x18, 0x18, 0x1B),
+    muted: Color32::from_rgb(0x5B, 0x5B, 0x63),
+    soft: Color32::from_rgb(0x3F, 0x3F, 0x46),
+    tone: Color32::from_rgb(0xEC, 0xEC, 0xEE),
+    tone_text: Color32::from_rgb(0x18, 0x18, 0x1B),
+    ghost: Color32::from_rgb(0xE4, 0xE4, 0xE7),
+    well: Color32::from_rgb(0xEF, 0xEF, 0xF1),
+    warn: Color32::from_rgb(0xA3, 0x4A, 0x00),
     warn_bg: Color32::from_rgb(0xFD, 0xEB, 0xD8),
     ok: Color32::from_rgb(0x17, 0x7A, 0x5B),
 };
@@ -103,12 +104,12 @@ const LIGHT: Pal = Pal {
 const BLACK: Pal = Pal {
     bg: Color32::BLACK,
     main: Color32::BLACK,
-    card: Color32::from_rgb(0x0C, 0x0C, 0x0E),
-    line: Color32::from_rgb(0x24, 0x24, 0x28),
-    tone: Color32::from_rgb(0x16, 0x1E, 0x38),
-    ghost: Color32::from_rgb(0x1A, 0x1A, 0x1E),
-    well: Color32::from_rgb(0x08, 0x08, 0x0A),
-    warn_bg: Color32::from_rgb(0x2A, 0x1C, 0x12),
+    card: Color32::from_rgb(0x0C, 0x0C, 0x0D),
+    line: Color32::from_rgb(0x24, 0x24, 0x27),
+    tone: Color32::from_rgb(0x1A, 0x1A, 0x1D),
+    ghost: Color32::from_rgb(0x1E, 0x1E, 0x22),
+    well: Color32::from_rgb(0x08, 0x08, 0x09),
+    warn_bg: Color32::from_rgb(0x24, 0x19, 0x10),
     ..DARK
 };
 
@@ -197,6 +198,11 @@ fn visuals(theme: Theme, p: Pal) -> Visuals {
     v.window_stroke = Stroke::new(1.0, p.line);
     v.slider_trailing_fill = true;
     v.handle_shape = egui::style::HandleShape::Circle;
+    v.hyperlink_color = if theme == Theme::Dark {
+        Color32::from_rgb(0xFF, 0xB0, 0x66)
+    } else {
+        Color32::from_rgb(0xB8, 0x52, 0x0A)
+    };
     v.selection.bg_fill = ACCENT.gamma_multiply(0.55);
     v.selection.stroke = Stroke::new(1.5, ACCENT_HOVER);
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.line);
@@ -536,11 +542,20 @@ pub fn drag_area(ui: &mut Ui, rect: Rect) {
 }
 
 fn logo(ctx: &egui::Context) -> TextureHandle {
-    let id = Id::new("frame-spark");
+    let dark = ctx.theme() == Theme::Dark;
+    let id = Id::new(("frame-spark", dark));
     if let Some(t) = ctx.data(|d| d.get_temp::<TextureHandle>(id)) {
         return t;
     }
-    let rgba = crate::icon::frame_spark(64, [0x3B, 0x6C, 0xF5], [0xFF, 0x8A, 0x1F]);
+    let rgba = crate::icon::frame_spark(
+        64,
+        if dark {
+            [0xED, 0xED, 0xEF]
+        } else {
+            [0x18, 0x18, 0x1B]
+        },
+        [0xFF, 0x8A, 0x1F],
+    );
     let img = egui::ColorImage::from_rgba_unmultiplied([64, 64], &rgba);
     let tex = ctx.load_texture("frame-spark", img, TextureOptions::LINEAR);
     ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
@@ -655,15 +670,26 @@ fn filled(ui: &mut Ui, text: &str, width: Option<f32>, height: f32, main: bool) 
     let p = pal(ui.ctx());
     let height = btn_h(height);
     let font = semi(TEXT_S);
-    let color = if main { Color32::WHITE } else { p.tone_text };
+    let dark = ui.visuals().dark_mode;
+    let color = match (main, dark) {
+        (false, _) => p.tone_text,
+        (true, true) => p.well,
+        (true, false) => Color32::WHITE,
+    };
     let galley = ui.painter().layout_no_wrap(text.into(), font, color);
     let w = width.unwrap_or(galley.size().x + 28.0);
     let (rect, r) = ui.allocate_exact_size(vec2(w, height), Sense::click());
     let on = ui.is_enabled();
-    let base = if main { ACCENT } else { p.tone };
+    let base = if main { p.text } else { p.tone };
     let fill = match (on, r.hovered()) {
         (false, _) => base.gamma_multiply(0.45),
-        (true, true) if main => ACCENT_HOVER,
+        (true, true) if main => {
+            if dark {
+                Color32::WHITE
+            } else {
+                p.soft
+            }
+        }
         (true, true) => p.ghost,
         _ => base,
     };
@@ -715,6 +741,21 @@ pub fn ghost_text(ui: &mut Ui, text: &str, height: f32) -> Response {
     r
 }
 
+/// Four orange crop corners (7 px, 1.5 px) inside `rect`: the mark of the active item.
+pub fn crop_corners(painter: &egui::Painter, rect: Rect) {
+    let s = Stroke::new(1.5, ACCENT);
+    let r = rect.shrink(0.75);
+    for (c, dx, dy) in [
+        (r.left_top(), 1.0, 1.0),
+        (r.right_top(), -1.0, 1.0),
+        (r.left_bottom(), 1.0, -1.0),
+        (r.right_bottom(), -1.0, -1.0),
+    ] {
+        painter.line_segment([c, c + vec2(7.0 * dx, 0.0)], s);
+        painter.line_segment([c, c + vec2(0.0, 7.0 * dy)], s);
+    }
+}
+
 /// Tool button of a vertical rail: blue when active, dim when disabled.
 pub fn rail_button(ui: &mut Ui, glyph: &str, on: bool, enabled: bool, tip: &str) -> Response {
     let sense = if enabled {
@@ -722,26 +763,27 @@ pub fn rail_button(ui: &mut Ui, glyph: &str, on: bool, enabled: bool, tip: &str)
     } else {
         Sense::hover()
     };
-    let (rect, r) = ui.allocate_exact_size(Vec2::splat(BTN_L), sense);
+    let (rect, r) = ui.allocate_exact_size(Vec2::splat(36.0), sense);
     let p = pal(ui.ctx());
     if on {
-        ui.painter().rect_filled(rect, 11.0, ACCENT);
+        ui.painter().rect_filled(rect, 8.0, p.tone);
+        crop_corners(ui.painter(), rect);
     } else if r.hovered() && enabled {
-        ui.painter().rect_filled(rect, 11.0, p.ghost);
+        ui.painter().rect_filled(rect, 8.0, p.tone);
     }
     let color = match (on, enabled) {
-        (true, _) => Color32::WHITE,
-        (_, true) => p.text,
+        (true, _) => p.tone_text,
+        (_, true) => p.soft,
         _ => p.muted.gamma_multiply(0.5),
     };
     ui.painter().text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
         glyph,
-        icon_font(TEXT_L),
+        icon_font(TEXT_M),
         color,
     );
-    focus_ring(ui, &r, rect, 11.0);
+    focus_ring(ui, &r, rect, 8.0);
     r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, on, tip));
     r.on_hover_text(tip)
 }
@@ -780,8 +822,7 @@ pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
     let x = egui::lerp((rect.left() + 13.0)..=(rect.right() - 13.0), t);
     let c = Pos2::new(x, rect.center().y);
     ui.painter()
-        .circle_filled(c + vec2(0.0, 1.0), 10.0, Color32::from_black_alpha(70));
-    ui.painter().circle_filled(c, 10.0, Color32::WHITE);
+        .circle_filled(c, 8.0, p.text.lerp_to_gamma(SWITCH_KNOB, t));
     focus_ring(ui, &r, rect, 13.0);
     let on = *on;
     r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, ""));
@@ -852,7 +893,7 @@ pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     Frame::new()
         .fill(p.card)
         .stroke(Stroke::new(1.0, p.line))
-        .corner_radius(14)
+        .corner_radius(12)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -865,7 +906,7 @@ pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 pub fn row(ui: &mut Ui, title: &str, hint: &str, add: impl FnOnce(&mut Ui)) {
     let p = pal(ui.ctx());
     Frame::new()
-        .inner_margin(Margin::symmetric(16, 10))
+        .inner_margin(Margin::symmetric(16, 9))
         .show(ui, |ui| {
             let height = if hint.is_empty() { 34.0 } else { 40.0 };
             let size = vec2(ui.available_width(), height);

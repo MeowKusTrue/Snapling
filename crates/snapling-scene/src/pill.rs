@@ -12,63 +12,100 @@ pub fn pill_button(x: f32, width: f32, buttons: usize) -> Option<usize> {
         .then(|| (((x - main) / (width - main) * buttons as f32) as usize).min(buttons - 1))
 }
 
-/// Status pill of a recording or a long shot. `buttons`: side parts after the stop part
-/// (pause, cancel); none for a long shot.
-pub fn draw_pill(pm: &mut PixmapMut<'_>, label: &str, buttons: &[&str], s: f32) {
-    let cancel = (!buttons.is_empty()).then_some(());
+const SURFACE: [u8; 4] = [0x18, 0x18, 0x1B, 245];
+const HAIR: [u8; 4] = [255, 255, 255, 20];
+const OUTLINE: [u8; 4] = [255, 255, 255, 26];
+pub(crate) const FG: [u8; 4] = [0xED, 0xED, 0xEF, 255];
+pub(crate) const FG_MUTED: [u8; 4] = [0x8B, 0x8B, 0x93, 255];
+const DARK: [u8; 4] = [0x14, 0x14, 0x16, 255];
+const REC: [u8; 4] = [0xE5, 0x48, 0x4D, 255];
+
+/// Status pill of a recording or a long shot. `time`: the clock after the label. `buttons`: side
+/// parts after the stop part (pause, cancel); none for a long shot.
+pub fn draw_pill(
+    pm: &mut PixmapMut<'_>,
+    label: &str,
+    time: Option<&str>,
+    buttons: &[&str],
+    s: f32,
+) {
     let (w, h) = (pm.width() as f32, pm.height() as f32);
     let id = Transform::identity();
-    if let Some(p) = rrect(0.5, 0.5, w - 1.0, h - 1.0, h / 2.0) {
-        pm.fill_path(&p, &paint([22, 27, 39, 240]), FillRule::Winding, id, None);
-        pm.stroke_path(&p, &paint([255, 255, 255, 40]), &stroke(1.0), id, None);
+    if let Some(p) = rrect(0.5, 0.5, w - 1.0, h - 1.0, 12.0 * s) {
+        pm.fill_path(&p, &paint(SURFACE), FillRule::Winding, id, None);
+        pm.stroke_path(&p, &paint(HAIR), &stroke(1.0), id, None);
     }
-    let font = &fonts().semibold;
-    let main = if cancel.is_some() { w * PILL_STOP } else { w };
-    // The stop half is a red button, so it reads as one.
+    let f = fonts();
+    let main = if buttons.is_empty() { w } else { w * PILL_STOP };
     let inset = 4.0 * s;
-    if cancel.is_some()
-        && let Some(p) = rrect(
-            inset,
-            inset,
-            main - inset * 1.5,
-            h - inset * 2.0,
-            h / 2.0 - inset,
-        )
+    let ink = if buttons.is_empty() { FG } else { DARK };
+    if !buttons.is_empty()
+        && let Some(p) = rrect(inset, inset, main - inset * 1.5, h - inset * 2.0, 6.0 * s)
     {
-        pm.fill_path(&p, &paint([255, 69, 58, 235]), FillRule::Winding, id, None);
+        pm.fill_path(&p, &paint(FG), FillRule::Winding, id, None);
     }
-    let label = fit_text(font, label, 13.5 * s, main - 24.0 * s);
-    let width = text_w(font, &label, 13.5 * s);
-    text(
-        pm,
-        font,
-        &label,
-        (main - width) / 2.0,
-        h / 2.0,
-        13.5 * s,
-        TEXT,
-    );
+    let px = 13.5 * s;
+    let dot = if time.is_some() {
+        8.0 * s + 8.0 * s
+    } else {
+        0.0
+    };
+    let clock = time.map_or(0.0, |t| text_w(&f.mono, t, px) + 8.0 * s);
+    let label = fit_text(&f.semibold, label, px, main - 24.0 * s - dot - clock);
+    let total = dot + text_w(&f.semibold, &label, px) + clock;
+    let mut x = (main - total) / 2.0;
+    if time.is_some()
+        && let Some(p) = PathBuilder::from_circle(x + 4.0 * s, h / 2.0, 4.0 * s)
+    {
+        pm.fill_path(&p, &paint(REC), FillRule::Winding, id, None);
+    }
+    x += dot;
+    x += text(pm, &f.semibold, &label, x, h / 2.0, px, ink);
+    if let Some(t) = time {
+        text(pm, &f.mono, t, x + 8.0 * s, h / 2.0, px, ink);
+    }
     let seg = (w - main) / buttons.len().max(1) as f32;
     for (i, b) in buttons.iter().enumerate() {
         let left = main + seg * i as f32;
-        if i > 0 {
-            let line = tiny_skia::Rect::from_xywh(left, h * 0.25, s.max(1.0), h * 0.5);
-            if let Some(line) = line {
-                pm.fill_rect(line, &paint([255, 255, 255, 40]), id, None);
-            }
-        }
-        let width = text_w(font, b, 13.5 * s);
+        let width = text_w(&f.semibold, b, px);
         let x = left + (seg - width) / 2.0;
-        text(pm, font, b, x, h / 2.0, 13.5 * s, ICON_MUTED);
+        text(pm, &f.semibold, b, x, h / 2.0, px, FG_MUTED);
+        if let Some(p) = rrect(
+            left + inset / 2.0,
+            inset,
+            seg - inset,
+            h - inset * 2.0,
+            6.0 * s,
+        ) {
+            pm.stroke_path(&p, &paint(OUTLINE), &stroke(1.0), id, None);
+        }
     }
 }
 
-/// Red frame around what is being recorded.
-pub fn draw_rec_frame(pm: &mut PixmapMut<'_>, s: f32) {
+/// Frame around what is being recorded: red corners and a thin outline, inside the 4 px band.
+pub fn draw_rec_frame(pm: &mut PixmapMut<'_>) {
     let (w, h) = (pm.width() as f32, pm.height() as f32);
     let id = Transform::identity();
-    if let Some(p) = rrect(1.5, 1.5, w - 3.0, h - 3.0, 3.0 * s) {
-        pm.stroke_path(&p, &paint([255, 69, 58, 255]), &stroke(2.0), id, None);
+    if let Some(p) = rrect(3.5, 3.5, w - 7.0, h - 7.0, 0.0) {
+        pm.stroke_path(&p, &paint([0xE5, 0x48, 0x4D, 115]), &stroke(1.0), id, None);
+    }
+    let (l, t) = (18.0f32.min(w / 2.0), 3.0);
+    let mut pb = PathBuilder::new();
+    for (x, y, dx, dy) in [
+        (0.0, 0.0, 1.0, 1.0),
+        (w, 0.0, -1.0, 1.0),
+        (0.0, h, 1.0, -1.0),
+        (w, h, -1.0, -1.0),
+    ] {
+        for (bw, bh) in [(l, t), (t, l)] {
+            let (x0, y0) = (x.min(x + dx * bw), y.min(y + dy * bh));
+            if let Some(r) = tiny_skia::Rect::from_xywh(x0, y0, bw, bh) {
+                pb.push_rect(r);
+            }
+        }
+    }
+    if let Some(p) = pb.finish() {
+        pm.fill_path(&p, &paint(REC), FillRule::Winding, id, None);
     }
 }
 
@@ -96,11 +133,11 @@ pub fn draw_count(pm: &mut PixmapMut<'_>, left: u32, s: f32) {
     let c = pm.width() as f32 / 2.0;
     let id = Transform::identity();
     if let Some(p) = PathBuilder::from_circle(c, c, c - 1.0) {
-        pm.fill_path(&p, &paint([22, 27, 39, 235]), FillRule::Winding, id, None);
-        pm.stroke_path(&p, &paint([255, 255, 255, 40]), &stroke(1.0), id, None);
+        pm.fill_path(&p, &paint(SURFACE), FillRule::Winding, id, None);
+        pm.stroke_path(&p, &paint(HAIR), &stroke(1.0), id, None);
     }
     let digits = left.to_string();
-    let font = &fonts().semibold;
+    let font = &fonts().mono;
     let w = text_w(font, &digits, 44.0 * s);
-    text(pm, font, &digits, c - w / 2.0, c, 44.0 * s, TEXT);
+    text(pm, font, &digits, c - w / 2.0, c, 44.0 * s, FG);
 }

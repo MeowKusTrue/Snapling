@@ -75,6 +75,10 @@ picker = false
 color_format = "hex"
 # Уведомление после снимка: миниатюра и кнопки.
 toast = true
+# Угол уведомления: "bottom-right", "bottom-left", "top-right", "top-left".
+toast_corner = "bottom-right"
+# Монитор уведомления: -1 — где курсор, 0 — основной, иначе номер из \.\DISPLAYn.
+toast_monitor = -1
 
 [blur]
 # Размытие кистью при запуске: false — кубики, true — гаусс. Сила 0, 1 или 2.
@@ -669,6 +673,8 @@ pub struct Capture {
     /// Where the tool rail was dragged, on the desktop.
     pub rail: Option<[i32; 2]>,
     pub toast: bool,
+    pub toast_corner: Corner,
+    pub toast_monitor: i32,
 }
 
 impl Default for Capture {
@@ -683,6 +689,8 @@ impl Default for Capture {
             color_format: ColorFormat::Hex,
             rail: None,
             toast: true,
+            toast_corner: Corner::BottomRight,
+            toast_monitor: -1,
         }
     }
 }

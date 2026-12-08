@@ -2,6 +2,7 @@
 //! It never takes focus and leaves by itself; drawing comes from `snapling-scene`.
 
 use crate::{Image, dib_header};
+use snapling_core::config::Corner;
 use snapling_scene::{Toast, ToastAction, draw_toast, toast_at, toast_size};
 use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -40,6 +41,7 @@ struct State {
 
 thread_local! {
     static HWND_TOAST: Cell<HWND> = Cell::new(HWND::default());
+    static PLACE: Cell<(Corner, i32)> = const { Cell::new((Corner::BottomRight, -1)) };
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
 }
 
@@ -110,12 +112,35 @@ pub(crate) fn under_point(p: POINT) -> (RECT, f32) {
     }
 }
 
-/// Bottom right of the work area of the monitor under the cursor, and that monitor's scale.
+/// Where the notification goes: a corner, and a monitor (-1 under the cursor, 0 primary, else its number).
+pub fn set_place(corner: Corner, monitor: i32) {
+    PLACE.set((corner, monitor));
+}
+
+/// Chosen corner of the work area of the chosen monitor, and that monitor's scale.
 fn place() -> (i32, i32, f32) {
-    let (_, r, scale) = under_cursor();
+    let (corner, mon) = PLACE.get();
+    let (r, scale) = match u32::try_from(mon).ok().and_then(crate::monitor_area) {
+        Some(a) => under_point(POINT {
+            x: a.left + a.width / 2,
+            y: a.top + a.height / 2,
+        }),
+        None => {
+            let (_, r, scale) = under_cursor();
+            (r, scale)
+        }
+    };
     let (w, h) = toast_size(scale);
     let gap = (MARGIN * scale) as i32;
-    (r.right - w as i32 - gap, r.bottom - h as i32 - gap, scale)
+    let x = match corner {
+        Corner::BottomRight | Corner::TopRight => r.right - w as i32 - gap,
+        _ => r.left + gap,
+    };
+    let y = match corner {
+        Corner::BottomRight | Corner::BottomLeft => r.bottom - h as i32 - gap,
+        _ => r.top + gap,
+    };
+    (x, y, scale)
 }
 
 /// `file`: the shot has a saved file, so the buttons offer it; `video`: it is a recording.

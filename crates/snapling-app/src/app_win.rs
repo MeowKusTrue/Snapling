@@ -1859,6 +1859,7 @@ fn apply_config(cfg: &Config) {
     COPY_ON_CAPTURE.set(cfg.capture.copy);
     EDITOR_ON_CAPTURE.set(cfg.capture.open_editor);
     TOAST.set(cfg.capture.toast);
+    snapling_win::toast::set_place(cfg.capture.toast_corner, cfg.capture.toast_monitor);
     snapling_win::overlay::set_instant_copy(cfg.capture.instant_copy);
     snapling_win::overlay::set_loupe(cfg.capture.loupe);
     snapling_win::overlay::set_color(cfg.capture.picker, cfg.capture.color_format);

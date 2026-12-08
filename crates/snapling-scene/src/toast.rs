@@ -104,14 +104,20 @@ pub fn draw_toast(pm: &mut PixmapMut<'_>, tt: &Toast<'_>) {
     let f = fonts();
     let id = Transform::identity();
     let (w, h) = (pm.width() as f32, pm.height() as f32);
-    if let Some(p) = rrect(0.5, 0.5, w - 1.0, h - 1.0, 18.0 * s) {
-        pm.fill_path(&p, &paint([22, 27, 39, 245]), FillRule::Winding, id, None);
-        pm.stroke_path(&p, &paint([255, 255, 255, 26]), &stroke(1.0), id, None);
+    if let Some(p) = rrect(0.5, 0.5, w - 1.0, h - 1.0, 12.0 * s) {
+        pm.fill_path(
+            &p,
+            &paint([0x18, 0x18, 0x1B, 245]),
+            FillRule::Winding,
+            id,
+            None,
+        );
+        pm.stroke_path(&p, &paint([255, 255, 255, 20]), &stroke(1.0), id, None);
     }
     let (px, py) = (10.0 * s, 10.0 * s);
     let (tw, th) = (TOAST_THUMB.0 * s, TOAST_THUMB.1 * s);
     if let (Some(path), Some(src)) = (
-        rrect(px, py, tw, th, 10.0 * s),
+        rrect(px, py, tw, th, 6.0 * s),
         PixmapRef::from_bytes(tt.shot.0, tt.shot.1, tt.shot.2),
     ) {
         // Cover the frame, keep the middle of the shot.
@@ -121,7 +127,7 @@ pub fn draw_toast(pm: &mut PixmapMut<'_>, tt: &Toast<'_>) {
         let dy = py + (th - ih * k) / 2.0;
         pm.fill_path(
             &path,
-            &paint([49, 51, 56, 255]),
+            &paint([0x3A, 0x3C, 0x42, 255]),
             FillRule::Winding,
             id,
             None,
@@ -159,27 +165,19 @@ pub fn draw_toast(pm: &mut PixmapMut<'_>, tt: &Toast<'_>) {
         x + 22.0 * s,
         22.0 * s,
         14.0 * s,
-        TEXT,
+        FG,
     );
     let sub = fit_text(&f.regular, tt.sub, 12.0 * s, right - x);
-    text(pm, &f.regular, &sub, x, 42.0 * s, 12.0 * s, ICON_MUTED);
-    for (i, (b, a, label)) in toast_buttons(s, tt.file, tt.video).into_iter().enumerate() {
+    text(pm, &f.regular, &sub, x, 42.0 * s, 12.0 * s, FG_MUTED);
+    for (b, a, label) in toast_buttons(s, tt.file, tt.video) {
         let on = tt.hover == Some(a);
-        let fill = match (i, on) {
-            (0, true) => Some([59, 108, 245, 90]),
-            (0, false) => Some([59, 108, 245, 51]),
-            (_, true) => Some([255, 255, 255, 26]),
-            _ => None,
-        };
-        if let (Some(c), Some(p)) = (fill, rr(b, 9.0 * s)) {
-            pm.fill_path(&p, &paint(c), FillRule::Winding, id, None);
+        if let Some(p) = rr(b, 6.0 * s) {
+            if on {
+                pm.fill_path(&p, &paint([255, 255, 255, 20]), FillRule::Winding, id, None);
+            }
+            pm.stroke_path(&p, &paint([255, 255, 255, 26]), &stroke(1.0), id, None);
         }
         let cy = b.top as f32 + b.height as f32 / 2.0;
-        let c = if i == 0 {
-            [0xC9, 0xD8, 0xFF, 255]
-        } else {
-            ICON
-        };
         text(
             pm,
             &f.semibold,
@@ -187,7 +185,7 @@ pub fn draw_toast(pm: &mut PixmapMut<'_>, tt: &Toast<'_>) {
             b.left as f32 + 11.0 * s,
             cy,
             12.5 * s,
-            c,
+            FG,
         );
     }
 }

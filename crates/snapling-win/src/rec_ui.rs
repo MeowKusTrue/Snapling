@@ -3,7 +3,7 @@
 
 use crate::lparam_point;
 use crate::toast::{blit, helper_window, under_point};
-use snapling_core::i18n::{t, tf};
+use snapling_core::i18n::t;
 use snapling_core::selection::Rect;
 use snapling_scene::{PILL_SIZE, draw_pill, draw_rec_frame, pill_button};
 use std::cell::Cell;
@@ -51,17 +51,17 @@ pub fn init() -> Result<(), String> {
     Ok(())
 }
 
-fn label() -> String {
+fn label() -> (String, Option<String>) {
     if SCROLLING.get() {
-        return t("Прокрутка · Esc — стоп").to_string();
+        return (t("Прокрутка · Esc — стоп").to_string(), None);
     }
     let secs = BEGIN.get().map_or(0, |b| match PAUSED.get() {
         Some(p) => p.duration_since(b).as_secs(),
         None => b.elapsed().as_secs(),
     });
-    tf(
-        "Стоп · {0}:{1}",
-        &[("0", &(secs / 60)), ("1", &format!("{:02}", secs % 60))],
+    (
+        t("Стоп").to_string(),
+        Some(format!("{}:{:02}", secs / 60, secs % 60)),
     )
 }
 
@@ -79,7 +79,10 @@ fn render_pill() {
     } else {
         &[pause, t("Отменить")]
     };
-    blit(hwnd, w, h, |pm| draw_pill(pm, &label(), buttons, s));
+    let (head, time) = label();
+    blit(hwnd, w, h, |pm| {
+        draw_pill(pm, &head, time.as_deref(), buttons, s)
+    });
 }
 
 /// Paused or going on again: the time stops and the button reads «Дальше».
@@ -129,7 +132,7 @@ pub fn show(area: Rect, scrolling: bool) {
         place(frame, area.left - EDGE, area.top - EDGE, fw, fh);
         place(pill, px, py, pw, ph);
     }
-    blit(frame, fw as u32, fh as u32, |pm| draw_rec_frame(pm, s));
+    blit(frame, fw as u32, fh as u32, draw_rec_frame);
     render_pill();
     unsafe {
         let _ = ShowWindow(frame, SW_SHOWNOACTIVATE);

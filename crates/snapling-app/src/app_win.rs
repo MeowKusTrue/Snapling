@@ -742,7 +742,7 @@ pub fn text_hooks() -> crate::translate_ui::Hooks {
     crate::translate_ui::Hooks {
         spelling: snapling_win::spelling::check,
         copy_text: snapling_win::copy_text,
-        warn: snapling_win::warn,
+        warn: snapling_win::warn_wait,
         models: models_dir(),
         online: cfg.translate.online,
         target: cfg.translate.target.clone(),
@@ -853,7 +853,7 @@ pub fn editor_hooks() -> crate::editor::Hooks {
             }
             engine::recognize_boxes(&models, bgra, width, height)
         },
-        warn: snapling_win::warn,
+        warn: snapling_win::warn_wait,
     }
 }
 
@@ -875,7 +875,7 @@ pub fn run_pin(path: &Path) {
 /// Registry, folder dialog and key polling for the settings process.
 pub fn settings_hooks() -> crate::settings::Hooks {
     crate::settings::Hooks {
-        warn: snapling_win::warn,
+        warn: snapling_win::warn_wait,
         autostart: snapling_win::autostart,
         set_autostart: snapling_win::set_autostart,
         pick_folder: snapling_win::pick_folder,
@@ -2182,7 +2182,7 @@ pub fn run() {
         Ok(t) => t,
         Err(e) => {
             error!("tray: {e}");
-            snapling_win::warn(&tf("Не удалось создать значок в трее: {e}", &[("e", &e)]));
+            snapling_win::warn_wait(&tf("Не удалось создать значок в трее: {e}", &[("e", &e)]));
             return;
         }
     };

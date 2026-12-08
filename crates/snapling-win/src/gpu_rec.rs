@@ -10,7 +10,7 @@ use crate::hdr::Tonemap;
 use crate::input_fx::{Cam, Fx, Painter, view_rect};
 use crate::record::{Finished, Flags, GRAB_TIMEOUT, Mp4, Mp4Cfg, Stats, video_type};
 use crate::studio_log::CursorLog;
-use crate::webcam::{self, Webcam};
+use crate::webcam::{self, CamFile, Webcam};
 use snapling_core::config::Record;
 use snapling_core::i18n::t;
 use snapling_core::selection::Rect;
@@ -611,17 +611,26 @@ pub(crate) fn record(
         }
     }
     let mut cam_note = None;
-    if rec.webcam {
-        if let Some(p) = gpu.painter.as_mut() {
-            match Webcam::start(&webcam::device()) {
-                Ok(w) => {
-                    cam_note = w.note.as_ref().map(|n| format!("webcam: {n}"));
-                    p.cam = Some(Cam::new(w, rec));
+    let mut side = None;
+    if rec.webcam || rec.webcam_file {
+        match Webcam::start(&webcam::device()) {
+            Ok(w) => {
+                cam_note = w.note.as_ref().map(|n| format!("webcam: {n}"));
+                let w = Arc::new(w);
+                if rec.webcam {
+                    if let Some(p) = gpu.painter.as_mut() {
+                        p.cam = Some(Cam::new(w.clone(), rec));
+                    } else {
+                        cam_note = Some("webcam: overlay unavailable".into());
+                    }
                 }
-                Err(e) => cam_note = Some(format!("webcam: {e}")),
+                if rec.webcam_file
+                    && let Dest::File(p) = dest
+                {
+                    side = Some((w, CamFile::new(p, fps, rec.quality)));
+                }
             }
-        } else {
-            cam_note = Some("webcam: overlay unavailable".into());
+            Err(e) => cam_note = Some(format!("webcam: {e}")),
         }
     }
     let mut cam =
@@ -731,6 +740,13 @@ pub(crate) fn record(
         let n = (active.as_nanos() as u64 / step_ns).max(next);
         stats.skipped += n - next;
         let started = Instant::now();
+        let failed = side
+            .as_mut()
+            .and_then(|(w, f)| f.push(w, active, Duration::from_nanos(step_ns)).err());
+        if let Some(e) = failed {
+            cam_note = Some(format!("webcam file: {e}"));
+            side = None;
+        }
         let view = cam.as_mut().zip(fx.as_ref()).map(|(c, f)| {
             let mut p = POINT::default();
             let _ = unsafe { GetCursorPos(&mut p) };
@@ -757,6 +773,9 @@ pub(crate) fn record(
                     .and_then(|()| mp4.catch_up(mix, active, lag));
                 if let Err(e) = wrote {
                     if begin.elapsed() < FIRST_SECOND {
+                        if let Some((_, f)) = side {
+                            f.discard();
+                        }
                         return Err(abort(mp4, e));
                     }
                     stopped = Some(e);
@@ -781,6 +800,9 @@ pub(crate) fn record(
             }
             Err(e) => {
                 if begin.elapsed() < FIRST_SECOND {
+                    if let Some((_, f)) = side {
+                        f.discard();
+                    }
                     return Err(abort(mp4, e));
                 }
                 if gpu.removed() {
@@ -802,6 +824,11 @@ pub(crate) fn record(
         let Dest::File(video) = dest else { return None };
         l.finish(video, w, h).err().map(|e| format!("studio: {e}"))
     });
+    if let Some((_, f)) = side
+        && let Err(e) = f.finish()
+    {
+        cam_note = Some(format!("webcam file: {e}"));
+    }
     let sound = if fault {
         Ok(())
     } else {

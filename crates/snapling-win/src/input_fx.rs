@@ -3,7 +3,7 @@
 //! The hooks never swallow input.
 
 use crate::webcam::Webcam;
-use snapling_core::config::{Corner, KeysMode, Record};
+use snapling_core::config::{Corner, KeysMode, Record, WebcamShape};
 use snapling_core::hotkey::Hotkey;
 use snapling_core::keys::{Key, Mods, Typed};
 use snapling_core::selection::Rect;
@@ -386,23 +386,27 @@ pub(crate) fn view_rect(v: View, fw: i32, fh: i32) -> RECT {
 
 /// The webcam picture: where it goes and what is on the GPU now.
 pub(crate) struct Cam {
-    cam: Webcam,
+    cam: Arc<Webcam>,
     seen: Cell<u64>,
     shot: RefCell<Option<(ID2D1Bitmap1, ID2D1BitmapBrush1, u32, u32)>>,
     corner: Corner,
     size: f32,
-    circle: bool,
+    shape: WebcamShape,
+    mirror: bool,
+    border: bool,
 }
 
 impl Cam {
-    pub(crate) fn new(cam: Webcam, rec: &Record) -> Self {
+    pub(crate) fn new(cam: Arc<Webcam>, rec: &Record) -> Self {
         Self {
             cam,
             seen: Cell::new(0),
             shot: RefCell::new(None),
             corner: rec.webcam_corner,
             size: rec.webcam_size.clamp(10, 50) as f32,
-            circle: rec.webcam_circle,
+            shape: rec.shape(),
+            mirror: rec.webcam_mirror,
+            border: rec.webcam_border,
         }
     }
 }
@@ -663,7 +667,11 @@ impl Painter {
         let (fw, fh) = (*fw as f32, *fh as f32);
         let (w, h) = self.size;
         let margin = h * 0.025;
-        let ratio = if c.circle { 1.0 } else { 4.0 / 3.0 };
+        let ratio = if matches!(c.shape, WebcamShape::Circle | WebcamShape::Square) {
+            1.0
+        } else {
+            4.0 / 3.0
+        };
         let side = (h * c.size / 100.0)
             .min((w - 2.0 * margin) / ratio)
             .min(h - 2.0 * margin);
@@ -695,37 +703,51 @@ impl Painter {
         });
         unsafe {
             self.d2d.SetTransform(&world);
+            let (sx, left) = if c.mirror {
+                (-k, x0 + dw + (fw - cw) / 2.0 * k)
+            } else {
+                (k, x0 - (fw - cw) / 2.0 * k)
+            };
             brush.SetTransform(&Matrix3x2 {
-                M11: -k,
+                M11: sx,
                 M12: 0.0,
                 M21: 0.0,
                 M22: k,
-                M31: x0 + dw + (fw - cw) / 2.0 * k,
+                M31: left,
                 M32: y0 - (fh - ch) / 2.0 * k,
             });
-            if c.circle {
-                self.d2d.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: Vector2::new(x0 + dw / 2.0, y0 + dh / 2.0),
-                        radiusX: dw / 2.0,
-                        radiusY: dh / 2.0,
-                    },
-                    brush,
-                );
-            } else {
-                self.d2d.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: x0,
-                            top: y0,
-                            right: x0 + dw,
-                            bottom: y0 + dh,
-                        },
-                        radiusX: dh * 0.12,
-                        radiusY: dh * 0.12,
-                    },
-                    brush,
-                );
+            let rect = D2D_RECT_F {
+                left: x0,
+                top: y0,
+                right: x0 + dw,
+                bottom: y0 + dh,
+            };
+            let ellipse = D2D1_ELLIPSE {
+                point: Vector2::new(x0 + dw / 2.0, y0 + dh / 2.0),
+                radiusX: dw / 2.0,
+                radiusY: dh / 2.0,
+            };
+            let round = D2D1_ROUNDED_RECT {
+                rect,
+                radiusX: dh * 0.12,
+                radiusY: dh * 0.12,
+            };
+            match c.shape {
+                WebcamShape::Circle => self.d2d.FillEllipse(&ellipse, brush),
+                WebcamShape::Rounded => self.d2d.FillRoundedRectangle(&round, brush),
+                _ => self.d2d.FillRectangle(&rect, brush),
+            }
+            if c.border {
+                self.brush.SetColor(&color(1.0, 1.0, 1.0, 0.7));
+                let none = None::<&ID2D1StrokeStyle>;
+                match c.shape {
+                    WebcamShape::Circle => self.d2d.DrawEllipse(&ellipse, &self.brush, 2.0, none),
+                    WebcamShape::Rounded => {
+                        self.d2d
+                            .DrawRoundedRectangle(&round, &self.brush, 2.0, none)
+                    }
+                    _ => self.d2d.DrawRectangle(&rect, &self.brush, 2.0, none),
+                }
             }
             self.d2d.SetTransform(&Matrix3x2::identity());
         }

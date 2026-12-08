@@ -21,9 +21,9 @@ pub fn run(file: &Path) {
         .unwrap_or_else(|_| Err("panic".into()));
     let seconds = match probe {
         Ok(s) if s > 0.0 => s,
-        Ok(_) => return snapling_win::warn(t("Видео пустое.")),
+        Ok(_) => return snapling_win::warn_wait(t("Видео пустое.")),
         Err(e) => {
-            return snapling_win::warn(&tf("Не удалось открыть видео.\n{e}", &[("e", &e)]));
+            return snapling_win::warn_wait(&tf("Не удалось открыть видео.\n{e}", &[("e", &e)]));
         }
     };
     let src = file.to_path_buf();
@@ -45,7 +45,7 @@ pub fn run(file: &Path) {
             Ok(Box::new(Cutter::new(&cc.egui_ctx, src, seconds)))
         }),
     ) {
-        snapling_win::warn(&e.to_string());
+        snapling_win::warn_wait(&e.to_string());
     }
 }
 

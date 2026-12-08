@@ -1,9 +1,11 @@
 //! The webcam picture in a corner of MP4 recordings: a thread reads the camera through Media
 //! Foundation and keeps only the newest frame. The camera runs only while a recording uses it.
 
-use crate::record::{MediaGuard, start_media};
+use crate::gpu_rec::Dest;
+use crate::record::{MediaGuard, Mp4, Mp4Cfg, start_media};
 use std::cell::Cell;
 use std::ffi::c_void;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -358,6 +360,74 @@ impl Webcam {
     }
 }
 
+/// `<name>.webcam.mp4`: the raw camera frames, no sound; made when the first frame comes.
+pub(crate) struct CamFile {
+    path: PathBuf,
+    seen: Cell<u64>,
+    mp4: Option<(Mp4, u32, u32)>,
+    fps: u32,
+    quality: u8,
+}
+
+impl CamFile {
+    pub(crate) fn new(video: &Path, fps: u32, quality: u8) -> Self {
+        Self {
+            path: video.with_extension("webcam.mp4"),
+            seen: Cell::new(0),
+            mp4: None,
+            fps,
+            quality,
+        }
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        cam: &Webcam,
+        at: Duration,
+        span: Duration,
+    ) -> Result<(), String> {
+        let mut got = None;
+        cam.with_new(&self.seen, |f| got = Some((f.w, f.h, f.bgra.clone())));
+        let Some((w, h, bgra)) = got else {
+            return Ok(());
+        };
+        let (ew, eh) = (w & !1, h & !1);
+        if self.mp4.is_none() {
+            let mp4 = Mp4::new(Mp4Cfg {
+                dest: Dest::File(&self.path),
+                width: ew,
+                height: eh,
+                fps: self.fps,
+                quality: self.quality,
+                sound: false,
+                split: false,
+                gpu: None,
+                gop: self.fps * 2,
+                bitrate: 0,
+                audio_kbps: 0,
+            })
+            .map_err(err)?;
+            self.mp4 = Some((mp4, ew, eh));
+        }
+        match self.mp4.as_mut() {
+            Some((mp4, mw, mh)) if (*mw, *mh) == (ew, eh) => {
+                mp4.push(&bgra, w, at, span).map_err(err)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn discard(self) {
+        let path = self.path.clone();
+        let _ = self.finish();
+        let _ = std::fs::remove_file(path);
+    }
+
+    pub(crate) fn finish(self) -> Result<(), String> {
+        self.mp4.map_or(Ok(()), |(m, _, _)| m.finish().map_err(err))
+    }
+}
+
 impl Drop for Webcam {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
@@ -381,6 +451,44 @@ impl Drop for Webcam {
 #[cfg(test)]
 mod live {
     use super::*;
+
+    /// `cargo test --release -p snapling-win webcam_file_live -- --ignored --nocapture`: 2 s of
+    /// 320x180 with `webcam_file`; both files are not empty, then both are removed.
+    #[test]
+    #[ignore]
+    fn webcam_file_live() {
+        use snapling_core::config::{Record, RecordFormat};
+        let path = std::env::temp_dir().join("snapling-webcam-file-live.mp4");
+        let side = path.with_extension("webcam.mp4");
+        let _rm = crate::Rm(vec![path.clone(), side.clone()]);
+        let rec = Record {
+            format: RecordFormat::Mp4,
+            system_audio: false,
+            mic: false,
+            webcam: true,
+            webcam_file: true,
+            ..Record::default()
+        };
+        let area = snapling_core::selection::Rect {
+            left: 0,
+            top: 0,
+            width: 320,
+            height: 180,
+        };
+        let run = crate::record::Recording::start(area, rec, path.clone(), 0);
+        std::thread::sleep(Duration::from_secs(2));
+        run.stop();
+        let done = run.join().unwrap();
+        let (a, b) = (
+            std::fs::metadata(&path).unwrap().len(),
+            std::fs::metadata(&side).unwrap().len(),
+        );
+        assert!(a > 0 && b > 0, "empty file: {a} {b}");
+        println!(
+            "main {a} bytes, camera {b} bytes, errors {:?}",
+            done.sound_errors
+        );
+    }
 
     /// `cargo test --release -p snapling-win webcam_live -- --ignored --nocapture`: lists the
     /// cameras, reads the first for 2 s and keeps its last frame as a PNG in the temp folder

@@ -309,6 +309,7 @@ fn run(rec: Record, rep: ReplayCfg, (flags, ring, error): Job, notify: u32) {
         zoom: false,
         studio: false,
         webcam: false,
+        webcam_file: false,
         keys: snapling_core::config::KeysMode::Off,
         ..rec
     };

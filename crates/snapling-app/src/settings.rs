@@ -8,7 +8,7 @@ use egui_phosphor::regular as icon;
 use snapling_core::color::ColorFormat;
 use snapling_core::config::{
     Action, AppAudio, Config, Corner, Encoder, Engine, Format, Hotkeys, KeysMode, Online,
-    PanelSide, RecordFormat, Scale, SelectSound, SoundCfg, SoundPack, Theme, TrayIcon,
+    PanelSide, RecordFormat, Scale, SelectSound, SoundCfg, SoundPack, Theme, TrayIcon, WebcamShape,
 };
 use snapling_core::hotkey::{self, Hotkey};
 use snapling_core::i18n;
@@ -1904,7 +1904,16 @@ impl Settings {
                         &mut rec.webcam,
                         ("record", "webcam"),
                     );
-                    if rec.webcam {
+                    divider(ui);
+                    Self::flag(
+                        ui,
+                        store,
+                        t("Отдельным файлом"),
+                        t("Чистое видео камеры рядом с записью — удобно для монтажа"),
+                        &mut rec.webcam_file,
+                        ("record", "webcam_file"),
+                    );
+                    if rec.webcam || rec.webcam_file {
                         if cams.as_ref().is_none_or(|c| {
                             c.0.is_empty() && c.1.elapsed() > std::time::Duration::from_secs(3)
                         }) {
@@ -1939,6 +1948,8 @@ impl Settings {
                                         }
                                     });
                             });
+                        }
+                        if rec.webcam {
                             divider(ui);
                             row(ui, t("Угол"), "", |ui| {
                                 let names = [
@@ -1975,13 +1986,40 @@ impl Settings {
                                 }
                             });
                             divider(ui);
+                            row(ui, t("Форма"), "", |ui| {
+                                let items = [
+                                    t("Прямоугольник"),
+                                    t("Скруглённая"),
+                                    t("Круг"),
+                                    t("Квадрат"),
+                                ];
+                                let now = WebcamShape::ALL
+                                    .iter()
+                                    .position(|s| *s == rec.shape())
+                                    .unwrap_or(2);
+                                if let Some(i) = segmented(ui, &items, now, 30.0) {
+                                    let s = WebcamShape::ALL[i];
+                                    rec.webcam_shape = Some(s);
+                                    store.set("record", "webcam_shape", s.key());
+                                }
+                            });
+                            divider(ui);
                             Self::flag(
                                 ui,
                                 store,
-                                t("Круглая"),
+                                t("Зеркало"),
                                 "",
-                                &mut rec.webcam_circle,
-                                ("record", "webcam_circle"),
+                                &mut rec.webcam_mirror,
+                                ("record", "webcam_mirror"),
+                            );
+                            divider(ui);
+                            Self::flag(
+                                ui,
+                                store,
+                                t("Рамка"),
+                                "",
+                                &mut rec.webcam_border,
+                                ("record", "webcam_border"),
                             );
                         }
                     }

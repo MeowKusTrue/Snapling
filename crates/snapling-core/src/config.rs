@@ -152,8 +152,14 @@ webcam = false
 webcam_corner = "bottom-right"
 # Размер по высоте кадра, % от 10 до 50.
 webcam_size = 25
-# Круглая рамка. false — скруглённый прямоугольник.
-webcam_circle = true
+# Форма: "rect", "rounded", "circle", "square". Без строки — круг.
+# webcam_shape = "circle"
+# Отразить по горизонтали, как в зеркале.
+webcam_mirror = true
+# Тонкая белая рамка по краю.
+webcam_border = false
+# Чистое видео камеры отдельным файлом «имя.webcam.mp4» рядом с записью. Работает и без webcam.
+webcam_file = false
 
 [replay]
 # Повтор экрана: последние секунды всегда в памяти, по Ctrl+Alt+F10 уходят в MP4.
@@ -394,7 +400,50 @@ pub struct Record {
     pub webcam_corner: Corner,
     /// Height of the webcam picture, % of the frame, 10..50.
     pub webcam_size: u32,
-    pub webcam_circle: bool,
+    /// Old `webcam_circle`: read only when `webcam_shape` is not set.
+    pub webcam_circle: Option<bool>,
+    pub webcam_shape: Option<WebcamShape>,
+    pub webcam_mirror: bool,
+    pub webcam_border: bool,
+    /// MP4 only: the raw camera video also in `<name>.webcam.mp4` beside the recording.
+    pub webcam_file: bool,
+}
+
+impl Record {
+    pub fn shape(&self) -> WebcamShape {
+        self.webcam_shape.unwrap_or(match self.webcam_circle {
+            Some(false) => WebcamShape::Rounded,
+            _ => WebcamShape::Circle,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WebcamShape {
+    Rect,
+    Rounded,
+    #[default]
+    Circle,
+    Square,
+}
+
+impl WebcamShape {
+    pub const ALL: [WebcamShape; 4] = [
+        WebcamShape::Rect,
+        WebcamShape::Rounded,
+        WebcamShape::Circle,
+        WebcamShape::Square,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            WebcamShape::Rect => "rect",
+            WebcamShape::Rounded => "rounded",
+            WebcamShape::Circle => "circle",
+            WebcamShape::Square => "square",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -535,7 +584,11 @@ impl Default for Record {
             webcam: false,
             webcam_corner: Corner::BottomRight,
             webcam_size: 25,
-            webcam_circle: true,
+            webcam_circle: None,
+            webcam_shape: None,
+            webcam_mirror: true,
+            webcam_border: false,
+            webcam_file: false,
         }
     }
 }

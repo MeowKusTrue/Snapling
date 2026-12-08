@@ -43,15 +43,17 @@ use windows::Win32::UI::Shell::{
     IFileSaveDialog, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetSystemMetrics, IDYES, KBDLLHOOKSTRUCT, MB_ICONQUESTION, MB_ICONWARNING,
-    MB_YESNO, MSLLHOOKSTRUCT, MessageBoxW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WM_KEYDOWN, WM_SYSKEYDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    CallNextHookEx, GetSystemMetrics, KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetWindowsHookExW,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_SYSKEYDOWN, WM_XBUTTONDOWN,
+    WM_XBUTTONUP,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
 pub mod audio;
 pub mod countdown;
+mod dialog;
+pub use dialog::{ask, error, warn, warn_wait};
 pub mod dup;
 pub mod export;
 mod gpu_rec;
@@ -787,22 +789,6 @@ pub fn exclude_from_capture(hwnd: isize) {
     let _ = unsafe { SetWindowDisplayAffinity(HWND(hwnd as _), WDA_EXCLUDEFROMCAPTURE) };
 }
 
-pub fn warn(text: &str) {
-    unsafe { MessageBoxW(None, &HSTRING::from(text), w!("Snapling"), MB_ICONWARNING) };
-}
-
-/// Yes/No question; `true` = Yes.
-pub fn ask(text: &str) -> bool {
-    unsafe {
-        MessageBoxW(
-            None,
-            &HSTRING::from(text),
-            w!("Snapling"),
-            MB_YESNO | MB_ICONQUESTION,
-        ) == IDYES
-    }
-}
-
 fn is_mouse(hk: &Hotkey) -> bool {
     hk.key.starts_with("Mouse")
 }
@@ -1399,6 +1385,35 @@ impl Drop for Rm {
 
 #[cfg(test)]
 mod live {
+    #[test]
+    #[ignore]
+    fn dialog_live() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, IsWindowVisible, PostMessageW, WM_CLOSE,
+        };
+        use windows::core::w;
+        let find = || unsafe { FindWindowW(w!("SnaplingDialog"), None) }.ok();
+        crate::warn("тест");
+        let mut hwnd = None;
+        for _ in 0..50 {
+            hwnd = find().filter(|&h| unsafe { IsWindowVisible(h) }.as_bool());
+            if hwnd.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let hwnd = hwnd.expect("dialog window");
+        unsafe { PostMessageW(Some(hwnd), WM_CLOSE, Default::default(), Default::default()) }
+            .unwrap();
+        for _ in 0..50 {
+            if find().is_none() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("dialog not closed");
+    }
+
     /// `cargo test --release -p snapling-win game_in_front_live -- --ignored --nocapture`: prints
     /// what `game_in_front` looks at; asserts nothing.
     #[test]

@@ -5,6 +5,8 @@ use crate::{Image, dib_header};
 use snapling_core::config::Corner;
 use snapling_scene::{Toast, ToastAction, draw_toast, toast_at, toast_size};
 use std::cell::{Cell, RefCell};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection,
@@ -28,6 +30,9 @@ const MARGIN: f32 = 16.0;
 
 type OnClick = Box<dyn FnOnce(ToastAction, Image)>;
 
+static PLACE: Mutex<(Corner, i32)> = Mutex::new((Corner::BottomRight, -1));
+pub(crate) static HIDDEN: AtomicBool = AtomicBool::new(false);
+
 struct State {
     img: Image,
     title: String,
@@ -41,7 +46,6 @@ struct State {
 
 thread_local! {
     static HWND_TOAST: Cell<HWND> = Cell::new(HWND::default());
-    static PLACE: Cell<(Corner, i32)> = const { Cell::new((Corner::BottomRight, -1)) };
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
 }
 
@@ -60,9 +64,7 @@ pub(crate) fn helper_window(
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             ..Default::default()
         };
-        if RegisterClassW(&wc) == 0 {
-            return Err("RegisterClassW".into());
-        }
+        RegisterClassW(&wc);
         CreateWindowExW(
             ex,
             class,
@@ -114,12 +116,24 @@ pub(crate) fn under_point(p: POINT) -> (RECT, f32) {
 
 /// Where the notification goes: a corner, and a monitor (-1 under the cursor, 0 primary, else its number).
 pub fn set_place(corner: Corner, monitor: i32) {
-    PLACE.set((corner, monitor));
+    if let Ok(mut p) = PLACE.lock() {
+        *p = (corner, monitor);
+    }
 }
 
 /// Chosen corner of the work area of the chosen monitor, and that monitor's scale.
 fn place() -> (i32, i32, f32) {
-    let (corner, mon) = PLACE.get();
+    let (r, scale, corner) = place_area();
+    let (w, h) = toast_size(scale);
+    let (x, y) = corner_pos(r, corner, w, h, scale);
+    (x, y, scale)
+}
+
+pub(crate) fn place_area() -> (RECT, f32, Corner) {
+    let (corner, mon) = PLACE
+        .lock()
+        .map(|p| *p)
+        .unwrap_or((Corner::BottomRight, -1));
     let (r, scale) = match u32::try_from(mon).ok().and_then(crate::monitor_area) {
         Some(a) => under_point(POINT {
             x: a.left + a.width / 2,
@@ -130,7 +144,10 @@ fn place() -> (i32, i32, f32) {
             (r, scale)
         }
     };
-    let (w, h) = toast_size(scale);
+    (r, scale, corner)
+}
+
+pub(crate) fn corner_pos(r: RECT, corner: Corner, w: u32, h: u32, scale: f32) -> (i32, i32) {
     let gap = (MARGIN * scale) as i32;
     let x = match corner {
         Corner::BottomRight | Corner::TopRight => r.right - w as i32 - gap,
@@ -140,7 +157,7 @@ fn place() -> (i32, i32, f32) {
         Corner::BottomRight | Corner::BottomLeft => r.bottom - h as i32 - gap,
         _ => r.top + gap,
     };
-    (x, y, scale)
+    (x, y)
 }
 
 /// `file`: the shot has a saved file, so the buttons offer it; `video`: it is a recording.
@@ -265,7 +282,7 @@ fn action_at(lp: LPARAM) -> Option<ToastAction> {
     toast_at(scale, file, video, p)
 }
 
-fn cursor_inside(hwnd: HWND) -> bool {
+pub(crate) fn cursor_inside(hwnd: HWND) -> bool {
     let (mut p, mut r) = (POINT::default(), RECT::default());
     unsafe {
         let _ = GetCursorPos(&mut p);
@@ -309,6 +326,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
 
 /// Same rule as the overlay: not visible in screen sharing when asked.
 pub fn set_hidden_from_capture(hide: bool) {
+    HIDDEN.store(hide, Ordering::Relaxed);
     let mode = if hide {
         WDA_EXCLUDEFROMCAPTURE
     } else {

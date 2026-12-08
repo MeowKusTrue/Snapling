@@ -541,8 +541,8 @@ fn record(area: Rect, rec: Record, path: PathBuf, flags: &Flags) -> Result<Finis
                 {
                     eprintln!("click and key overlay is not drawn on the legacy path");
                 }
-                if rec.webcam {
-                    sound_errors.push("webcam: not drawn on the legacy path".into());
+                if rec.webcam || rec.webcam_file {
+                    sound_errors.push("webcam: not recorded on the legacy path".into());
                 }
                 if rec.studio {
                     sound_errors.push("studio: not available on the legacy path".into());

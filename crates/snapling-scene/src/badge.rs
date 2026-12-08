@@ -1,10 +1,23 @@
 use super::*;
 
 /// Replay badge, folded: a dot and since when the buffer runs.
-pub const BADGE_DOT: (f32, f32) = (96.0, 28.0);
-/// Replay badge, unfolded on hover: buffer, its span and the save button.
-pub const BADGE_FULL: (f32, f32) = (452.0, 40.0);
+pub const BADGE_DOT: (f32, f32) = (68.0, 28.0);
+/// Replay badge, unfolded on hover: buffer, its span, three tools and the save button.
+pub const BADGE_FULL: (f32, f32) = (516.0, 40.0);
 const SAVE_W: f32 = 156.0;
+const TOOL_W: f32 = 32.0;
+/// Tools left of the save button, in order.
+const TOOLS: [BadgeSpot; 3] = [BadgeSpot::Folder, BadgeSpot::Settings, BadgeSpot::Stop];
+
+/// Clickable parts of the unfolded badge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BadgeSpot {
+    Folder,
+    Settings,
+    /// Turns the replay off.
+    Stop,
+    Save,
+}
 
 const SURFACE: [u8; 4] = [0x18, 0x18, 0x1B, 235];
 const HAIR: [u8; 4] = [255, 255, 255, 26];
@@ -15,7 +28,7 @@ const OK: [u8; 4] = [0x4A, 0xDE, 0x80, 255];
 
 /// What the badge shows.
 pub struct Badge<'a> {
-    /// Folded label, `с 21:32`.
+    /// Folded label, `21:32`.
     pub since: &'a str,
     /// Unfolded span, `с 21:32:10 · 5:00`.
     pub span: &'a str,
@@ -26,12 +39,20 @@ pub struct Badge<'a> {
     pub keys: &'a str,
     /// Just saved: the dot turns green and the button says so.
     pub saved: bool,
-    pub over_save: bool,
+    pub over: Option<BadgeSpot>,
 }
 
-/// Is `x` (window pixels) on the save button of the unfolded badge.
-pub fn badge_on_save(x: f32, s: f32) -> bool {
-    x >= (BADGE_FULL.0 - SAVE_W) * s
+fn tools_x(s: f32) -> f32 {
+    (BADGE_FULL.0 - SAVE_W - 4.0 - TOOL_W * TOOLS.len() as f32) * s
+}
+
+/// What sits under `x` (window pixels) of the unfolded badge.
+pub fn badge_spot(x: f32, s: f32) -> Option<BadgeSpot> {
+    if x >= (BADGE_FULL.0 - SAVE_W) * s {
+        return Some(BadgeSpot::Save);
+    }
+    let i = ((x - tools_x(s)) / (TOOL_W * s)).floor();
+    (i >= 0.0).then(|| TOOLS.get(i as usize).copied()).flatten()
 }
 
 fn fade(c: [u8; 4], a: f32) -> [u8; 4] {
@@ -74,12 +95,26 @@ fn full_contents(pm: &mut PixmapMut<'_>, b: &Badge<'_>, s: f32) {
         pm.fill_path(&p, &paint(ACCENT), FillRule::Winding, id, None);
     }
     x += bar + 10.0 * s;
-    let room = (BADGE_FULL.0 - SAVE_W - 10.0) * s - x;
+    let room = tools_x(s) - 6.0 * s - x;
     let span = fit_text(&f.mono, b.span, 11.5 * s, room);
     text(pm, &f.mono, &span, x, cy, 11.5 * s, FG_MUTED);
+    for (i, spot) in TOOLS.iter().enumerate() {
+        let cx = tools_x(s) + (i as f32 + 0.5) * TOOL_W * s;
+        let hot = b.over == Some(*spot);
+        if hot && let Some(p) = PathBuilder::from_circle(cx, cy, 14.0 * s) {
+            pm.fill_path(&p, &paint([255, 255, 255, 22]), FillRule::Winding, id, None);
+        }
+        let glyph = match spot {
+            BadgeSpot::Folder => MenuIcon::Folder,
+            BadgeSpot::Settings => MenuIcon::Settings,
+            _ => MenuIcon::Quit,
+        };
+        let c = if hot { FG } else { FG_MUTED };
+        icon(pm, menu_icon(glyph), cx, cy, 16.0 * s, c);
+    }
     let (bx, inset) = ((BADGE_FULL.0 - SAVE_W) * s, 4.0 * s);
     let (bw, bh) = (w - bx - inset, h - inset * 2.0);
-    let fill = if b.over_save {
+    let fill = if b.over == Some(BadgeSpot::Save) {
         [0xFF, 0xFF, 0xFF, 255]
     } else {
         FG

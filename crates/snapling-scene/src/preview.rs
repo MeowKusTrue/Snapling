@@ -251,14 +251,14 @@ fn render_mockup_scene() {
 fn render_replay_badge() {
     let dir = std::path::PathBuf::from(std::env::var("SNAP_PREVIEW").expect("SNAP_PREVIEW"));
     let b = Badge {
-        since: "с 21:27",
+        since: "21:27",
         span: "с 21:27:14 · 4:12",
         fill: 0.84,
         title: "Повтор",
         save: "Сохранить",
         keys: "Ctrl+Alt+F10",
         saved: false,
-        over_save: true,
+        over: Some(BadgeSpot::Settings),
     };
     for (name, open) in [("badge_dot", 0.0), ("badge_half", 0.5), ("badge_full", 1.0)] {
         let (w, h) = badge_size(1.0, 2.0);

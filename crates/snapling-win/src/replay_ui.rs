@@ -4,8 +4,9 @@
 use crate::lparam_point;
 use crate::toast::{blit, helper_window, under_point};
 use snapling_core::i18n::{t, tf};
-use snapling_scene::{BADGE_DOT, Badge, badge_on_save, badge_size, draw_badge};
+use snapling_scene::{BADGE_DOT, Badge, BadgeSpot, badge_size, badge_spot, draw_badge};
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
@@ -14,9 +15,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GetCursorPos, HWND_TOPMOST, KillTimer, MA_NOACTIVATE, SW_HIDE,
+    DefWindowProcW, GetCursorPos, HWND_TOPMOST, KillTimer, MA_NOACTIVATE, PostMessageW, SW_HIDE,
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetTimer, SetWindowDisplayAffinity, SetWindowPos,
-    ShowWindow, WDA_EXCLUDEFROMCAPTURE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    ShowWindow, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
     WM_MOUSEMOVE, WM_TIMER, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::w;
@@ -24,6 +25,10 @@ use windows::core::w;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BadgeAsk {
     Save,
+    Folder,
+    Settings,
+    /// Turn the replay off.
+    Stop,
     /// Dropped at this desktop point (top left of the folded badge).
     Moved(i32, i32),
 }
@@ -34,7 +39,6 @@ const OPEN_FOR: Duration = Duration::from_millis(240);
 /// Folding: a bit quicker, it gets out of the way.
 const FOLD_FOR: Duration = Duration::from_millis(170);
 const TICK_TIMER: usize = 1;
-const ANIM_TIMER: usize = 2;
 const LEAVE_TIMER: usize = 3;
 /// Grace after the cursor leaves, so a slip past the edge does not fold it.
 const LINGER: Duration = Duration::from_millis(120);
@@ -57,7 +61,7 @@ struct State {
     anim: Option<(Instant, f32)>,
     /// Window rectangle last set, to move the window only when it really moves.
     placed: Option<RECT>,
-    over_save: bool,
+    over: Option<BadgeSpot>,
     away: Option<Instant>,
     saved: Option<Instant>,
     /// Cursor and window corner when the button went down, and whether it moved since.
@@ -177,7 +181,7 @@ fn want(st: &mut State, full: bool) {
         st.anim = Some((Instant::now(), st.open));
     }
     if !full {
-        st.over_save = false;
+        st.over = None;
     }
 }
 
@@ -202,12 +206,29 @@ fn step(st: &mut State) -> bool {
 
 /// Starts frame ticks when an animation runs.
 fn animate(hwnd: HWND) {
-    if STATE.with_borrow(|st| st.anim.is_some()) {
-        unsafe {
-            SetTimer(Some(hwnd), ANIM_TIMER, 1, None);
-        }
+    if STATE.with_borrow(|st| st.anim.is_none()) || ANIMATING.swap(true, Ordering::AcqRel) {
+        return;
     }
+    // A frame per display refresh: the compositor's clock, not the coarse window timer, which
+    // ticks every 15.6 ms and makes the motion stutter.
+    let raw = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        while ANIMATING.load(Ordering::Acquire) {
+            if unsafe { DwmFlush() }.is_err() {
+                std::thread::sleep(Duration::from_millis(7));
+            }
+            if !FRAME_QUEUED.swap(true, Ordering::AcqRel) {
+                let hwnd = HWND(raw as _);
+                let _ = unsafe { PostMessageW(Some(hwnd), WM_FRAME, WPARAM(0), LPARAM(0)) };
+            }
+        }
+    });
 }
+
+static ANIMATING: AtomicBool = AtomicBool::new(false);
+/// A frame is posted and not drawn yet; a slow frame is skipped, not queued up.
+static FRAME_QUEUED: AtomicBool = AtomicBool::new(false);
+const WM_FRAME: u32 = WM_APP + 1;
 
 fn render() {
     let hwnd = HWND_BADGE.get();
@@ -222,11 +243,10 @@ fn render() {
             .map_or(0, |b| b.elapsed().as_secs())
             .min(u64::from(st.seconds));
         let (short, long) = since(have);
-        let since_short = tf("с {время}", &[("время", &short)]);
         let span = format!("{} · {}", tf("с {время}", &[("время", &long)]), clock(have));
         let saved = st.saved.is_some();
         let badge = Badge {
-            since: &since_short,
+            since: &short,
             span: &span,
             fill: have as f32 / st.seconds.max(1) as f32,
             title: t("Повтор"),
@@ -237,7 +257,7 @@ fn render() {
             },
             keys: &st.keys,
             saved,
-            over_save: st.over_save,
+            over: st.over,
         };
         let (open, right, s) = (st.open, on_right(st), st.scale);
         if st.placed != Some(r) {
@@ -294,7 +314,8 @@ pub fn hide() {
     let hwnd = HWND_BADGE.get();
     STATE.with_borrow_mut(|st| st.begin = None);
     unsafe {
-        for id in [TICK_TIMER, ANIM_TIMER, LEAVE_TIMER] {
+        ANIMATING.store(false, Ordering::Release);
+        for id in [TICK_TIMER, LEAVE_TIMER] {
             let _ = KillTimer(Some(hwnd), id);
         }
         let _ = ShowWindow(hwnd, SW_HIDE);
@@ -364,15 +385,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         st.full = false;
                         st.open = 0.0;
                         st.anim = None;
-                        st.over_save = false;
+                        st.over = None;
                         return true;
                     }
                     return false;
                 }
-                let over = st.open >= 1.0 && badge_on_save(x, st.scale);
-                let changed = over != st.over_save;
+                let over = (st.open >= 1.0).then(|| badge_spot(x, st.scale)).flatten();
+                let changed = over != st.over;
                 want(st, true);
-                st.over_save = over;
+                st.over = over;
                 changed
             });
             if redraw {
@@ -394,7 +415,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     st.scale = under_point(st.pos).1 * st.zoom;
                     Some(BadgeAsk::Moved(st.pos.x, st.pos.y))
                 }
-                Some(_) if st.open >= 1.0 && badge_on_save(x, st.scale) => Some(BadgeAsk::Save),
+                Some(_) if st.open >= 1.0 => badge_spot(x, st.scale).map(|spot| match spot {
+                    BadgeSpot::Save => BadgeAsk::Save,
+                    BadgeSpot::Folder => BadgeAsk::Folder,
+                    BadgeSpot::Settings => BadgeAsk::Settings,
+                    BadgeSpot::Stop => BadgeAsk::Stop,
+                }),
                 _ => None,
             });
             if ask.is_some() {
@@ -412,14 +438,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             let _ = unsafe { KillTimer(Some(hwnd), LEAVE_TIMER) };
             fold_if_away(hwnd);
         }
-        WM_TIMER if wp.0 == ANIM_TIMER => {
-            let moving = STATE.with_borrow_mut(step);
-            if !moving {
-                let _ = unsafe { KillTimer(Some(hwnd), ANIM_TIMER) };
+        WM_FRAME => {
+            FRAME_QUEUED.store(false, Ordering::Release);
+            if !STATE.with_borrow_mut(step) {
+                ANIMATING.store(false, Ordering::Release);
             }
             render();
-            // Paced by the compositor: one frame per refresh, no tearing or uneven steps.
-            let _ = unsafe { DwmFlush() };
         }
         WM_TIMER => {
             fold_if_away(hwnd);

@@ -2336,6 +2336,9 @@ pub fn run() {
             Some(BadgeAsk::Save) => {
                 save_replay();
             }
+            Some(BadgeAsk::Folder) => open_shots_folder(),
+            Some(BadgeAsk::Settings) => settings_window.open("--settings"),
+            Some(BadgeAsk::Stop) => toggle_replay(&mut cfg),
             Some(BadgeAsk::Moved(x, y)) => {
                 let at = vec![i64::from(x), i64::from(y)];
                 if let Err(e) = Config::update(&crate::ui::config_path(), "replay", "badge_pos", at)

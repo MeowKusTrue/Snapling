@@ -184,7 +184,77 @@ fn update_proxy(proxy: Option<&str>) -> Result<Option<ureq::Proxy>, String> {
 /// `socks5://`, `socks4://`, `http://` or `https://`, login and password allowed.
 /// The message never repeats the address: it may hold a password.
 pub fn parse_proxy(url: &str) -> Result<ureq::Proxy, String> {
-    ureq::Proxy::new(url.trim()).map_err(|_| t("Адрес прокси не распознан").to_string())
+    let url = normalize_proxy(url)?;
+    ureq::Proxy::new(&url).map_err(|_| t("Адрес прокси не распознан").to_string())
+}
+
+/// Any common way to write a proxy, as `scheme://[user:pass@]host:port`:
+/// `host:port`, `host:port:user:pass`, `user:pass:host:port`, `user:pass@host:port`,
+/// `socks5 host port`, Telegram `t.me/socks?server=…&port=…` links, with or without a scheme.
+pub fn normalize_proxy(raw: &str) -> Result<String, String> {
+    let bad = || t("Адрес прокси не распознан").to_string();
+    let s = raw.trim().trim_end_matches('/');
+    if let Some((_, query)) = s.split_once("/socks?").or_else(|| s.split_once("/proxy?")) {
+        let kind = if s.contains("/socks?") {
+            "socks5"
+        } else {
+            "http"
+        };
+        let get = |k: &str| {
+            query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix(k)?.strip_prefix('='))
+                .unwrap_or("")
+        };
+        let (host, port) = (get("server"), get("port"));
+        if host.is_empty() || port.is_empty() {
+            return Err(bad());
+        }
+        let login = match (get("user"), get("pass")) {
+            ("", _) => String::new(),
+            (u, p) => format!("{u}:{p}@"),
+        };
+        return Ok(format!("{kind}://{login}{host}:{port}"));
+    }
+    let (scheme, rest) = match s.split_once("://") {
+        Some((sch, rest)) => (sch.to_ascii_lowercase(), rest.to_string()),
+        None => match s.split_once(char::is_whitespace) {
+            Some((sch, rest))
+                if ["http", "https", "socks", "socks4", "socks5", "socks5h"]
+                    .contains(&sch.to_ascii_lowercase().as_str()) =>
+            {
+                let rest: Vec<&str> = rest.split_whitespace().collect();
+                (sch.to_ascii_lowercase(), rest.join(":"))
+            }
+            _ => (
+                "http".into(),
+                s.split_whitespace().collect::<Vec<_>>().join(":"),
+            ),
+        },
+    };
+    let scheme = match scheme.as_str() {
+        "socks" | "socks5h" => "socks5".to_string(),
+        _ => scheme,
+    };
+    if !["http", "https", "socks4", "socks5"].contains(&scheme.as_str()) {
+        return Err(bad());
+    }
+    let port = |p: &str| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit());
+    let rest = if rest.contains('@') {
+        rest
+    } else {
+        match rest.split(':').collect::<Vec<_>>()[..] {
+            [h, p] if port(p) => format!("{h}:{p}"),
+            [h, p, u, pw] if port(p) => format!("{u}:{pw}@{h}:{p}"),
+            [u, pw, h, p] if port(p) => format!("{u}:{pw}@{h}:{p}"),
+            _ => return Err(bad()),
+        }
+    };
+    let host = rest.rsplit('@').next().unwrap_or("");
+    match host.rsplit_once(':') {
+        Some((h, p)) if !h.is_empty() && port(p) => Ok(format!("{scheme}://{rest}")),
+        _ => Err(bad()),
+    }
 }
 
 /// Header name and value.
@@ -823,6 +893,25 @@ mod tests {
         assert!(parse_proxy("http://user:pass@proxy.example:8080").is_ok());
         let e = parse_proxy("ftp://user:secret@host").err().unwrap();
         assert!(!e.contains("secret"));
+    }
+
+    #[test]
+    fn proxy_in_any_form() {
+        let n = |s: &str| normalize_proxy(s).unwrap();
+        assert_eq!(n("1.2.3.4:8080"), "http://1.2.3.4:8080");
+        assert_eq!(n(" socks5://h:1080/ "), "socks5://h:1080");
+        assert_eq!(n("1.2.3.4:1080:bob:pw"), "http://bob:pw@1.2.3.4:1080");
+        assert_eq!(n("bob:pw:1.2.3.4:1080"), "http://bob:pw@1.2.3.4:1080");
+        assert_eq!(n("bob:pw@h:3128"), "http://bob:pw@h:3128");
+        assert_eq!(n("SOCKS5 h 1080"), "socks5://h:1080");
+        assert_eq!(n("socks5h://h:1080"), "socks5://h:1080");
+        assert_eq!(
+            n("https://t.me/socks?server=h&port=1080&user=a&pass=b"),
+            "socks5://a:b@h:1080"
+        );
+        assert!(normalize_proxy("h").is_err());
+        assert!(normalize_proxy("ftp://h:21").is_err());
+        assert!(parse_proxy("1.2.3.4:1080:bob:pw").is_ok());
     }
 
     #[test]

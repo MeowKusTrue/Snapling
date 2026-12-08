@@ -237,7 +237,7 @@ pub struct Hooks {
     pub run_update: fn(&Path) -> Result<(), String>,
     /// Proxy of online translation, kept in Credential Manager: it may hold a password.
     pub get_proxy: fn() -> Option<String>,
-    pub set_proxy: fn(&str) -> Result<(), String>,
+    pub set_proxy: fn(&str) -> Result<String, String>,
     pub reserved: fn(&Hotkey) -> Option<&'static str>,
     pub open: fn(&Path),
     pub log: PathBuf,
@@ -661,20 +661,24 @@ impl Settings {
         };
         ui.painter().rect_filled(rect, 8.0, fill);
         if on {
-            ui::crop_corners(ui.painter(), rect);
+            let bar = egui::Rect::from_center_size(
+                egui::pos2(rect.left() + 1.5, rect.center().y),
+                vec2(3.0, 16.0),
+            );
+            ui.painter().rect_filled(bar, 1.5, ui::ACCENT);
         }
         let color = if on { p.tone_text } else { p.soft };
         let font = egui::FontId::proportional(ui::TEXT_S);
         let y = rect.center().y;
         ui.painter().text(
-            egui::pos2(rect.left() + 10.0, y),
+            egui::pos2(rect.left() + 12.0, y),
             egui::Align2::LEFT_CENTER,
             glyph,
             ui::icon_font(16.0),
-            color,
+            if on { ui::ACCENT } else { color },
         );
         ui.painter().text(
-            egui::pos2(rect.left() + 36.0, y),
+            egui::pos2(rect.left() + 38.0, y),
             egui::Align2::LEFT_CENTER,
             label,
             font,
@@ -792,17 +796,25 @@ impl Settings {
                     .show(ui, |ui| {
                         ui.set_min_size(vec2(width, body.height()));
                         ui.set_max_size(vec2(width, body.height()));
-                        ui.horizontal_top(|ui| {
-                            ui.vertical(|ui| {
-                                Frame::new().inner_margin(10).show(ui, |ui| {
-                                    ui.set_width(186.0);
-                                    self.nav(ui);
-                                });
+                        let nav_right = self.cfg.ui.nav_side == PanelSide::Right;
+                        let all = ui.max_rect();
+                        let nav_w = 224.0;
+                        let (nav, page) = if nav_right {
+                            let x = all.right() - nav_w;
+                            (all.with_min_x(x), all.with_max_x(x))
+                        } else {
+                            let x = all.left() + nav_w;
+                            (all.with_max_x(x), all.with_min_x(x))
+                        };
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(nav), |ui| {
+                            Frame::new().inner_margin(10).show(ui, |ui| {
+                                ui.set_width(nav_w - 20.0);
+                                self.nav(ui);
                             });
-                            ui.vertical(|ui| {
-                                ui.set_height(body.height());
-                                self.page(ui);
-                            });
+                        });
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(page), |ui| {
+                            ui.set_height(body.height());
+                            self.page(ui);
                         });
                     });
             });
@@ -939,7 +951,7 @@ impl Settings {
             row(
                 ui,
                 t("Панель настроек"),
-                t("С какой стороны она выезжает"),
+                t("С какой стороны экрана выезжает"),
                 |ui| {
                     let side = &mut self.cfg.ui.panel_side;
                     let items = [t("Слева"), t("Справа")];
@@ -947,6 +959,21 @@ impl Settings {
                     if let Some(i) = segmented(ui, &items, now, 30.0) {
                         *side = [PanelSide::Left, PanelSide::Right][i];
                         store.set("ui", "panel_side", ["left", "right"][i]);
+                    }
+                },
+            );
+            divider(ui);
+            row(
+                ui,
+                t("Меню разделов"),
+                t("С какой стороны панели список разделов"),
+                |ui| {
+                    let side = &mut self.cfg.ui.nav_side;
+                    let items = [t("Слева"), t("Справа")];
+                    let now = usize::from(*side == PanelSide::Right);
+                    if let Some(i) = segmented(ui, &items, now, 30.0) {
+                        *side = [PanelSide::Left, PanelSide::Right][i];
+                        store.set("ui", "nav_side", ["left", "right"][i]);
                     }
                 },
             );
@@ -1237,6 +1264,33 @@ impl Settings {
     fn capture(&mut self, ui: &mut egui::Ui) {
         let p = ui::pal(ui.ctx());
         ui::heading(ui, t("Снимки"), ui::TEXT_XL);
+        caption(ui, t("Что попадает в кадр"));
+        let (store, pr) = (&mut self.store, &mut self.cfg.privacy);
+        card(ui, |ui| {
+            let v = &mut self.cfg.capture.cursor;
+            let hint = t("Для записи видео — отдельно, во вкладке «Запись».");
+            Self::flag(ui, store, t("Курсор мыши"), hint, v, ("capture", "cursor"));
+            divider(ui);
+            let title = t("Прятать окна Snapling");
+            let hint = t(
+                "Редактор, настройки, галерея не попадут ни в чужие записи, ни в снимки самого \
+                 Snapling. Открытые окна обновятся после перезапуска.",
+            );
+            Self::flag(
+                ui,
+                store,
+                title,
+                hint,
+                &mut pr.hide_windows,
+                ("privacy", "hide_windows"),
+            );
+            divider(ui);
+            let title = t("Прятать выделение и уведомления");
+            let hint =
+                t("Рамка выделения, уведомления и панель записи не видны в Discord, OBS и Teams.");
+            let v = &mut pr.hide_from_capture;
+            Self::flag(ui, store, title, hint, v, ("privacy", "hide_from_capture"));
+        });
         caption(ui, t("Папка для сохранения"));
         self.folder_card(ui);
         let store = &mut self.store;
@@ -2628,19 +2682,25 @@ impl Settings {
                 TextEdit::singleline(&mut self.proxy)
                     .font(ui::mono(ui::TEXT_S))
                     .password(true)
-                    .hint_text("socks5://127.0.0.1:1080")
+                    .hint_text("127.0.0.1:1080 · socks5://… · host:port:user:pass")
                     .desired_width(f32::INFINITY)
                     .margin(Margin::symmetric(12, 9)),
             );
             if r.lost_focus() {
-                self.store.error = (self.hooks.set_proxy)(self.proxy.trim())
-                    .err()
-                    .unwrap_or_default();
+                match (self.hooks.set_proxy)(self.proxy.trim()) {
+                    Ok(url) => {
+                        self.proxy = url;
+                        self.store.error.clear();
+                    }
+                    Err(e) => self.store.error = e,
+                }
             }
             ui.label(
                 RichText::new(t(
-                    "Для онлайн-перевода и скачивания языков и моделей: http, https, socks4, \
-                     socks5, можно с логином. Хранится там же, где ключ. Пусто — без прокси.",
+                    "Для онлайн-перевода и скачивания языков и моделей. Вставь как есть: \
+                     host:port, с логином через @ или двоеточия, ссылку t.me/socks — приведу \
+                     к нужному виду сам. Без схемы — http. Хранится там же, где ключ. Пусто — \
+                     без прокси.",
                 ))
                 .size(ui::TEXT_S)
                 .color(p.muted),
@@ -2674,7 +2734,6 @@ impl Settings {
             });
         let store = &mut self.store;
         card(ui, |ui| {
-            let v = &mut self.cfg.privacy.hide_from_capture;
             row(
                 ui,
                 t("Хранить записи галереи"),
@@ -2698,12 +2757,6 @@ impl Settings {
                 let v = &mut self.cfg.history.delete_files;
                 Self::flag(ui, store, title, hint, v, ("history", "delete_files"));
             }
-            divider(ui);
-            let title = t("Скрывать окна Snapling на снимках и записи");
-            let hint = t(
-                "Выделение, редактор, настройки и другие окна не попадут в Discord, OBS, Teams и записи. Окна, уже открытые, обновятся после перезапуска.",
-            );
-            Self::flag(ui, store, title, hint, v, ("privacy", "hide_from_capture"));
             divider(ui);
             let (list_hook, pick) = (self.hooks.window_apps, &mut self.window_apps);
             let apps = &mut self.cfg.privacy.hide_apps;

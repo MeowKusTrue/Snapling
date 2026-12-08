@@ -716,10 +716,12 @@ pub fn settings_hooks() -> crate::settings::Hooks {
         run_update,
         get_proxy: || unix::secret_get(PROXY),
         set_proxy: |url| {
-            if !url.is_empty() {
-                snapling_translate::parse_proxy(url)?;
-            }
-            unix::secret_set(PROXY, url)
+            let url = if url.is_empty() {
+                String::new()
+            } else {
+                snapling_translate::normalize_proxy(url)?
+            };
+            unix::secret_set(PROXY, &url).map(|()| url)
         },
         reserved: |_| None,
         open: unix::open,

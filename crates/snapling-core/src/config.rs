@@ -79,6 +79,8 @@ toast = true
 toast_corner = "bottom-right"
 # Монитор уведомления: -1 — где курсор, 0 — основной, иначе номер из \.\DISPLAYn.
 toast_monitor = -1
+# Курсор мыши на снимке.
+cursor = false
 
 [blur]
 # Размытие кистью при запуске: false — кубики, true — гаусс. Сила 0, 1 или 2.
@@ -212,6 +214,8 @@ select = "off"
 [privacy]
 # Прятать выделение от демонстрации экрана и записи (Discord, OBS, Teams). Windows 10 2004+.
 hide_from_capture = true
+# Прятать окна Snapling (редактор, настройки, галерея) — тогда их не заскринить и самим Snapling.
+hide_windows = false
 # Окна этих программ закрываются на скриншотах и записи, например ["KeePassXC.exe"].
 hide_apps = []
 
@@ -242,6 +246,8 @@ theme = "system"
 tray_icon = "auto"
 # С какой стороны выезжают настройки: "right" или "left".
 panel_side = "right"
+# С какой стороны панели меню разделов: "left" или "right".
+nav_side = "left"
 # Ширина панели настроек, край панели можно тянуть мышью.
 panel_width = 960
 # Экран приветствия уже показан.
@@ -671,6 +677,7 @@ pub struct Ui {
     pub theme: Theme,
     pub tray_icon: TrayIcon,
     pub panel_side: PanelSide,
+    pub nav_side: PanelSide,
     pub panel_width: u32,
     pub welcomed: bool,
     /// Asks GitHub for a new version at start and offers to install it. Off: nothing leaves the
@@ -687,6 +694,7 @@ impl Default for Ui {
             theme: Theme::default(),
             tray_icon: TrayIcon::default(),
             panel_side: PanelSide::default(),
+            nav_side: PanelSide::Left,
             panel_width: 960,
             welcomed: false,
             check_updates: false,
@@ -728,6 +736,7 @@ pub struct Capture {
     pub toast: bool,
     pub toast_corner: Corner,
     pub toast_monitor: i32,
+    pub cursor: bool,
 }
 
 impl Default for Capture {
@@ -744,6 +753,7 @@ impl Default for Capture {
             toast: true,
             toast_corner: Corner::BottomRight,
             toast_monitor: -1,
+            cursor: false,
         }
     }
 }
@@ -822,6 +832,7 @@ impl Default for SoundCfg {
 #[serde(default, deny_unknown_fields)]
 pub struct Privacy {
     pub hide_from_capture: bool,
+    pub hide_windows: bool,
     pub hide_apps: Vec<String>,
 }
 
@@ -829,6 +840,7 @@ impl Default for Privacy {
     fn default() -> Self {
         Self {
             hide_from_capture: true,
+            hide_windows: false,
             hide_apps: Vec::new(),
         }
     }

@@ -278,7 +278,7 @@ pub fn init(cc: &eframe::CreationContext<'_>) {
             && let RawWindowHandle::Win32(w) = h.as_raw()
         {
             snapling_win::style_window(w.hwnd.get());
-            if cfg.privacy.hide_from_capture {
+            if cfg.privacy.hide_windows {
                 snapling_win::exclude_from_capture(w.hwnd.get());
             }
         }

@@ -160,6 +160,7 @@ thread_local! {
     static DELAY: Cell<u32> = const { Cell::new(3) };
     /// `[ocr] panel`.
     static OCR_PANEL: Cell<bool> = const { Cell::new(true) };
+    static SHOT_CURSOR: Cell<bool> = const { Cell::new(false) };
     /// What the last warning listed: the same problems are not shown again on every reload.
     static REPORTED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
@@ -894,10 +895,10 @@ pub fn settings_hooks() -> crate::settings::Hooks {
         set_proxy: |url| {
             if url.is_empty() {
                 snapling_win::secret::delete(DEEPL_PROXY);
-                return Ok(());
+                return Ok(String::new());
             }
-            snapling_translate::parse_proxy(url)?;
-            snapling_win::secret::set(DEEPL_PROXY, url)
+            let url = snapling_translate::normalize_proxy(url)?;
+            snapling_win::secret::set(DEEPL_PROXY, &url).map(|()| url)
         },
         reserved: hotkey::reserved_on_windows,
         open: open_path,
@@ -1002,7 +1003,7 @@ fn capture_failed(e: String) {
 }
 
 fn grab_screen() -> Result<snapling_win::Image, String> {
-    let mut img = snapling_win::capture_virtual_screen()?;
+    let mut img = snapling_win::capture_virtual_screen(SHOT_CURSOR.get())?;
     let tonemap = RECORD.get().hdr_tonemap;
     let game = snapling_win::fullscreen_game();
     if tonemap && let Err(e) = snapling_win::dup::overlay_hdr_monitors(&mut img, game) {
@@ -1872,6 +1873,7 @@ fn apply_config(cfg: &Config) {
     apply_ocr(&cfg.ocr.language);
     OCR_PADDLE.set(cfg.ocr.engine == Engine::Paddle);
     OCR_PANEL.set(cfg.ocr.panel);
+    SHOT_CURSOR.set(cfg.capture.cursor);
     let hide = cfg.privacy.hide_from_capture;
     match snapling_win::overlay::set_hidden_from_capture(hide) {
         Ok(()) => info!("overlay hidden from capture: {hide}"),

@@ -1083,7 +1083,7 @@ pub(crate) fn lparam_point(
 
 /// All monitors as one image (virtual screen), GDI BitBlt. GDI gives black frames for
 /// exclusive-fullscreen games: `dup::overlay_foreground_monitor` covers those.
-pub fn capture_virtual_screen() -> Result<Image, String> {
+pub fn capture_virtual_screen(cursor: bool) -> Result<Image, String> {
     let (x, y, w, h) = unsafe {
         (
             GetSystemMetrics(SM_XVIRTUALSCREEN),
@@ -1095,7 +1095,7 @@ pub fn capture_virtual_screen() -> Result<Image, String> {
     if w <= 0 || h <= 0 {
         return Err(t("пустой виртуальный экран").into());
     }
-    let bgra = grab(x, y, w, h, false)?;
+    let bgra = grab(x, y, w, h, cursor)?;
     Ok(Image {
         x,
         y,
@@ -1467,7 +1467,7 @@ mod live {
     fn capture_timing() {
         for _ in 0..5 {
             let t = std::time::Instant::now();
-            let img = super::capture_virtual_screen().unwrap();
+            let img = super::capture_virtual_screen(false).unwrap();
             println!(
                 "{}x{} {} ms",
                 img.width,

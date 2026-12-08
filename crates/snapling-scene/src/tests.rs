@@ -280,6 +280,13 @@ fn toast_draws_a_shot_and_finds_its_buttons() {
 }
 
 #[test]
+fn video_toast_buttons_fit_the_toast() {
+    let buttons = toast_buttons(1.0, true, true);
+    let last = buttons.last().unwrap().0;
+    assert!(last.right() <= toast_size(1.0).0 as i32 - 12);
+}
+
+#[test]
 fn paint_region_copies_inside_the_outline_only() {
     let (w, h) = (20u32, 20u32);
     let src = vec![200u8; (w * h * 4) as usize];

@@ -1,6 +1,7 @@
 pub mod annotate;
 pub mod color;
 pub mod config;
+pub mod cut;
 pub mod export;
 pub mod fmp4;
 pub mod fonts;

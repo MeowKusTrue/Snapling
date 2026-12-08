@@ -535,6 +535,7 @@ fn notify(
         Box::new(move |action, img| match action {
             ToastAction::Compress => export_video(path(), false),
             ToastAction::Gif => export_video(path(), true),
+            ToastAction::Cut => cut_video(path()),
             ToastAction::Editor => open_editor(img, app),
             ToastAction::Text => recognize(img),
             ToastAction::Folder => match path() {
@@ -1149,6 +1150,7 @@ fn notify_replay(title: &str, sub: &str, file: Option<PathBuf>) {
         Box::new(move |action, _| match action {
             ToastAction::Compress => export_video(file.clone(), false),
             ToastAction::Gif => export_video(file.clone(), true),
+            ToastAction::Cut => cut_video(file.clone()),
             ToastAction::Folder => match &file {
                 Some(p) => select_in_explorer(p),
                 None => open_shots_folder(),
@@ -1221,6 +1223,33 @@ fn toggle_replay(cfg: &mut Config) {
             }
         }
         Err(e) => warn!("config: {e}"),
+    }
+}
+
+/// «Trim» of a toast: the cut window in a process of its own.
+fn cut_video(src: Option<PathBuf>) {
+    let Some(src) = src else {
+        return snapling_win::warn(t("Файл ещё не сохранён."));
+    };
+    if is_recording() {
+        play(Sound::Error);
+        let sub = src.to_string_lossy().to_string();
+        return notify_replay(t("Сначала остановите запись"), &sub, Some(src));
+    }
+    let started = std::env::current_exe().and_then(|exe| {
+        std::process::Command::new(exe)
+            .arg("--cut")
+            .arg(&src)
+            .spawn()
+    });
+    if let Err(e) = started {
+        error!("cut: {e}");
+        play(Sound::Error);
+        snapling_win::warn(&tf(
+            "Не удалось открыть окно обрезки.
+{e}",
+            &[("e", &e)],
+        ));
     }
 }
 

@@ -16,10 +16,14 @@ use windows::Win32::Media::MediaFoundation::{
     MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MFCreateAttributes, MFCreateMediaType,
     MFCreateSourceReaderFromURL, MFMediaType_Audio, MFMediaType_Video, MFVideoFormat_RGB32,
 };
+use windows::Win32::System::Com::StructuredStorage::{
+    PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
+};
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
 };
-use windows::core::HSTRING;
+use windows::Win32::System::Variant::VT_I8;
+use windows::core::{GUID, HSTRING};
 
 /// What `compress` answers when the size asked for cannot hold the video.
 pub const TOO_LONG: &str = "too long";
@@ -32,7 +36,7 @@ enum Item {
         at: i64,
         span: i64,
     },
-    Sound(Vec<f32>),
+    Sound(Vec<f32>, i64),
 }
 
 struct Source {
@@ -46,6 +50,8 @@ struct Source {
     stride: i32,
     /// Streams that have not ended yet.
     live: u32,
+    /// The sound ended before the last `seek` was followed by more.
+    audio_eof: bool,
 }
 
 fn err(e: windows::core::Error) -> String {
@@ -129,6 +135,7 @@ impl Source {
                 seconds,
                 stride,
                 live: 1 + u32::from(audio.is_some()),
+                audio_eof: false,
             })
         }
     }
@@ -153,6 +160,7 @@ impl Source {
             }
             if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                 self.live -= 1;
+                self.audio_eof |= Some(idx) == self.audio;
                 let _ = unsafe { self.reader.SetStreamSelection(idx, false) };
                 continue;
             }
@@ -186,6 +194,7 @@ impl Source {
                             .iter()
                             .map(|b| f32::from(i16::from_le_bytes(*b)) / 32767.0)
                             .collect(),
+                        at,
                     ))
                 } else {
                     buffer.Unlock().map_err(err)?;
@@ -196,6 +205,34 @@ impl Source {
             }
         }
         Ok(None)
+    }
+
+    /// Jumps to `seconds`; the reader delivers from the key frame before it.
+    fn seek(&mut self, seconds: f64) -> Result<(), String> {
+        let at = std::mem::ManuallyDrop::new(PROPVARIANT {
+            Anonymous: PROPVARIANT_0 {
+                Anonymous: std::mem::ManuallyDrop::new(PROPVARIANT_0_0 {
+                    vt: VT_I8,
+                    wReserved1: 0,
+                    wReserved2: 0,
+                    wReserved3: 0,
+                    Anonymous: PROPVARIANT_0_0_0 {
+                        hVal: (seconds * 1e7) as i64,
+                    },
+                }),
+            },
+        });
+        unsafe {
+            self.reader
+                .SetCurrentPosition(&GUID::zeroed(), &*at)
+                .map_err(err)?;
+            self.live = 1 + u32::from(self.audio.is_some());
+            self.audio_eof = false;
+            for i in [Some(self.video), self.audio].into_iter().flatten() {
+                self.reader.SetStreamSelection(i, true).map_err(err)?;
+            }
+        }
+        Ok(())
     }
 
     /// Asks the reader itself to scale the video to `w`×`h`; before the first read only.
@@ -294,7 +331,7 @@ fn encode(src: &Path, dst: &Path, share_mb: u32) -> Result<(), String> {
                 let (px, w) = fit(bgra, w, h, (plan.width, plan.height));
                 mp4.push(&px, w, nanos(at), nanos(span)).map_err(err)?;
             }
-            Item::Sound(f) => mp4.push_sound(&f).map_err(err)?,
+            Item::Sound(f, _) => mp4.push_sound(&f).map_err(err)?,
         }
     }
     mp4.finish().map_err(err)
@@ -346,7 +383,11 @@ fn gif(src: &Path, dst: &Path, share_mb: u32) -> Result<Option<u32>, String> {
 /// `.name.part` next to `dst`: what is written until it is whole.
 fn part_of(dst: &Path) -> PathBuf {
     let name = dst.file_name().map(|n| n.to_string_lossy().to_string());
-    dst.with_file_name(format!(".{}.part", name.unwrap_or_default()))
+    dst.with_file_name(format!(
+        ".{}.{}.part",
+        name.unwrap_or_default(),
+        std::process::id()
+    ))
 }
 
 /// Runs `job` on a low-priority thread into `.part` and renames it to `dst` when whole; gives
@@ -377,6 +418,200 @@ pub fn compress(src: &Path, dst: &Path, share_mb: u32) -> Result<u64, String> {
 /// returns its size and the seconds it was cut at. Blocking.
 pub fn to_gif(src: &Path, dst: &Path, share_mb: u32) -> Result<(u64, Option<u32>), String> {
     run(dst, |p| gif(src, p, share_mb))
+}
+
+/// `src` without the gaps between `ranges` (seconds, sorted), `speed` times faster, into `dst`;
+/// sound stays only at speed 1. `progress` gets 0..1. Returns the size in bytes. Blocking.
+pub fn cut(
+    src: &Path,
+    dst: &Path,
+    ranges: &[(f64, f64)],
+    speed: f64,
+    progress: impl Fn(f32),
+) -> Result<u64, String> {
+    run(dst, |p| trim(src, p, ranges, speed, progress)).map(|r| r.0)
+}
+
+fn trim(
+    src: &Path,
+    dst: &Path,
+    ranges: &[(f64, f64)],
+    speed: f64,
+    progress: impl Fn(f32),
+) -> Result<(), String> {
+    let speed = speed.max(0.1);
+    let mut s = Source::open(src, speed == 1.0)?;
+    let seconds = s.seconds.ok_or("unknown duration")?;
+    let total = ranges.iter().map(|r| r.1 - r.0).sum::<f64>() * 1e7;
+    if total <= 0.0 {
+        return Err("nothing to keep".into());
+    }
+    let len = std::fs::metadata(src).map_err(|e| e.to_string())?.len();
+    let bitrate = (len as f64 * 8.0 / seconds.max(1.0)).clamp(2e6, 80e6) as u32;
+    let to = (s.width & !1, s.height & !1);
+    let mut mp4 = Mp4::new(Mp4Cfg {
+        dest: Dest::File(dst),
+        width: to.0,
+        height: to.1,
+        fps: s.fps,
+        quality: 1,
+        sound: s.audio.is_some(),
+        gpu: None,
+        gop: 0,
+        bitrate,
+    })
+    .map_err(err)?;
+    let scaled = |t: i64| (t as f64 / speed) as i64;
+    let per_100ns = f64::from(crate::audio::RATE) / 1e7;
+    let channels = crate::audio::CHANNELS as usize;
+    let gap = 10_000_000 / i64::from(s.fps.max(1));
+    let mut base = 0i64;
+    let (mut written, mut last_out) = (0u64, None::<i64>);
+    for &(a, b) in ranges {
+        s.seek(a)?;
+        let (from, end) = ((a * 1e7) as i64, (b * 1e7) as i64);
+        let (mut video_done, mut sound_done) = (false, s.audio.is_none());
+        while !(video_done && (sound_done || s.audio_eof)) {
+            let Some(item) = s.next()? else { break };
+            match item {
+                Item::Video {
+                    bgra,
+                    w,
+                    h,
+                    at,
+                    span,
+                } => {
+                    if at >= end {
+                        video_done = true;
+                    } else if at >= from {
+                        let out = scaled(base + at - from);
+                        if speed > 1.0 && last_out.is_some_and(|l| out - l < gap * 9 / 10) {
+                            continue;
+                        }
+                        last_out = Some(out);
+                        let (px, w) = fit(bgra, w, h, to);
+                        let span = if speed > 1.0 {
+                            scaled(span).max(gap)
+                        } else {
+                            scaled(span)
+                        };
+                        mp4.push(&px, w, nanos(out), nanos(span)).map_err(err)?;
+                        progress(((base + at - from) as f64 / total).min(1.0) as f32);
+                    }
+                }
+                Item::Sound(f, at) => {
+                    if at >= end {
+                        sound_done = true;
+                        continue;
+                    }
+                    let frames = f.len() / channels;
+                    let mut first = (((from - at).max(0) as f64 * per_100ns) as usize).min(frames);
+                    let last = (((end - at) as f64 * per_100ns) as usize).min(frames);
+                    if first < last {
+                        let want = ((base + at.max(from) - from) as f64 * per_100ns) as u64;
+                        if want > written {
+                            let quiet = vec![0.0; (want - written) as usize * channels];
+                            mp4.push_sound(&quiet).map_err(err)?;
+                            written = want;
+                        } else {
+                            first = (first + (written - want) as usize).min(last);
+                        }
+                        if first < last {
+                            mp4.push_sound(&f[first * channels..last * channels])
+                                .map_err(err)?;
+                            written += (last - first) as u64;
+                        }
+                    }
+                }
+            }
+        }
+        if s.audio.is_some() {
+            let want = ((base + end - from) as f64 * per_100ns) as u64;
+            if want > written {
+                let quiet = vec![0.0; (want - written) as usize * channels];
+                mp4.push_sound(&quiet).map_err(err)?;
+                written = want;
+            }
+        }
+        base += end - from;
+    }
+    mp4.finish().map_err(err)
+}
+
+/// Length of `src` in seconds.
+pub fn duration(src: &Path) -> Result<f64, String> {
+    start_media()?;
+    let _media = MediaGuard;
+    Source::open(src, false)?
+        .seconds
+        .ok_or_else(|| "unknown duration".into())
+}
+
+/// A reader kept open for pictures of one video: forward steps read on, anything else seeks.
+pub struct Preview {
+    s: Source,
+    held: Option<(i64, i64, u32, u32, Vec<u8>)>,
+    _media: MediaGuard,
+}
+
+impl Preview {
+    /// Pictures at most `max_w` wide.
+    pub fn open(src: &Path, max_w: u32) -> Result<Self, String> {
+        start_media()?;
+        let media = MediaGuard;
+        let mut s = Source::open(src, false)?;
+        let w = max_w.clamp(2, s.width.max(2)) & !1;
+        s.scale_to(
+            w,
+            ((u64::from(s.height) * u64::from(w) / u64::from(s.width.max(1))) as u32 & !1).max(2),
+        );
+        Ok(Self {
+            s,
+            held: None,
+            _media: media,
+        })
+    }
+
+    /// The frame shown at `seconds` as RGBA.
+    pub fn frame(&mut self, seconds: f64) -> Result<(u32, u32, Vec<u8>), String> {
+        let want = (seconds * 1e7) as i64;
+        let held = self.held.as_ref().map(|h| (h.0, h.1));
+        let hit = held.is_some_and(|(a, b)| want >= a && want < b);
+        if !hit {
+            if !held.is_some_and(|(_, b)| want >= b && want - b < 20_000_000) {
+                self.s.seek(seconds)?;
+                self.held = None;
+            }
+            let mut last = None;
+            while let Some(item) = self.s.next()? {
+                if let Item::Video {
+                    bgra,
+                    w,
+                    h,
+                    at,
+                    span,
+                } = item
+                {
+                    last = Some((at, at + span, w, h, bgra));
+                    if at + span > want {
+                        break;
+                    }
+                }
+            }
+            self.held = last.or(self.held.take());
+        }
+        let (_, _, w, h, bgra) = self.held.as_ref().ok_or("no frame")?;
+        let mut px = bgra.clone();
+        for p in px.as_chunks_mut::<4>().0 {
+            p.swap(0, 2);
+        }
+        Ok((*w, *h, px))
+    }
+}
+
+/// The frame shown at `seconds`, at most `max_w` wide, as RGBA.
+pub fn frame_at(src: &Path, seconds: f64, max_w: u32) -> Result<(u32, u32, Vec<u8>), String> {
+    Preview::open(src, max_w)?.frame(seconds)
 }
 
 /// Length of a fragmented MP4 without a duration in its header: the video of every moof added
@@ -436,5 +671,30 @@ mod live {
         let t0 = Instant::now();
         let gif = to_gif(src, &dir.join("snapling-export.gif"), 10).unwrap();
         println!("gif: {gif:?} bytes in {} ms", t0.elapsed().as_millis());
+    }
+
+    /// `SNAP_EXPORT_IN=<mp4> cargo test --release -p snapling-win cut_live -- --ignored
+    /// --nocapture`: seconds 1-4 and 8-12 at speed 1 and 2 into the temp folder.
+    #[test]
+    #[ignore]
+    fn cut_live() {
+        let src = std::env::var("SNAP_EXPORT_IN").expect("SNAP_EXPORT_IN=<mp4>");
+        let dir = std::env::temp_dir();
+        for speed in [1.0, 2.0] {
+            let t0 = Instant::now();
+            let dst = dir.join(format!("snapling-cut-{speed}.mp4"));
+            let bytes = cut(
+                Path::new(&src),
+                &dst,
+                &[(1.0, 4.0), (8.0, 12.0)],
+                speed,
+                |_| {},
+            )
+            .unwrap();
+            println!(
+                "cut x{speed}: {bytes} bytes in {} ms",
+                t0.elapsed().as_millis()
+            );
+        }
     }
 }

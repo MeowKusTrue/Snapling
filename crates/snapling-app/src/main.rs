@@ -4,6 +4,8 @@
 mod app_unix;
 #[cfg(windows)]
 mod app_win;
+#[cfg(windows)]
+mod cut_ui;
 mod editor;
 mod history_ui;
 mod icon;
@@ -117,6 +119,7 @@ Usage: snapling [OPTION] [FILE]
       --folder           Open the screenshots folder (Linux/macOS)
       --welcome          Open the welcome screen
       --edit FILE        Edit an image
+      --cut FILE         Trim a recorded MP4 (Windows)
       --text FILE        Open recognized text
       --translate FILE   Open the translation window
       --pin FILE         Pin an image
@@ -136,7 +139,7 @@ fn validate_args(args: &[std::ffi::OsString]) -> Result<(), String> {
     let file_arg = matches!(
         flag,
         "--edit" | "--translate" | "--pin" | "--text" | "--qr-result"
-    );
+    ) || (cfg!(windows) && flag == "--cut");
     let window = matches!(flag, "--settings" | "--welcome" | "--gallery") || flag == "--update";
     let window = window || flag == "--print-paths";
     #[cfg(not(windows))]
@@ -212,6 +215,10 @@ fn main() {
     ui::apply_language(&cfg.map_or("auto".to_string(), |c| c.ui.language));
     if args.len() == 3 && args[1] == "--edit" {
         return editor::run(std::path::Path::new(&args[2]), hooks());
+    }
+    #[cfg(windows)]
+    if args.len() == 3 && args[1] == "--cut" {
+        return cut_ui::run(std::path::Path::new(&args[2]));
     }
     if args.len() == 3 && args[1] == "--qr-result" {
         let hooks = text_hooks();

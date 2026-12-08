@@ -12,6 +12,8 @@ pub enum ToastAction {
     Compress,
     /// Video only: a GIF of the first seconds.
     Gif,
+    /// Video only: the window that cuts pieces out.
+    Cut,
 }
 
 pub struct Toast<'a> {
@@ -27,13 +29,14 @@ pub struct Toast<'a> {
     pub video: bool,
 }
 
-const VIDEO_BUTTONS: [(ToastAction, &str); 4] = [
+const VIDEO_BUTTONS: [(ToastAction, &str); 5] = [
     (ToastAction::Compress, n("Сжать")),
     (ToastAction::Gif, n("GIF")),
+    (ToastAction::Cut, n("Обрезать")),
     (ToastAction::Folder, n("Показать")),
     (ToastAction::CopyPath, n("Путь")),
 ];
-pub(crate) const TOAST: (f32, f32) = (430.0, 96.0);
+pub(crate) const TOAST: (f32, f32) = (490.0, 96.0);
 pub(crate) const TOAST_THUMB: (f32, f32) = (116.0, 76.0);
 const TOAST_BUTTONS: [(ToastAction, &str); 3] = [
     (ToastAction::Editor, n("Редактор")),

@@ -14,6 +14,7 @@ use snapling_win::overlay::Outcome;
 use snapling_win::rec_ui::Ask;
 use snapling_win::record::Recording;
 use snapling_win::replay::{Replay, Results};
+use snapling_win::replay_ui::BadgeAsk;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -1236,7 +1237,10 @@ fn save_replay() -> Option<PathBuf> {
             })
     });
     match started {
-        Some(Some(_)) => play(Sound::Capture),
+        Some(Some(_)) => {
+            play(Sound::Capture);
+            snapling_win::replay_ui::saved();
+        }
         Some(None) => {}
         None => play(Sound::Error),
     }
@@ -1283,8 +1287,19 @@ fn notify_replay(title: &str, sub: &str, file: Option<PathBuf>) {
     );
 }
 
-/// Starts, restarts or stops the replay to match the config.
+/// Starts, restarts or stops the replay to match the config, and its badge.
 fn apply_replay(cfg: &Config) {
+    restart_replay(cfg);
+    let on = replay_running() && cfg.replay.badge;
+    if on {
+        let keys = cfg.hotkeys.save_replay.trim();
+        snapling_win::replay_ui::show(cfg.replay.seconds, keys, cfg.replay.badge_pos);
+    } else {
+        snapling_win::replay_ui::hide();
+    }
+}
+
+fn restart_replay(cfg: &Config) {
     let mut r = cfg.record;
     if GAME_ON.get() {
         r.monitor = GAME_MON.get();
@@ -1308,7 +1323,11 @@ fn apply_replay(cfg: &Config) {
             cfg.audio.output.clone(),
             cfg.audio.input.clone(),
         ),
-        cfg.replay,
+        ReplayCfg {
+            badge: false,
+            badge_pos: None,
+            ..cfg.replay
+        },
         !cfg.privacy.hide_apps.is_empty(),
     ));
     if REPLAY_KEY.with_borrow(|k| *k == key) {
@@ -1316,6 +1335,7 @@ fn apply_replay(cfg: &Config) {
     }
     REPLAY_KEY.set(key.clone());
     let was_on = replay_running();
+    snapling_win::replay_ui::hide();
     if let Some(old) = REPLAY.with(|x| x.borrow_mut().take()) {
         std::thread::spawn(move || old.stop());
     }
@@ -1637,6 +1657,7 @@ fn poll_replay() {
         if let Some(run) = REPLAY.with(|r| r.borrow_mut().take()) {
             std::thread::spawn(move || run.stop());
         }
+        snapling_win::replay_ui::hide();
         play(Sound::Error);
         notify_replay(t("Повтор остановлен"), &e, None);
     }
@@ -2153,6 +2174,9 @@ pub fn run() {
     if let Err(e) = snapling_win::rec_ui::init() {
         error!("recording init: {e}");
     }
+    if let Err(e) = snapling_win::replay_ui::init() {
+        error!("replay badge init: {e}");
+    }
     apply_config(&cfg);
     let _ = std::fs::remove_dir_all(models_dir().join("update"));
     let now = history::time_string(snapling_win::local_stamp());
@@ -2288,6 +2312,19 @@ pub fn run() {
                     menu_light(&cfg),
                 );
             }
+        }
+        match snapling_win::replay_ui::asked() {
+            Some(BadgeAsk::Save) => {
+                save_replay();
+            }
+            Some(BadgeAsk::Moved(x, y)) => {
+                let at = vec![i64::from(x), i64::from(y)];
+                if let Err(e) = Config::update(&crate::ui::config_path(), "replay", "badge_pos", at)
+                {
+                    warn!("config: {e}");
+                }
+            }
+            None => {}
         }
         if let Some(ask) = snapling_win::rec_ui::asked() {
             RECORDING.with(|r| {

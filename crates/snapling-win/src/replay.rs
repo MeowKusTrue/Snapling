@@ -426,6 +426,7 @@ mod live {
             max_mb: 512,
             mic: false,
             auto_games: false,
+            ..ReplayCfg::default()
         };
         let results = Results::default();
         let path = std::env::temp_dir().join("snapling-replay-bench.mp4");
@@ -480,6 +481,7 @@ mod live {
             max_mb: 512,
             mic: false,
             auto_games: false,
+            ..ReplayCfg::default()
         };
         let results = Results::default();
         let a = std::env::temp_dir().join("snapling-both-replay.mp4");

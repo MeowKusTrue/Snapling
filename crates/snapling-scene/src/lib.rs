@@ -2,6 +2,7 @@
 //! The platform window blits the frozen frame (dimmed outside, original inside the
 //! selection) into a BGRA buffer, then calls [`draw`]. Colors are written as BGRA.
 
+mod badge;
 mod dialog;
 mod draw;
 mod glass;
@@ -22,6 +23,7 @@ mod preview;
 #[cfg(test)]
 mod tests;
 
+pub use badge::*;
 pub use dialog::*;
 pub use draw::*;
 pub use glass::*;

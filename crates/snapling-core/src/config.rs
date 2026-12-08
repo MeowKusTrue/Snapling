@@ -176,6 +176,9 @@ max_mb = 512
 mic = false
 # Включать повтор само, пока в фокусе полноэкранная игра (через минуту после выхода выключится).
 auto_games = false
+# Значок поверх экрана, пока пишется повтор: точка, при наведении — кнопка «Сохранить».
+# Не попадает в запись и скриншоты. Перетаскивается мышью, место запоминается.
+badge = true
 
 [app_audio]
 # Имя программы для app_audio = "only" или "except", например "chrome.exe".
@@ -546,6 +549,9 @@ pub struct ReplayCfg {
     pub max_mb: u32,
     pub mic: bool,
     pub auto_games: bool,
+    pub badge: bool,
+    /// Where the badge was dropped, desktop pixels; none: top right of the primary monitor.
+    pub badge_pos: Option<[i32; 2]>,
 }
 
 impl Default for ReplayCfg {
@@ -557,6 +563,8 @@ impl Default for ReplayCfg {
             max_mb: 512,
             mic: false,
             auto_games: false,
+            badge: true,
+            badge_pos: None,
         }
     }
 }

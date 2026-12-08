@@ -698,10 +698,7 @@ impl Settings {
 
     fn nav(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing.y = 2.0;
-        if ui::ghost_icon(ui, icon::X, 34.0, t("Закрыть")).clicked() {
-            self.close_panel();
-        }
-        ui.add_space(6.0);
+        ui.add_space(40.0);
         let muted = ui::pal(ui.ctx()).muted;
         for (i, (tab, glyph, label)) in TABS.into_iter().enumerate() {
             if let Some((_, group)) = NAV_GROUPS.iter().find(|g| g.0 == i) {
@@ -816,6 +813,22 @@ impl Settings {
                             ui.set_height(body.height());
                             self.page(ui);
                         });
+                        let side = 34.0;
+                        let cx = if left {
+                            all.left() + 10.0
+                        } else {
+                            all.right() - 10.0 - side
+                        };
+                        let spot = egui::Rect::from_min_size(
+                            egui::pos2(cx, all.top() + 10.0),
+                            vec2(side, side),
+                        );
+                        let close = ui.scope_builder(egui::UiBuilder::new().max_rect(spot), |ui| {
+                            ui::ghost_icon(ui, icon::X, side, t("Закрыть")).clicked()
+                        });
+                        if close.inner {
+                            self.close_panel();
+                        }
                     });
             });
         if time >= 1.0 {
@@ -2226,6 +2239,17 @@ impl Settings {
                         ),
                         &mut rep.auto_games,
                         ("replay", "auto_games"),
+                    );
+                    divider(ui);
+                    Self::flag(
+                        ui,
+                        store,
+                        t("Значок поверх экрана"),
+                        t(
+                            "Точка, пока пишется повтор. Наведи — появится «Сохранить». Тащи мышью куда удобно. В запись и скриншоты не попадает.",
+                        ),
+                        &mut rep.badge,
+                        ("replay", "badge"),
                     );
                 }
                 if rep.enabled || (cfg!(windows) && rep.auto_games) {

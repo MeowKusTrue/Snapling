@@ -69,6 +69,7 @@ pub mod pin;
 pub mod rec_ui;
 pub mod record;
 pub mod replay;
+pub mod replay_ui;
 pub mod secret;
 pub mod spelling;
 mod studio_log;

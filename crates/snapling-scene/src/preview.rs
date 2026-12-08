@@ -245,3 +245,36 @@ fn render_mockup_scene() {
         println!("{}", path.display());
     }
 }
+
+#[test]
+#[ignore]
+fn render_replay_badge() {
+    let dir = std::path::PathBuf::from(std::env::var("SNAP_PREVIEW").expect("SNAP_PREVIEW"));
+    let b = Badge {
+        length: "60 с",
+        time: "0:43 / 1:00",
+        fill: 0.72,
+        title: "Повтор",
+        save: "Сохранить",
+        keys: "Ctrl+Alt+F10",
+        saved: false,
+        over_save: true,
+    };
+    for (name, full) in [("badge_dot", false), ("badge_full", true)] {
+        let size = if full { BADGE_FULL } else { BADGE_DOT };
+        let (w, h) = ((size.0 * 2.0) as u32, (size.1 * 2.0) as u32);
+        let mut pm = tiny_skia::Pixmap::new(w, h).unwrap();
+        pm.fill(tiny_skia::Color::from_rgba8(40, 60, 90, 255));
+        draw_badge(&mut pm.as_mut(), &b, full, 2.0);
+        snapling_core::storage::save_bgra(
+            pm.data(),
+            w,
+            h,
+            &dir,
+            std::path::Path::new(name),
+            snapling_core::config::Format::Png,
+            90,
+        )
+        .unwrap();
+    }
+}

@@ -314,7 +314,11 @@ fn init_log() {
     crate::crash::watch_exceptions();
     std::panic::set_hook(Box::new(|p| {
         let thread = std::thread::current();
-        error!("panic in thread {}: {p}", thread.name().unwrap_or("?"));
+        let trace = std::backtrace::Backtrace::force_capture();
+        error!(
+            "panic in thread {}: {p}\n{trace}",
+            thread.name().unwrap_or("?")
+        );
     }));
 }
 
@@ -1112,6 +1116,7 @@ fn capture_region(auto: Option<Outcome>) {
             width: img.width as i32,
             height: img.height as i32,
         }));
+        info!("selection {outcome:?} {}x{}", img.width, img.height);
         match outcome {
             Outcome::Copy => deliver(img, Instant::now(), app, "region", true),
             Outcome::Save => {
@@ -1844,6 +1849,7 @@ fn finish_jobs() {
 }
 
 fn run_action(a: Action) {
+    info!("action {a:?}");
     match a {
         Action::Record => {
             let running =

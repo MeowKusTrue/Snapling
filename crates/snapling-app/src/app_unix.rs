@@ -45,7 +45,11 @@ fn init_log() {
         }
         std::panic::set_hook(Box::new(|p| {
             let thread = std::thread::current();
-            tracing::error!("panic in thread {}: {p}", thread.name().unwrap_or("?"));
+            let trace = std::backtrace::Backtrace::force_capture();
+            tracing::error!(
+                "panic in thread {}: {p}\n{trace}",
+                thread.name().unwrap_or("?")
+            );
             eprintln!("snapling: panic: {p}");
         }));
     });
@@ -526,6 +530,7 @@ pub fn run_flag(flag: &str) -> Option<i32> {
         return None;
     }
     init_log();
+    tracing::info!("action {flag}");
     let cfg = config();
     if flag == "--folder" {
         return Some(

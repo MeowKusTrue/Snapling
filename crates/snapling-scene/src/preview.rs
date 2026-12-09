@@ -358,3 +358,81 @@ fn render_translate_in_place() {
     }
     save(&pm, "place_after");
 }
+
+#[test]
+#[ignore]
+fn render_toasts() {
+    let dir = std::path::PathBuf::from(std::env::var("SNAP_PREVIEW").expect("SNAP_PREVIEW"));
+    let mut shot = Vec::new();
+    for y in 0..90u32 {
+        for x in 0..160u32 {
+            shot.extend_from_slice(&[(x * 255 / 160) as u8, (y * 255 / 90) as u8, 140, 255]);
+        }
+    }
+    let cases = [
+        (
+            "toast_shot",
+            ToastKind::Shot { file: false },
+            "Снимок скопирован",
+            "1920 × 1080",
+            None,
+            true,
+        ),
+        (
+            "toast_shot_file",
+            ToastKind::Shot { file: true },
+            "Снимок сохранён",
+            "Firefox · 1920 × 1080",
+            Some(ToastAction::Text),
+            true,
+        ),
+        (
+            "toast_video",
+            ToastKind::Video,
+            "Клип готов — Ctrl+V, чтобы отправить",
+            "replay-2026-12-09.mp4",
+            Some(ToastAction::Gif),
+            false,
+        ),
+        (
+            "toast_message",
+            ToastKind::Message { error: false },
+            "Делаю GIF…",
+            "replay-2026-12-09.mp4",
+            None,
+            false,
+        ),
+        (
+            "toast_error",
+            ToastKind::Message { error: true },
+            "Повтор остановлен",
+            "D3D11CreateDevice: устройство недоступно",
+            None,
+            false,
+        ),
+    ];
+    for (name, kind, title, sub, hover, has_shot) in cases {
+        let s = 2.0;
+        let (w, h) = toast_size(s, kind, title, sub);
+        let mut pm = tiny_skia::Pixmap::new(w, h).unwrap();
+        let tt = Toast {
+            scale: s,
+            title,
+            sub,
+            shot: has_shot.then_some((&shot[..], 160, 90)),
+            hover,
+            kind,
+        };
+        draw_toast(&mut pm.as_mut(), &tt);
+        snapling_core::storage::save_bgra(
+            pm.data(),
+            w,
+            h,
+            &dir,
+            std::path::Path::new(name),
+            snapling_core::config::Format::Png,
+            90,
+        )
+        .unwrap();
+    }
+}

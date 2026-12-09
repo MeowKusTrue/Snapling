@@ -3,10 +3,10 @@
 
 use crate::{Image, dib_header};
 use snapling_core::config::Corner;
-use snapling_scene::{Toast, ToastAction, draw_toast, toast_at, toast_size};
+use snapling_scene::{Toast, ToastAction, ToastKind, draw_toast, toast_at, toast_size};
 use std::cell::{Cell, RefCell};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection,
@@ -15,38 +15,42 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetCursorPos, GetWindowRect, HWND_TOPMOST, IDC_ARROW,
     KillTimer, LoadCursorW, MA_NOACTIVATE, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SetTimer, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, ULW_ALPHA,
-    UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowDisplayAffinity, SetWindowPos,
+    ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
-const LIFE_MS: u32 = 5000;
 const MARGIN: f32 = 16.0;
 
-type OnClick = Box<dyn FnOnce(ToastAction, Image)>;
+type OnClick = Box<dyn FnOnce(ToastAction, Option<Image>)>;
 
-static PLACE: Mutex<(Corner, i32)> = Mutex::new((Corner::BottomRight, -1));
+/// Corner, monitor and the dropped position of `Corner::Free`.
+static PLACE: Mutex<(Corner, i32, Option<[i32; 2]>)> = Mutex::new((Corner::BottomRight, -1, None));
+static LIFE_MS: AtomicU32 = AtomicU32::new(5000);
 pub(crate) static HIDDEN: AtomicBool = AtomicBool::new(false);
 
 struct State {
-    img: Image,
+    img: Option<Image>,
+    kind: ToastKind,
     title: String,
     sub: String,
     scale: f32,
     hover: Option<ToastAction>,
-    file: bool,
-    video: bool,
     on_click: OnClick,
 }
 
 thread_local! {
     static HWND_TOAST: Cell<HWND> = Cell::new(HWND::default());
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+    /// Cursor and window corner at the press, and whether it became a drag.
+    static DRAG: Cell<Option<(POINT, POINT, bool)>> = const { Cell::new(None) };
+    static MOVED: Cell<Option<[i32; 2]>> = const { Cell::new(None) };
 }
 
 /// A hidden popup of a class of its own, for the small windows of the tray process.
@@ -114,25 +118,48 @@ pub(crate) fn under_point(p: POINT) -> (RECT, f32) {
     }
 }
 
-/// Where the notification goes: a corner, and a monitor (-1 under the cursor, 0 primary, else its number).
-pub fn set_place(corner: Corner, monitor: i32) {
+/// Where the notification goes: a corner (or `Free` at `pos`), and a monitor (-1 under the cursor,
+/// 0 primary, else its number).
+pub fn set_place(corner: Corner, monitor: i32, pos: Option<[i32; 2]>) {
     if let Ok(mut p) = PLACE.lock() {
-        *p = (corner, monitor);
+        *p = (corner, monitor, pos);
     }
 }
 
-/// Chosen corner of the work area of the chosen monitor, and that monitor's scale.
-fn place() -> (i32, i32, f32) {
+/// How long it stays, in seconds.
+pub fn set_life(seconds: u32) {
+    LIFE_MS.store(seconds.clamp(2, 60) * 1000, Ordering::Relaxed);
+}
+
+/// Where the notification was dropped since the last call, top left on the desktop.
+pub fn moved() -> Option<[i32; 2]> {
+    MOVED.take()
+}
+
+/// Window position and size: the chosen corner of the work area of the chosen monitor, or the
+/// dropped spot pulled into the monitor it is on; and that monitor's scale.
+fn place(kind: ToastKind, title: &str, sub: &str) -> (i32, i32, u32, u32, f32) {
+    let spot = PLACE.lock().ok().and_then(|p| match p.0 {
+        Corner::Free => p.2,
+        _ => None,
+    });
+    if let Some([x, y]) = spot {
+        let (r, scale) = under_point(POINT { x, y });
+        let (w, h) = toast_size(scale, kind, title, sub);
+        let x = x.min(r.right - w as i32).max(r.left);
+        let y = y.min(r.bottom - h as i32).max(r.top);
+        return (x, y, w, h, scale);
+    }
     let (r, scale, corner) = place_area();
-    let (w, h) = toast_size(scale);
+    let (w, h) = toast_size(scale, kind, title, sub);
     let (x, y) = corner_pos(r, corner, w, h, scale);
-    (x, y, scale)
+    (x, y, w, h, scale)
 }
 
 pub(crate) fn place_area() -> (RECT, f32, Corner) {
     let (corner, mon) = PLACE
         .lock()
-        .map(|p| *p)
+        .map(|p| (p.0, p.1))
         .unwrap_or((Corner::BottomRight, -1));
     let (r, scale) = match u32::try_from(mon).ok().and_then(crate::monitor_area) {
         Some(a) => under_point(POINT {
@@ -150,36 +177,35 @@ pub(crate) fn place_area() -> (RECT, f32, Corner) {
 pub(crate) fn corner_pos(r: RECT, corner: Corner, w: u32, h: u32, scale: f32) -> (i32, i32) {
     let gap = (MARGIN * scale) as i32;
     let x = match corner {
-        Corner::BottomRight | Corner::TopRight => r.right - w as i32 - gap,
-        _ => r.left + gap,
+        Corner::BottomLeft | Corner::TopLeft => r.left + gap,
+        _ => r.right - w as i32 - gap,
     };
     let y = match corner {
-        Corner::BottomRight | Corner::BottomLeft => r.bottom - h as i32 - gap,
-        _ => r.top + gap,
+        Corner::TopLeft | Corner::TopRight => r.top + gap,
+        _ => r.bottom - h as i32 - gap,
     };
     (x, y)
 }
 
-/// `file`: the shot has a saved file, so the buttons offer it; `video`: it is a recording.
-pub fn show(img: Image, title: String, sub: String, file: bool, video: bool, on_click: OnClick) {
+/// A card with a thumbnail or play tile and buttons (`kind` says which), or a plain message.
+pub fn show(img: Option<Image>, kind: ToastKind, title: String, sub: String, on_click: OnClick) {
     let hwnd = HWND_TOAST.get();
     if hwnd.is_invalid() {
         return;
     }
-    let (x, y, scale) = place();
+    let sub: String = sub.chars().take(200).collect();
+    let (x, y, w, h, scale) = place(kind, &title, &sub);
     STATE.with(|s| {
         *s.borrow_mut() = Some(State {
             img,
+            kind,
             title,
-            sub: sub.chars().take(200).collect(),
+            sub,
             scale,
             hover: None,
-            file,
-            video,
             on_click,
         })
     });
-    let (w, h) = toast_size(scale);
     unsafe {
         let _ = SetWindowPos(
             hwnd,
@@ -194,8 +220,14 @@ pub fn show(img: Image, title: String, sub: String, file: bool, video: bool, on_
     render(hwnd);
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        SetTimer(Some(hwnd), 1, LIFE_MS, None);
+        SetTimer(Some(hwnd), 1, LIFE_MS.load(Ordering::Relaxed), None);
     }
+}
+
+/// A status line without buttons.
+pub fn message(title: String, sub: String, error: bool) {
+    let kind = ToastKind::Message { error };
+    show(None, kind, title, sub, Box::new(|_, _| {}));
 }
 
 /// Takes the notification away: nothing of Snapling goes into a recording.
@@ -272,16 +304,15 @@ fn render(hwnd: HWND) {
     STATE.with(|st| {
         let st = st.borrow();
         let Some(s) = st.as_ref() else { return };
-        let (w, h) = toast_size(s.scale);
+        let (w, h) = toast_size(s.scale, s.kind, &s.title, &s.sub);
         blit(hwnd, w, h, |pm| {
             let toast = Toast {
                 scale: s.scale,
                 title: &s.title,
                 sub: &s.sub,
-                shot: (&s.img.bgra, s.img.width, s.img.height),
+                shot: s.img.as_ref().map(|i| (&i.bgra[..], i.width, i.height)),
                 hover: s.hover,
-                file: s.file,
-                video: s.video,
+                kind: s.kind,
             };
             draw_toast(pm, &toast);
         });
@@ -290,9 +321,16 @@ fn render(hwnd: HWND) {
 
 fn action_at(lp: LPARAM) -> Option<ToastAction> {
     let p = crate::lparam_point(lp);
-    let (scale, file, video) =
-        STATE.with(|s| s.borrow().as_ref().map(|s| (s.scale, s.file, s.video)))?;
-    toast_at(scale, file, video, p)
+    let (scale, kind) = STATE.with(|s| s.borrow().as_ref().map(|s| (s.scale, s.kind)))?;
+    toast_at(scale, kind, p)
+}
+
+fn cursor_pos() -> POINT {
+    let mut p = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut p);
+    }
+    p
 }
 
 pub(crate) fn cursor_inside(hwnd: HWND) -> bool {
@@ -307,6 +345,38 @@ pub(crate) fn cursor_inside(hwnd: HWND) -> bool {
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_LBUTTONDOWN => {
+            let mut r = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(hwnd, &mut r);
+                SetCapture(hwnd);
+            }
+            let corner = POINT {
+                x: r.left,
+                y: r.top,
+            };
+            DRAG.set(Some((cursor_pos(), corner, false)));
+        }
+        WM_MOUSEMOVE if DRAG.get().is_some() => {
+            if let Some((from, corner, moved)) = DRAG.get() {
+                let now = cursor_pos();
+                let (dx, dy) = (now.x - from.x, now.y - from.y);
+                if moved || dx.abs() + dy.abs() > 4 {
+                    DRAG.set(Some((from, corner, true)));
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            corner.x + dx,
+                            corner.y + dy,
+                            0,
+                            0,
+                            SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+                        );
+                    }
+                }
+            }
+        }
         WM_MOUSEMOVE => {
             let hover = action_at(lp);
             let changed = STATE.with(|s| {
@@ -322,6 +392,17 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         WM_TIMER if !cursor_inside(hwnd) => hide(hwnd),
         WM_TIMER => {}
         WM_LBUTTONUP => {
+            let _ = unsafe { ReleaseCapture() };
+            if let Some((_, _, true)) = DRAG.take() {
+                let mut r = RECT::default();
+                let _ = unsafe { GetWindowRect(hwnd, &mut r) };
+                let at = [r.left, r.top];
+                MOVED.set(Some(at));
+                if let Ok(mut p) = PLACE.lock() {
+                    *p = (Corner::Free, p.1, Some(at));
+                }
+                return LRESULT(0);
+            }
             let action = action_at(lp);
             let taken = STATE.with(|s| s.borrow_mut().take());
             unsafe {

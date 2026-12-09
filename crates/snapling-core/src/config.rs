@@ -77,10 +77,12 @@ translate = false
 color_format = "hex"
 # Уведомление после снимка: миниатюра и кнопки.
 toast = true
-# Угол уведомления: "bottom-right", "bottom-left", "top-right", "top-left".
+# Угол уведомления: "bottom-right", "bottom-left", "top-right", "top-left", "free" — своё место (перетащите уведомление).
 toast_corner = "bottom-right"
 # Монитор уведомления: -1 — где курсор, 0 — основной, иначе номер из \.\DISPLAYn.
 toast_monitor = -1
+# Сколько секунд показывать уведомление, 2–60. Пока курсор на нём, оно не исчезает.
+toast_seconds = 5
 # Курсор мыши на снимке.
 cursor = false
 
@@ -467,6 +469,8 @@ pub enum Corner {
     BottomLeft,
     TopRight,
     TopLeft,
+    /// Where the user dropped it (`[capture] toast_pos`); only the notification uses it.
+    Free,
 }
 
 impl Corner {
@@ -483,6 +487,7 @@ impl Corner {
             Corner::BottomLeft => "bottom-left",
             Corner::TopRight => "top-right",
             Corner::TopLeft => "top-left",
+            Corner::Free => "free",
         }
     }
 }
@@ -753,6 +758,10 @@ pub struct Capture {
     pub toast: bool,
     pub toast_corner: Corner,
     pub toast_monitor: i32,
+    /// Seconds on screen, clamped to 2..=60 when used.
+    pub toast_seconds: u32,
+    /// Top left on the desktop, for `toast_corner = "free"`.
+    pub toast_pos: Option<[i32; 2]>,
     pub cursor: bool,
 }
 
@@ -771,6 +780,8 @@ impl Default for Capture {
             toast: true,
             toast_corner: Corner::BottomRight,
             toast_monitor: -1,
+            toast_seconds: 5,
+            toast_pos: None,
             cursor: false,
         }
     }

@@ -1093,22 +1093,36 @@ impl Settings {
                     t("Слева снизу"),
                     t("Справа сверху"),
                     t("Слева сверху"),
+                    t("Своё место (перетащить)"),
+                ];
+                let all = [
+                    Corner::BottomRight,
+                    Corner::BottomLeft,
+                    Corner::TopRight,
+                    Corner::TopLeft,
+                    Corner::Free,
                 ];
                 let cap = &mut self.cfg.capture;
-                let now = Corner::ALL
-                    .iter()
-                    .position(|c| *c == cap.toast_corner)
-                    .unwrap_or(0);
+                let now = all.iter().position(|c| *c == cap.toast_corner).unwrap_or(0);
                 egui::ComboBox::from_id_salt("toast_corner")
                     .selected_text(names[now])
                     .show_ui(ui, |ui| {
-                        for (c, name) in Corner::ALL.iter().zip(names) {
+                        for (c, name) in all.iter().zip(names) {
                             if ui.selectable_label(cap.toast_corner == *c, name).clicked() {
                                 cap.toast_corner = *c;
                                 store.set("capture", "toast_corner", c.key());
                             }
                         }
                     });
+            });
+            divider(ui);
+            row(ui, t("Сколько показывать, с"), "", |ui| {
+                let cap = &mut self.cfg.capture;
+                let mut secs = cap.toast_seconds.clamp(2, 60);
+                if ui.add(egui::Slider::new(&mut secs, 2..=60)).changed() {
+                    cap.toast_seconds = secs;
+                    store.set("capture", "toast_seconds", i64::from(secs));
+                }
             });
             divider(ui);
             row(ui, t("Монитор уведомления"), "", |ui| {

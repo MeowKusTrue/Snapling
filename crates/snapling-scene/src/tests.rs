@@ -246,44 +246,86 @@ fn menu_finds_rows_and_skips_lines() {
 
 #[test]
 fn toast_draws_a_shot_and_finds_its_buttons() {
-    let (w, h) = toast_size(1.0);
+    let kind = ToastKind::Shot { file: true };
+    let long = "очень длинное имя файла ".repeat(10);
+    let (w, h) = toast_size(1.0, kind, "", &long);
     let mut buf = vec![0u8; (w * h * 4) as usize];
     let shot = [200u8, 200, 200, 255].repeat(40 * 20);
-    let long = "очень длинное имя файла ".repeat(10);
     let tt = Toast {
         scale: 1.0,
         title: "Снимок скопирован",
         sub: &long,
-        shot: (&shot, 40, 20),
+        shot: Some((&shot, 40, 20)),
         hover: Some(ToastAction::Text),
-        file: true,
-        video: false,
+        kind,
     };
     let mut pm = PixmapMut::from_bytes(&mut buf, w, h).unwrap();
     draw_toast(&mut pm, &tt);
     let at = |x: u32, y: u32| buf[((y * w + x) * 4) as usize];
     assert_eq!(at(60, 48), 200, "the shot fills the thumbnail");
     assert_eq!(buf[3], 0, "corners stay transparent");
-    let buttons = toast_buttons(1.0, true, false);
-    let last = buttons[3].0;
-    assert!(last.right() <= w as i32 - 8, "four buttons fit");
-    let (b, a, _) = buttons[1];
+    let buttons = toast_buttons(1.0, kind);
+    assert_eq!(buttons.len(), 4);
+    let b = buttons[1].rect;
     let p = Point {
         x: b.left + 2,
         y: b.top + 2,
     };
-    assert_eq!(a, ToastAction::Text);
-    assert_eq!(toast_at(1.0, true, false, p), Some(ToastAction::Text));
-    assert_eq!(toast_at(1.0, true, false, Point { x: 5, y: 5 }), None);
+    assert_eq!(buttons[1].action, ToastAction::Text);
+    assert_eq!(toast_at(1.0, kind, p), Some(ToastAction::Text));
+    assert_eq!(toast_at(1.0, kind, Point { x: 5, y: 5 }), None);
+    let thumb = Point { x: 60, y: 48 };
+    assert_eq!(toast_at(1.0, kind, thumb), Some(ToastAction::Editor));
     let cut = fit_text(&fonts().regular, &long, 12.0, 200.0);
     assert!(cut.ends_with('…') && text_w(&fonts().regular, &cut, 12.0) <= 200.0);
 }
 
 #[test]
-fn video_toast_buttons_fit_the_toast() {
-    let buttons = toast_buttons(1.0, true, true);
-    let last = buttons.last().unwrap().0;
-    assert!(last.right() <= toast_size(1.0).0 as i32 - 12);
+fn toast_buttons_fit_the_toast() {
+    for s in [1.0, 2.0] {
+        for kind in [
+            ToastKind::Shot { file: false },
+            ToastKind::Shot { file: true },
+            ToastKind::Video,
+            ToastKind::File,
+        ] {
+            let last = toast_buttons(s, kind).last().unwrap().rect;
+            let w = toast_size(s, kind, "", "").0 as i32;
+            assert!(last.right() <= w - (12.0 * s) as i32 + 1, "{kind:?} at {s}");
+            let thumb = Point {
+                x: (60.0 * s) as i32,
+                y: (48.0 * s) as i32,
+            };
+            assert_eq!(toast_at(s, kind, thumb), {
+                matches!(kind, ToastKind::Shot { .. }).then_some(ToastAction::Editor)
+            });
+        }
+    }
+}
+
+#[test]
+fn message_toast_has_no_buttons_and_stays_compact() {
+    let kind = ToastKind::Message { error: true };
+    assert!(toast_buttons(1.0, kind).is_empty());
+    assert_eq!(toast_at(1.0, kind, Point { x: 60, y: 20 }), None);
+    let (w, h) = toast_size(1.0, kind, "Коротко", "");
+    assert_eq!((w, h), (280, 58));
+    let long = "очень длинная строка ".repeat(20);
+    assert_eq!(toast_size(1.0, kind, &long, &long).0, 490);
+    let mut buf = vec![0u8; (w * h * 4) as usize];
+    let mut pm = PixmapMut::from_bytes(&mut buf, w, h).unwrap();
+    draw_toast(
+        &mut pm,
+        &Toast {
+            scale: 1.0,
+            title: "Коротко",
+            sub: "",
+            shot: None,
+            hover: None,
+            kind,
+        },
+    );
+    assert_eq!(buf[3], 0, "corners stay transparent");
 }
 
 #[test]

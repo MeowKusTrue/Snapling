@@ -188,13 +188,14 @@ pub(crate) fn corner_pos(r: RECT, corner: Corner, w: u32, h: u32, scale: f32) ->
 }
 
 /// A card with a thumbnail or play tile and buttons (`kind` says which), or a plain message.
+/// An error stays until closed, work in progress until replaced, a pill for 1.5 s.
 pub fn show(img: Option<Image>, kind: ToastKind, title: String, sub: String, on_click: OnClick) {
     let hwnd = HWND_TOAST.get();
     if hwnd.is_invalid() {
         return;
     }
     let sub: String = sub.chars().take(200).collect();
-    let (x, y, w, h, scale) = place(kind, &title, &sub);
+    let scale = move_to(hwnd, kind, &title, &sub);
     STATE.with(|s| {
         *s.borrow_mut() = Some(State {
             img,
@@ -206,6 +207,29 @@ pub fn show(img: Option<Image>, kind: ToastKind, title: String, sub: String, on_
             on_click,
         })
     });
+    render(hwnd);
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = KillTimer(Some(hwnd), 1);
+        let _ = KillTimer(Some(hwnd), 2);
+        match kind {
+            ToastKind::Error { .. } => {}
+            ToastKind::Progress { .. } => {
+                SetTimer(Some(hwnd), 2, 150, None);
+            }
+            ToastKind::Pill => {
+                SetTimer(Some(hwnd), 1, 1500, None);
+            }
+            _ => {
+                SetTimer(Some(hwnd), 1, LIFE_MS.load(Ordering::Relaxed), None);
+            }
+        }
+    }
+}
+
+/// Puts the window where `kind` goes at its size; gives the scale of that monitor.
+fn move_to(hwnd: HWND, kind: ToastKind, title: &str, sub: &str) -> f32 {
+    let (x, y, w, h, scale) = place(kind, title, sub);
     unsafe {
         let _ = SetWindowPos(
             hwnd,
@@ -217,17 +241,39 @@ pub fn show(img: Option<Image>, kind: ToastKind, title: String, sub: String, on_
             SWP_NOACTIVATE,
         );
     }
-    render(hwnd);
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        SetTimer(Some(hwnd), 1, LIFE_MS.load(Ordering::Relaxed), None);
-    }
+    scale
 }
 
 /// A status line without buttons.
 pub fn message(title: String, sub: String, error: bool) {
     let kind = ToastKind::Message { error };
     show(None, kind, title, sub, Box::new(|_, _| {}));
+}
+
+/// A short confirmation: a dot and a word.
+pub fn pill(title: String) {
+    show(
+        None,
+        ToastKind::Pill,
+        title,
+        String::new(),
+        Box::new(|_, _| {}),
+    );
+}
+
+/// «Not now»: one line and the key that helps, if any.
+pub fn warn(title: String, key: String) {
+    show(None, ToastKind::Warn, title, key, Box::new(|_, _| {}));
+}
+
+/// Work of `export`: its percent and cancel; `img` is the frame of the video card it came from.
+pub fn progress(img: Option<Image>, title: String, sub: String) {
+    crate::export::PROGRESS.store(0, Ordering::Relaxed);
+    let kind = ToastKind::Progress {
+        pct: None,
+        clip: img.is_some(),
+    };
+    show(img, kind, title, sub, Box::new(|_, _| {}));
 }
 
 /// Takes the notification away: nothing of Snapling goes into a recording.
@@ -238,9 +284,41 @@ pub fn close() {
 fn hide(hwnd: HWND) {
     unsafe {
         let _ = KillTimer(Some(hwnd), 1);
+        let _ = KillTimer(Some(hwnd), 2);
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
     STATE.with(|s| *s.borrow_mut() = None);
+}
+
+/// «⋯» of a video: opens or closes the folder and path rows.
+fn toggle_more(hwnd: HWND) {
+    let geo = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let s = s.as_mut()?;
+        if let ToastKind::Video { more, .. } = &mut s.kind {
+            *more = !*more;
+        }
+        Some((s.kind, s.title.clone(), s.sub.clone()))
+    });
+    if let Some((kind, title, sub)) = geo {
+        move_to(hwnd, kind, &title, &sub);
+        render(hwnd);
+    }
+}
+
+/// Percent of the running export into a progress card.
+fn poll_progress(hwnd: HWND) {
+    let now = crate::export::PROGRESS.load(Ordering::Relaxed);
+    let now = (now > 0).then_some(now);
+    let changed = STATE.with(|s| {
+        s.borrow_mut().as_mut().is_some_and(|s| match &mut s.kind {
+            ToastKind::Progress { pct, .. } => std::mem::replace(pct, now) != now,
+            _ => false,
+        })
+    });
+    if changed {
+        render(hwnd);
+    }
 }
 
 /// Puts a freshly drawn transparent buffer on a layered window.
@@ -388,6 +466,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 render(hwnd);
             }
         }
+        WM_TIMER if wp.0 == 2 => poll_progress(hwnd),
         // Stays while the pointer is on it, so a button is never pulled away.
         WM_TIMER if !cursor_inside(hwnd) => hide(hwnd),
         WM_TIMER => {}
@@ -404,9 +483,18 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 return LRESULT(0);
             }
             let action = action_at(lp);
+            match action {
+                Some(ToastAction::More) => {
+                    toggle_more(hwnd);
+                    return LRESULT(0);
+                }
+                Some(ToastAction::Cancel) => crate::export::CANCEL.store(true, Ordering::Relaxed),
+                _ => {}
+            }
             let taken = STATE.with(|s| s.borrow_mut().take());
             unsafe {
                 let _ = KillTimer(Some(hwnd), 1);
+                let _ = KillTimer(Some(hwnd), 2);
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
             if let (Some(a), Some(s)) = (action, taken) {

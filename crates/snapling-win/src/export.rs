@@ -7,6 +7,7 @@ use snapling_core::export::{self, GIF_SECONDS};
 use snapling_core::ocr::resize;
 use snapling_core::record::GifWriter;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 use windows::Win32::Media::MediaFoundation::{
     IMFMediaType, IMFSourceReader, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
@@ -27,6 +28,21 @@ use windows::core::{GUID, HSTRING};
 
 /// What `compress` answers when the size asked for cannot hold the video.
 pub const TOO_LONG: &str = "too long";
+/// What `compress` and `to_gif` answer after `CANCEL`.
+pub const CANCELLED: &str = "cancelled";
+/// Percent done of the running `compress` or `to_gif`; one runs at a time.
+pub static PROGRESS: AtomicU8 = AtomicU8::new(0);
+/// Set to stop the running `compress` or `to_gif`.
+pub static CANCEL: AtomicBool = AtomicBool::new(false);
+
+fn tick(at: i64, seconds: f64) -> Result<(), String> {
+    let pct = at as f64 / (seconds.max(0.1) * 1e7) * 100.0;
+    PROGRESS.store(pct.clamp(0.0, 99.0) as u8, Ordering::Relaxed);
+    if CANCEL.load(Ordering::Relaxed) {
+        return Err(CANCELLED.into());
+    }
+    Ok(())
+}
 
 enum Item {
     Video {
@@ -330,6 +346,7 @@ fn encode(src: &Path, dst: &Path, share_mb: u32) -> Result<(), String> {
                 at,
                 span,
             } => {
+                tick(at, seconds)?;
                 let (px, w) = fit(bgra, w, h, (plan.width, plan.height));
                 mp4.push(&px, w, nanos(at), nanos(span)).map_err(err)?;
             }
@@ -342,6 +359,10 @@ fn encode(src: &Path, dst: &Path, share_mb: u32) -> Result<(), String> {
 /// Seconds of the video that went in when the GIF was cut short.
 fn gif(src: &Path, dst: &Path, share_mb: u32) -> Result<Option<u32>, String> {
     let mut s = Source::open(src, false)?;
+    let seconds = s
+        .seconds
+        .unwrap_or(GIF_SECONDS as f64)
+        .min(GIF_SECONDS as f64);
     let (gw, gh) = export::gif_dims(s.width, s.height);
     s.scale_to(gw, gh);
     let mut out = GifWriter::new(dst, gw, gh)?;
@@ -352,6 +373,7 @@ fn gif(src: &Path, dst: &Path, share_mb: u32) -> Result<Option<u32>, String> {
         let Item::Video { bgra, w, h, at, .. } = item else {
             continue;
         };
+        tick(at, seconds)?;
         if at > GIF_SECONDS * 10_000_000 {
             cut = Some(GIF_SECONDS as u32);
             break;
@@ -413,12 +435,30 @@ fn run<T>(dst: &Path, job: impl FnOnce(&Path) -> Result<T, String>) -> Result<(u
 /// Re-encodes `src` into `dst` to fit `share_mb`; returns the new size in bytes, or `TOO_LONG`
 /// when the video cannot get that small. Blocking.
 pub fn compress(src: &Path, dst: &Path, share_mb: u32) -> Result<u64, String> {
+    start_progress();
     run(dst, |p| encode(src, p, share_mb)).map(|r| r.0)
+}
+
+fn start_progress() {
+    PROGRESS.store(0, Ordering::Relaxed);
+    CANCEL.store(false, Ordering::Relaxed);
+}
+
+/// The first frame of `src` at most `max_w` wide as BGRA, and its length in seconds.
+pub fn first_frame(src: &Path, max_w: u32) -> Result<(u32, u32, Vec<u8>, Option<f64>), String> {
+    let mut p = Preview::open(src, max_w)?;
+    let (w, h, mut px) = p.frame(0.0)?;
+    for q in px.as_chunks_mut::<4>().0 {
+        q.swap(0, 2);
+        q[3] = 255;
+    }
+    Ok((w, h, px, p.s.seconds))
 }
 
 /// The first 30 s of `src` as a GIF of at most 640 pixels and 15 fps, stopped at `share_mb`;
 /// returns its size and the seconds it was cut at. Blocking.
 pub fn to_gif(src: &Path, dst: &Path, share_mb: u32) -> Result<(u64, Option<u32>), String> {
+    start_progress();
     run(dst, |p| gif(src, p, share_mb))
 }
 

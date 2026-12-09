@@ -244,37 +244,59 @@ fn menu_finds_rows_and_skips_lines() {
     assert_eq!(buf[3], 0, "corners stay transparent");
 }
 
-#[test]
-fn toast_draws_a_shot_and_finds_its_buttons() {
-    let kind = ToastKind::Shot { file: true };
-    let long = "очень длинное имя файла ".repeat(10);
-    let (w, h) = toast_size(1.0, kind, "", &long);
+fn video(share_mb: Option<u32>, more: bool) -> ToastKind {
+    ToastKind::Video {
+        clip: true,
+        bytes: 24_000_000,
+        secs: Some(30),
+        share_mb,
+        more,
+    }
+}
+
+fn draw_kind(
+    kind: ToastKind,
+    s: f32,
+    title: &str,
+    sub: &str,
+    shot: Option<(&[u8], u32, u32)>,
+) -> Vec<u8> {
+    let (w, h) = toast_size(s, kind, title, sub);
     let mut buf = vec![0u8; (w * h * 4) as usize];
-    let shot = [200u8, 200, 200, 255].repeat(40 * 20);
+    let mut pm = PixmapMut::from_bytes(&mut buf, w, h).unwrap();
     let tt = Toast {
-        scale: 1.0,
-        title: "Снимок скопирован",
-        sub: &long,
-        shot: Some((&shot, 40, 20)),
-        hover: Some(ToastAction::Text),
+        scale: s,
+        title,
+        sub,
+        shot,
+        hover: toast_buttons(s, kind).first().map(|b| b.action),
         kind,
     };
-    let mut pm = PixmapMut::from_bytes(&mut buf, w, h).unwrap();
     draw_toast(&mut pm, &tt);
+    assert_eq!(buf[3], 0, "{kind:?}: corners stay transparent");
+    buf
+}
+
+#[test]
+fn toast_draws_a_shot_and_finds_its_tiles() {
+    let kind = ToastKind::Shot { file: true };
+    let long = "очень длинное имя файла ".repeat(10);
+    let shot = [200u8, 200, 200, 255].repeat(40 * 20);
+    let w = toast_size(1.0, kind, "", &long).0;
+    let buf = draw_kind(kind, 1.0, "Снимок скопирован", &long, Some((&shot, 40, 20)));
     let at = |x: u32, y: u32| buf[((y * w + x) * 4) as usize];
-    assert_eq!(at(60, 48), 200, "the shot fills the thumbnail");
-    assert_eq!(buf[3], 0, "corners stay transparent");
-    let buttons = toast_buttons(1.0, kind);
-    assert_eq!(buttons.len(), 4);
-    let b = buttons[1].rect;
+    assert_eq!(at(48, 36), 200, "the shot fills the thumbnail");
+    let tiles = toast_buttons(1.0, kind);
+    assert_eq!(tiles.len(), 4);
+    let b = tiles[1].rect;
     let p = Point {
         x: b.left + 2,
         y: b.top + 2,
     };
-    assert_eq!(buttons[1].action, ToastAction::Text);
+    assert_eq!(tiles[1].action, ToastAction::Text);
     assert_eq!(toast_at(1.0, kind, p), Some(ToastAction::Text));
     assert_eq!(toast_at(1.0, kind, Point { x: 5, y: 5 }), None);
-    let thumb = Point { x: 60, y: 48 };
+    let thumb = Point { x: 48, y: 36 };
     assert_eq!(toast_at(1.0, kind, thumb), Some(ToastAction::Editor));
     let cut = fit_text(&fonts().regular, &long, 12.0, 200.0);
     assert!(cut.ends_with('…') && text_w(&fonts().regular, &cut, 12.0) <= 200.0);
@@ -283,49 +305,128 @@ fn toast_draws_a_shot_and_finds_its_buttons() {
 #[test]
 fn toast_buttons_fit_the_toast() {
     for s in [1.0, 2.0] {
-        for kind in [
-            ToastKind::Shot { file: false },
-            ToastKind::Shot { file: true },
-            ToastKind::Video,
-            ToastKind::File,
+        for (kind, n) in [
+            (ToastKind::Shot { file: false }, 3),
+            (ToastKind::Shot { file: true }, 4),
+            (video(Some(10), false), 4),
+            (video(None, false), 3),
+            (video(Some(10), true), 6),
+            (ToastKind::File, 2),
+            (
+                ToastKind::Progress {
+                    pct: Some(40),
+                    clip: true,
+                },
+                1,
+            ),
+            (ToastKind::Error { retry: true }, 3),
+            (ToastKind::Error { retry: false }, 2),
         ] {
-            let last = toast_buttons(s, kind).last().unwrap().rect;
-            let w = toast_size(s, kind, "", "").0 as i32;
-            assert!(last.right() <= w - (12.0 * s) as i32 + 1, "{kind:?} at {s}");
+            let buttons = toast_buttons(s, kind);
+            assert_eq!(buttons.len(), n, "{kind:?}");
+            let (w, h) = toast_size(s, kind, "", "");
+            for b in &buttons {
+                assert!(
+                    b.rect.left >= 0 && b.rect.right() <= w as i32,
+                    "{kind:?} at {s}"
+                );
+                assert!(b.rect.bottom() <= h as i32, "{kind:?} at {s}");
+            }
             let thumb = Point {
-                x: (60.0 * s) as i32,
-                y: (48.0 * s) as i32,
+                x: (40.0 * s) as i32,
+                y: (30.0 * s) as i32,
             };
             assert_eq!(toast_at(s, kind, thumb), {
                 matches!(kind, ToastKind::Shot { .. }).then_some(ToastAction::Editor)
             });
         }
+        let tiles = toast_buttons(s, ToastKind::Shot { file: true });
+        let w = toast_size(s, ToastKind::Shot { file: true }, "", "").0 as i32;
+        let right = tiles.last().unwrap().rect.right();
+        assert!(
+            (w - (12.0 * s) as i32 - right).abs() <= 2,
+            "tiles fill the width at {s}"
+        );
+        assert!(tiles.iter().all(|t| t.rect.width == tiles[0].rect.width));
     }
 }
 
 #[test]
-fn message_toast_has_no_buttons_and_stays_compact() {
+fn small_kinds_stay_small() {
+    let (w, h) = toast_size(1.0, ToastKind::Pill, "Скопировано", "");
+    assert!(w < 160 && h == 36, "{w}×{h}");
+    assert!(toast_buttons(1.0, ToastKind::Pill).is_empty());
+    for kind in [
+        ToastKind::Progress {
+            pct: None,
+            clip: false,
+        },
+        ToastKind::Warn,
+        ToastKind::Message { error: true },
+    ] {
+        assert!(toast_buttons(1.0, kind).is_empty(), "{kind:?}");
+        assert!(toast_size(1.0, kind, "Коротко", "").1 < 60);
+    }
+    let error = toast_buttons(1.0, ToastKind::Error { retry: true });
+    let actions: Vec<_> = error.iter().map(|b| b.action).collect();
+    assert_eq!(
+        actions,
+        [ToastAction::Retry, ToastAction::Log, ToastAction::Close]
+    );
     let kind = ToastKind::Message { error: true };
-    assert!(toast_buttons(1.0, kind).is_empty());
-    assert_eq!(toast_at(1.0, kind, Point { x: 60, y: 20 }), None);
-    let (w, h) = toast_size(1.0, kind, "Коротко", "");
-    assert_eq!((w, h), (280, 58));
+    assert_eq!(toast_size(1.0, kind, "Коротко", ""), (280, 58));
     let long = "очень длинная строка ".repeat(20);
     assert_eq!(toast_size(1.0, kind, &long, &long).0, 490);
-    let mut buf = vec![0u8; (w * h * 4) as usize];
-    let mut pm = PixmapMut::from_bytes(&mut buf, w, h).unwrap();
-    draw_toast(
-        &mut pm,
-        &Toast {
-            scale: 1.0,
-            title: "Коротко",
-            sub: "",
-            shot: None,
-            hover: None,
-            kind,
-        },
-    );
-    assert_eq!(buf[3], 0, "corners stay transparent");
+}
+
+#[test]
+fn every_kind_draws() {
+    let shot = [90u8, 120, 160, 255].repeat(64 * 36);
+    let frame = Some((&shot[..], 64, 36));
+    for s in [1.0, 2.0] {
+        draw_kind(
+            ToastKind::Shot { file: false },
+            s,
+            "Снимок",
+            "1920 × 1080",
+            frame,
+        );
+        draw_kind(
+            video(Some(10), true),
+            s,
+            "Клип в буфере",
+            "replay.mp4",
+            frame,
+        );
+        draw_kind(video(None, false), s, "Повтор сохранён", "replay.mp4", None);
+        draw_kind(ToastKind::File, s, "GIF готов", "replay.gif", None);
+        let progress = ToastKind::Progress {
+            pct: Some(64),
+            clip: true,
+        };
+        draw_kind(progress, s, "Сжимаю до 10 МБ…", "replay.mp4", frame);
+        let status = ToastKind::Progress {
+            pct: None,
+            clip: false,
+        };
+        draw_kind(status, s, "Делаю GIF…", "", None);
+        draw_kind(ToastKind::Pill, s, "Путь скопирован", "", None);
+        draw_kind(
+            ToastKind::Error { retry: true },
+            s,
+            "Повтор остановлен",
+            "Видеокарта",
+            None,
+        );
+        draw_kind(
+            ToastKind::Warn,
+            s,
+            "Сначала остановите запись",
+            "Ctrl+Alt+R",
+            None,
+        );
+        draw_kind(ToastKind::Message { error: false }, s, "Готово", "", None);
+    }
 }
 
 #[test]

@@ -87,6 +87,7 @@ pub fn toast_at(s: f32, file: bool, video: bool, p: Point) -> Option<ToastAction
 
 /// `s` cut with an ellipsis to fit `max` pixels.
 pub(crate) fn fit_text(font: &FontRef<'_>, s: &str, px: f32, max: f32) -> String {
+    let s = s.char_indices().nth(200).map_or(s, |(i, _)| &s[..i]);
     if text_w(font, s, px) <= max {
         return s.to_string();
     }

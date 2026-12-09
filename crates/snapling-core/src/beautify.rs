@@ -179,6 +179,9 @@ pub fn apply(src: &Pixmap, style: &Style) -> Option<Pixmap> {
             (cw, ch) = (side, side);
         }
     }
+    if cw as u64 * ch as u64 > 268_435_456 {
+        return None;
+    }
     let mut out = Pixmap::new(cw as u32, ch as u32)?;
     let id = Transform::identity();
     let canvas = tiny_skia::Rect::from_xywh(0.0, 0.0, cw, ch)?;

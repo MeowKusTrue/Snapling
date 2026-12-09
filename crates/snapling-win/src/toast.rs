@@ -171,7 +171,7 @@ pub fn show(img: Image, title: String, sub: String, file: bool, video: bool, on_
         *s.borrow_mut() = Some(State {
             img,
             title,
-            sub,
+            sub: sub.chars().take(200).collect(),
             scale,
             hover: None,
             file,
@@ -217,12 +217,25 @@ pub(crate) fn blit(hwnd: HWND, w: u32, h: u32, draw: impl FnOnce(&mut tiny_skia:
         bmiHeader: dib_header(w, -(h as i32)),
         ..Default::default()
     };
+    let Some(len) = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
+        return;
+    };
+    if w == 0 || h == 0 {
+        return;
+    }
     let mut bits = std::ptr::null_mut();
     unsafe {
         let Ok(bmp) = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
             return;
         };
-        let buf = std::slice::from_raw_parts_mut(bits.cast::<u8>(), (w * h * 4) as usize);
+        if bits.is_null() {
+            let _ = DeleteObject(bmp.into());
+            return;
+        }
+        let buf = std::slice::from_raw_parts_mut(bits.cast::<u8>(), len);
         if let Some(mut pm) = tiny_skia::PixmapMut::from_bytes(buf, w, h) {
             draw(&mut pm);
         }

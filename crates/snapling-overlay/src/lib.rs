@@ -8,16 +8,23 @@ pub use snapling_scene::session::{
     Key, Mods, Options, Outcome, Pointer, Prefs, Session, Shot, Step,
 };
 
+use snapling_core::annotate::Element;
 use snapling_core::selection::Point;
 use std::num::NonZeroU32;
 use std::rc::Rc;
+use std::sync::mpsc;
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey};
+use winit::keyboard::{Key as WinitKey, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 const DOUBLE_CLICK_MS: u128 = 400;
+
+/// Reads a finished selection: translated lines and whether a QR code is in it.
+pub type LookupFn = fn(&[u8], u32, u32, bool) -> (Vec<Element>, bool);
+
+struct Reply(u64, Vec<Element>, bool);
 
 struct App {
     session: Session,
@@ -29,6 +36,7 @@ struct App {
     mods: Mods,
     last_click: Option<std::time::Instant>,
     done: Option<Step>,
+    worker: Option<mpsc::Sender<snapling_scene::session::Lookup>>,
 }
 
 fn pointer(p: Pointer) -> CursorIcon {
@@ -39,6 +47,18 @@ fn pointer(p: Pointer) -> CursorIcon {
         Pointer::Text => CursorIcon::Text,
         Pointer::ResizeNwSe => CursorIcon::NwseResize,
         Pointer::ResizeNeSw => CursorIcon::NeswResize,
+    }
+}
+
+fn physical_char(code: KeyCode) -> Option<char> {
+    let name = format!("{code:?}");
+    let rest = name
+        .strip_prefix("Key")
+        .or_else(|| name.strip_prefix("Digit"))?;
+    let mut chars = rest.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => Some(c.to_ascii_lowercase()),
+        _ => None,
     }
 }
 
@@ -62,9 +82,14 @@ impl App {
         if step != Step::Stay {
             self.done = Some(step);
             event_loop.exit();
-        } else if let Some(w) = &self.window {
-            w.set_cursor(pointer(self.session.cursor()));
-            w.request_redraw();
+        } else {
+            if let (Some(lookup), Some(worker)) = (self.session.take_lookup(), &self.worker) {
+                let _ = worker.send(lookup);
+            }
+            if let Some(w) = &self.window {
+                w.set_cursor(pointer(self.session.cursor()));
+                w.request_redraw();
+            }
         }
     }
 
@@ -101,7 +126,13 @@ impl App {
     }
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<Reply> for App {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, Reply(seq, lines, qr): Reply) {
+        if self.session.set_lookup(seq, lines, qr) {
+            self.finish(Step::Stay, event_loop);
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -181,11 +212,31 @@ impl ApplicationHandler for App {
                 if event.logical_key == WinitKey::Named(NamedKey::Space) {
                     self.session.set_pan(event.state == ElementState::Pressed);
                 }
+                let key = match event.physical_key {
+                    PhysicalKey::Code(code)
+                        if !self.session.typing()
+                            && matches!(&event.logical_key, WinitKey::Character(s) if !s.is_ascii()) =>
+                    {
+                        physical_char(code)
+                            .map(Key::Char)
+                            .or_else(|| map_key(&event.logical_key))
+                    }
+                    _ => map_key(&event.logical_key),
+                };
                 if event.state == ElementState::Pressed
-                    && let Some(key) = map_key(&event.logical_key)
+                    && let Some(key) = key
                 {
                     let step = self.session.key(key, self.mods);
                     self.finish(step, event_loop);
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let dy = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32,
+                };
+                if dy != 0.0 && self.session.scroll(dy > 0.0) {
+                    self.finish(Step::Stay, event_loop);
                 }
             }
             _ => {}
@@ -200,9 +251,27 @@ pub struct Ended {
 }
 
 /// Shows the shot and blocks until the user is done.
-pub fn run(shot: Shot, opts: Options) -> Result<Ended, String> {
+pub fn run(shot: Shot, opts: Options, lookup: Option<LookupFn>) -> Result<Ended, String> {
     let (width, height) = (shot.width, shot.height);
-    let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
+    let event_loop = EventLoop::<Reply>::with_user_event()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let worker = lookup.map(|read| {
+        let (tx, rx) = mpsc::channel::<snapling_scene::session::Lookup>();
+        let proxy = event_loop.create_proxy();
+        std::thread::spawn(move || {
+            while let Ok(mut job) = rx.recv() {
+                while let Ok(newer) = rx.try_recv() {
+                    job = newer;
+                }
+                let (lines, qr) = read(&job.bgra, job.width, job.height, job.translate);
+                if proxy.send_event(Reply(job.seq, lines, qr)).is_err() {
+                    break;
+                }
+            }
+        });
+        tx
+    });
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut app = App {
         session: Session::new(shot, opts),
@@ -214,6 +283,7 @@ pub fn run(shot: Shot, opts: Options) -> Result<Ended, String> {
         mods: Mods::default(),
         last_click: None,
         done: None,
+        worker,
     };
     event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
     let prefs = app.session.prefs();

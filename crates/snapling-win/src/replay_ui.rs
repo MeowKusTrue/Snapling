@@ -237,7 +237,10 @@ fn render() {
             st.saved = None;
         }
         let r = frame(st);
-        let (w, h) = ((r.right - r.left) as u32, (r.bottom - r.top) as u32);
+        let dim = |v: i32| u32::try_from(v).ok().filter(|v| *v > 0 && *v < 16384);
+        let (Some(w), Some(h)) = (dim(r.right - r.left), dim(r.bottom - r.top)) else {
+            return;
+        };
         let have = st
             .begin
             .map_or(0, |b| b.elapsed().as_secs())

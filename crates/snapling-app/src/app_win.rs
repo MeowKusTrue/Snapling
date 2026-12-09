@@ -306,11 +306,16 @@ fn init_log() {
         .truncate(too_big)
         .open(&path);
     if let Ok(file) = file {
+        crate::crash::set_log(&file);
         tracing_subscriber::fmt()
             .with_writer(std::sync::Mutex::new(file))
             .init();
     }
-    std::panic::set_hook(Box::new(|p| error!("panic: {p}")));
+    crate::crash::watch_exceptions();
+    std::panic::set_hook(Box::new(|p| {
+        let thread = std::thread::current();
+        error!("panic in thread {}: {p}", thread.name().unwrap_or("?"));
+    }));
 }
 
 fn is_recording() -> bool {

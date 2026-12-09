@@ -152,6 +152,8 @@ pub struct Session {
     shot: Shot,
     /// The shot with committed shapes: what the selection shows and what is copied.
     annot: Vec<u8>,
+    /// Translated lines over the selection: outside undo, drawn after the shapes.
+    patches: Vec<Element>,
     dim: Vec<u8>,
     dim_level: Option<u32>,
     sel: Selection,
@@ -229,6 +231,7 @@ impl Session {
         let mouse = opts.mouse;
         let mut s = Self {
             annot: shot.bgra.clone(),
+            patches: Vec::new(),
             dim: vec![0; len],
             dim_level: None,
             sel: Selection::new(shot.width as i32, shot.height as i32),
@@ -522,10 +525,15 @@ impl Session {
 
     /// Re-renders `annot` = shot + committed shapes.
     fn bake(&mut self) {
+        self.bake_with(true);
+    }
+
+    fn bake_with(&mut self, patches: bool) {
         self.annot.copy_from_slice(&self.shot.bgra);
         let (w, h) = (self.shot.width, self.shot.height);
         if let Some(mut pm) = tiny_skia::PixmapMut::from_bytes(&mut self.annot, w, h) {
-            for e in &self.pen.history.doc.elements {
+            let patches = if patches { &self.patches[..] } else { &[] };
+            for e in self.pen.history.doc.elements.iter().chain(patches) {
                 crate::draw_element(&mut pm, e);
             }
         }
@@ -631,6 +639,7 @@ impl Session {
         self.looked = key;
         self.lookup_seq += 1;
         self.qr = false;
+        self.set_patches(Vec::new());
         let r = clip(
             rect?,
             Rect {
@@ -679,20 +688,10 @@ impl Session {
     }
 
     fn set_patches(&mut self, patches: Vec<Element>) {
-        let had = self
-            .pen
-            .history
-            .doc
-            .elements
-            .iter()
-            .any(|e| matches!(e.kind, Kind::Patch(..)));
-        if !had && patches.is_empty() {
+        if self.patches.is_empty() && patches.is_empty() {
             return;
         }
-        self.pen.history.change(|d| {
-            d.elements.retain(|e| !matches!(e.kind, Kind::Patch(..)));
-            d.elements.extend(patches);
-        });
+        self.patches = patches;
         self.bake();
         self.repaint_all = true;
     }
@@ -1059,10 +1058,17 @@ impl Session {
         }
         let (cw, ch) = ((x1 - x0) as u32, (y1 - y0) as u32);
         let row = w as usize * 4;
+        let bare = matches!(out, Outcome::Text | Outcome::Translate) && !self.patches.is_empty();
+        if bare {
+            self.bake_with(false);
+        }
         let mut bgra = Vec::with_capacity((cw * ch * 4) as usize);
         for y in y0..y1 {
             let at = y as usize * row + x0 as usize * 4;
             bgra.extend_from_slice(&self.annot[at..at + cw as usize * 4]);
+        }
+        if bare {
+            self.bake();
         }
         if !self.lasso.is_empty() {
             let (dx, dy) = (x0 as f32, y0 as f32);
@@ -1181,15 +1187,12 @@ mod tests {
             "stale reply"
         );
         assert!(s.set_lookup(look.seq, vec![patch], false));
-        let placed = &s.pen.history.doc.elements;
+        let placed = &s.patches;
         assert!(
             matches!(placed[..], [Element { kind: Kind::Patch(Pt { x, y }, ..), .. }] if x == 22.0 && y == 33.0)
         );
         s.key(Key::Char('t'), NONE);
-        assert!(
-            s.pen.history.doc.elements.is_empty(),
-            "off clears the lines"
-        );
+        assert!(s.patches.is_empty(), "off clears the lines");
     }
 
     #[test]

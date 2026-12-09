@@ -227,6 +227,9 @@ fn normalize(m: &[u8], tracks: &[Track], time: &mut Vec<(u32, u64)>, pos: u64) -
             if &k.kind == b"tfhd" {
                 let flags = (tk.tfhd.flags & !1) | 0x20000;
                 let skip = tk.tfhd.bdo.map_or(0, |_| 8);
+                if k.end < k.body + 8 + skip {
+                    continue;
+                }
                 let mut h = vec![m[k.body]];
                 h.extend_from_slice(&flags.to_be_bytes()[1..]);
                 h.extend_from_slice(&m[k.body + 4..k.body + 8]);
@@ -294,7 +297,8 @@ fn traf_ticks(m: &[u8], t: &Traf, tr: &Track) -> u64 {
                     + usize::from(f & 0x400 != 0)
                     + usize::from(f & 0x800 != 0));
             let o = r.body + 8 + 4 * usize::from(f & 1 != 0) + 4 * usize::from(f & 4 != 0);
-            (0..count as usize)
+            let fit = r.end.saturating_sub(o) / size;
+            (0..(count as usize).min(fit))
                 .map(|i| u64::from(r32(m, o + i * size)))
                 .sum::<u64>()
         })
@@ -472,13 +476,21 @@ impl Ring {
         if bytes.is_empty() {
             return true;
         }
-        let off = (pos - self.base) as usize;
-        let end = off + bytes.len();
-        if end > self.max_bytes.max(64 << 20) {
+        let Some(end) = usize::try_from(pos - self.base)
+            .ok()
+            .filter(|off| *off <= self.buf.len() + (1 << 20))
+            .and_then(|off| off.checked_add(bytes.len()))
+            .filter(|end| *end <= self.max_bytes.max(64 << 20))
+        else {
             self.buf.clear();
             return false;
-        }
+        };
+        let off = end - bytes.len();
         if end > self.buf.len() {
+            if self.buf.try_reserve_exact(end - self.buf.len()).is_err() {
+                self.buf.clear();
+                return false;
+            }
             self.buf.resize(end, 0);
         }
         self.buf[off..end].copy_from_slice(bytes);
@@ -954,5 +966,12 @@ mod tests {
         assert_eq!(out_size(1920, 1080, Scale::P1440), (1920, 1080));
         assert_eq!(out_size(3840, 2160, Scale::Half), (1920, 1080));
         assert_eq!(out_size(1366, 768, Scale::P720), (1280, 720));
+    }
+
+    #[test]
+    fn far_jump_write_refused() {
+        let mut r = Ring::new(2, 1 << 20);
+        assert!(!r.write(1 << 40, b"abcd", Instant::now()));
+        assert!(r.buf.capacity() < 1 << 20);
     }
 }

@@ -348,6 +348,29 @@ pub fn capture_area(area: Rect, origin: (i32, i32), scale: f32) -> Result<Vec<u8
     if kde_wayland() {
         return Err(kde_unsupported().into());
     }
+    match desktop() {
+        Desktop::Mac => return Err("not supported on macOS".into()),
+        Desktop::X11 => {
+            let shot = x11_capture()?.shot;
+            let (x, y) = (area.left as usize, area.top as usize);
+            let (w, h) = (area.width as usize, area.height as usize);
+            let full = shot.width as usize;
+            if area.left < 0
+                || area.top < 0
+                || x + w > full
+                || y + h > shot.height as usize
+                || shot.bgra.len() != full * shot.height as usize * 4
+            {
+                return Err(t("Снимок не прочитан").into());
+            }
+            let mut out = Vec::with_capacity(w * h * 4);
+            for row in y..y + h {
+                out.extend_from_slice(&shot.bgra[(row * full + x) * 4..(row * full + x + w) * 4]);
+            }
+            return Ok(out);
+        }
+        _ => {}
+    }
     let geo = geometry(area, origin, scale);
     let ppm = output("grim", &["-g", &geo, "-t", "ppm", "-"])?;
     let (bgra, ..) = ppm_to_bgra(&ppm).ok_or(t("Снимок не прочитан"))?;
@@ -393,8 +416,8 @@ pub fn copy_png(png: &[u8]) -> Result<(), String> {
             let file = runtime_dir().join("snapling-clip.png");
             std::fs::write(&file, png).map_err(|e| e.to_string())?;
             let script = format!(
-                "set the clipboard to (read (POSIX file \"{}\") as «class PNGf»)",
-                file.display()
+                "set the clipboard to (read (POSIX file {}) as «class PNGf»)",
+                quote(&file.display().to_string())
             );
             output("osascript", &["-e", &script]).map(|_| ())
         }
@@ -450,9 +473,17 @@ pub fn play(wav: &[u8]) -> Result<(), String> {
     }
 }
 
+fn quote(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
 pub fn notify(title: &str, body: &str) {
     let _ = if cfg!(target_os = "macos") {
-        let script = format!("display notification {:?} with title {:?}", body, title);
+        let script = format!(
+            "display notification {} with title {}",
+            quote(body),
+            quote(title)
+        );
         Command::new("osascript").args(["-e", &script]).spawn()
     } else {
         Command::new("notify-send")
@@ -464,7 +495,7 @@ pub fn notify(title: &str, body: &str) {
 /// Warns in a window when a dialog tool is there, in the notification otherwise.
 pub fn warn(text: &str) {
     let shown = if cfg!(target_os = "macos") {
-        let script = format!("display alert \"Snapling\" message {text:?}");
+        let script = format!("display alert \"Snapling\" message {}", quote(text));
         output("osascript", &["-e", &script]).is_ok()
     } else {
         output("zenity", &["--error", "--title=Snapling", "--text", text]).is_ok()
@@ -477,8 +508,10 @@ pub fn warn(text: &str) {
 
 pub fn ask(text: &str) -> bool {
     if cfg!(target_os = "macos") {
-        let script =
-            format!("display dialog {text:?} buttons {{\"Cancel\", \"OK\"}} default button \"OK\"");
+        let script = format!(
+            "display dialog {} buttons {{\"Cancel\", \"OK\"}} default button \"OK\"",
+            quote(text)
+        );
         return output("osascript", &["-e", &script]).is_ok();
     }
     output(
@@ -493,7 +526,10 @@ pub fn ask(text: &str) -> bool {
 pub fn to_trash(paths: &[&str]) {
     for p in paths {
         if cfg!(target_os = "macos") {
-            let script = format!("tell application \"Finder\" to delete POSIX file {p:?}");
+            let script = format!(
+                "tell application \"Finder\" to delete POSIX file {}",
+                quote(p)
+            );
             let _ = output("osascript", &["-e", &script]);
         } else {
             let _ = output("gio", &["trash", p]);

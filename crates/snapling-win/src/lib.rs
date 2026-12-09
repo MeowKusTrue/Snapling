@@ -1133,6 +1133,9 @@ unsafe fn draw_cursor(mem: windows::Win32::Graphics::Gdi::HDC, x: i32, y: i32) {
 
 /// BGRA of a desktop area, opaque.
 pub(crate) fn grab(x: i32, y: i32, w: i32, h: i32, cursor: bool) -> Result<Vec<u8>, String> {
+    if w <= 0 || h <= 0 || w > 32768 || h > 32768 {
+        return Err(format!("bad capture size {w}x{h}"));
+    }
     unsafe {
         let screen = GetDC(None);
         let mem = CreateCompatibleDC(Some(screen));

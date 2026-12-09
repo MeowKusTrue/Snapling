@@ -15,6 +15,42 @@ use snapling_translate::paddle;
 use snapling_unix as unix;
 use std::path::{Path, PathBuf};
 
+const LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+const UPDATE_EVERY: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+
+fn log_path() -> PathBuf {
+    app_dir("STATE").join("snapling.log")
+}
+
+fn init_log() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let path = log_path();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let too_big = std::fs::metadata(&path).is_ok_and(|m| m.len() > LOG_MAX_BYTES);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(!too_big)
+            .write(true)
+            .truncate(too_big)
+            .open(&path);
+        if let Ok(file) = file {
+            crate::crash::set_log(&file);
+            let _ = tracing_subscriber::fmt()
+                .with_writer(std::sync::Mutex::new(file))
+                .try_init();
+        }
+        std::panic::set_hook(Box::new(|p| {
+            let thread = std::thread::current();
+            tracing::error!("panic in thread {}: {p}", thread.name().unwrap_or("?"));
+            eprintln!("snapling: panic: {p}");
+        }));
+    });
+}
+
 fn config() -> Config {
     Config::load_or_create(&crate::ui::config_path()).unwrap_or_default()
 }
@@ -180,6 +216,7 @@ fn pin(img: &Shot) -> Result<(), String> {
 
 /// `snapling --pin <file>`: blocks until the pin is closed; a file from `temp_dir` then goes.
 pub fn run_pin(path: &Path) {
+    init_log();
     let res = storage::load_bgra(path).and_then(|(bgra, width, height)| {
         crate::pin_ui::run(Shot {
             x: 0,
@@ -305,6 +342,7 @@ fn start_replay(cfg: &Config) {
             )
         });
     if let Err(e) = started {
+        tracing::warn!("replay: {e}");
         unix::warn(&e);
     }
 }
@@ -331,7 +369,12 @@ fn long_shot(cap: &unix::Capture, img: &Shot) -> Result<Shot, String> {
     not_recording()?;
     let area = area_of(img);
     let (origin, scale) = (cap.origin, cap.scale);
+    let size = img.width as usize * img.height as usize * 4;
+    let bad = || t("Снимок не прочитан").to_string();
     let first = unix::capture_area(area, origin, scale)?;
+    if first.len() != size {
+        return Err(bad());
+    }
     let mut stitched = Stitcher::new(&first, img.width, img.height);
     for _ in 0..SCROLL_STEPS {
         if stitched.rows() >= MAX_ROWS {
@@ -340,6 +383,9 @@ fn long_shot(cap: &unix::Capture, img: &Shot) -> Result<Shot, String> {
         unix::scroll_down(area, origin, scale)?;
         std::thread::sleep(SCROLL_WAIT);
         let frame = unix::capture_area(area, origin, scale)?;
+        if frame.len() != size {
+            return Err(bad());
+        }
         if !matches!(stitched.add(&frame), Added::Grew(_)) {
             break;
         }
@@ -416,7 +462,11 @@ fn region(cfg: &Config, auto: Option<Outcome>) -> Result<bool, String> {
         translate: cfg.capture.translate,
         ..Options::default()
     };
-    let ended = snapling_overlay::run(cap.shot.clone(), opts)?;
+    let ended = snapling_overlay::run(
+        cap.shot.clone(),
+        opts,
+        Some(crate::editor::lookup_selection),
+    )?;
     let path = crate::ui::config_path();
     let prefs = ended.prefs;
     if prefs.picker != cfg.capture.picker {
@@ -424,6 +474,9 @@ fn region(cfg: &Config, auto: Option<Outcome>) -> Result<bool, String> {
     }
     if prefs.color_format != cfg.capture.color_format {
         Config::update(&path, "capture", "color_format", prefs.color_format.key())?;
+    }
+    if prefs.translate != cfg.capture.translate {
+        Config::update(&path, "capture", "translate", prefs.translate)?;
     }
     if prefs.blur.gauss != cfg.blur.gauss {
         Config::update(&path, "blur", "gauss", prefs.blur.gauss)?;
@@ -472,6 +525,7 @@ pub fn run_flag(flag: &str) -> Option<i32> {
     if !ACTIONS.contains(&flag) {
         return None;
     }
+    init_log();
     let cfg = config();
     if flag == "--folder" {
         return Some(
@@ -564,11 +618,13 @@ fn argb(rgba: &[u8]) -> Vec<u8> {
 
 /// No flag: the tray where there is one. It also opens the welcome screen once.
 pub fn run_tray() {
+    init_log();
     #[cfg(target_os = "linux")]
     let instance = match unix::update::Instance::acquire() {
         Ok(Some(instance)) => instance,
         Ok(None) => return,
         Err(e) => {
+            tracing::error!("single instance: {e}");
             unix::warn(&e);
             return;
         }
@@ -578,6 +634,7 @@ pub fn run_tray() {
         match unix::kde_keys::Keys::start(crate::ui::config_path()) {
             Ok(keys) => Some(keys),
             Err(e) => {
+                tracing::error!("kde keys: {e}");
                 unix::warn(&e);
                 return;
             }
@@ -588,12 +645,24 @@ pub fn run_tray() {
     let cfg = config();
     let _ = std::fs::remove_dir_all(models_dir().join("update"));
     #[cfg(target_os = "linux")]
-    if cfg.ui.check_updates
-        && let Ok(exe) = std::env::current_exe()
-    {
-        let _ = std::process::Command::new(exe)
-            .arg("--check-updates")
-            .spawn();
+    if let Ok(exe) = std::env::current_exe() {
+        let exe = std::path::PathBuf::from(
+            exe.to_string_lossy()
+                .trim_end_matches(" (deleted)")
+                .to_string(),
+        );
+        std::thread::spawn(move || {
+            loop {
+                if config().ui.check_updates
+                    && let Ok(mut child) = std::process::Command::new(&exe)
+                        .arg("--check-updates")
+                        .spawn()
+                {
+                    let _ = child.wait();
+                }
+                std::thread::sleep(UPDATE_EVERY);
+            }
+        });
     }
     let now = history::time_string(stamp());
     if let Ok(old) = history::prune(&history_file(), &now, cfg.history.keep_days)
@@ -609,8 +678,12 @@ pub fn run_tray() {
     if !cfg.ui.welcomed {
         let path = crate::ui::config_path();
         let _ = Config::update(&path, "ui", "welcomed", true);
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = std::process::Command::new(exe).arg("--welcome").spawn();
+        if let Ok(exe) = std::env::current_exe()
+            && let Ok(mut child) = std::process::Command::new(exe).arg("--welcome").spawn()
+        {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
         }
     }
     #[cfg(target_os = "linux")]
@@ -636,6 +709,7 @@ pub fn run_tray() {
         let shutdown = Some(instance.shutdown_flag());
         start_replay(&cfg);
         if let Err(e) = snapling_unix::tray::run_forever(rows, argb(&icon), shutdown) {
+            tracing::error!("tray: {e}");
             unix::warn(&e);
         }
         unix::replay_stop();
@@ -648,6 +722,7 @@ pub fn run_tray() {
 }
 
 pub fn editor_hooks() -> crate::editor::Hooks {
+    init_log();
     crate::editor::Hooks {
         copy: copy_shot,
         save: |bgra, w, h, app| {
@@ -705,6 +780,7 @@ pub fn editor_hooks() -> crate::editor::Hooks {
 const PROXY: &str = "proxy";
 
 pub fn settings_hooks() -> crate::settings::Hooks {
+    init_log();
     crate::settings::Hooks {
         warn: unix::warn,
         autostart: unix::autostart,
@@ -734,7 +810,7 @@ pub fn settings_hooks() -> crate::settings::Hooks {
         open: unix::open,
         pick_toml: || unix::pick_file("toml"),
         save_toml: || unix::save_file("snapling-settings.toml"),
-        log: PathBuf::new(),
+        log: log_path(),
         default_dir: || unix::pictures_dir().map(|p| p.join("Snapling")),
         pick_wav: || unix::pick_file("wav"),
         preview: |cfg, s| unix::play(&sound::load(cfg, s)?),
@@ -747,6 +823,7 @@ pub fn settings_hooks() -> crate::settings::Hooks {
 }
 
 pub fn history_hooks() -> crate::history_ui::Hooks {
+    init_log();
     crate::history_ui::Hooks {
         file: history_file(),
         now: || history::time_string(stamp()),
@@ -784,6 +861,7 @@ pub fn history_hooks() -> crate::history_ui::Hooks {
 }
 
 pub fn text_hooks() -> crate::translate_ui::Hooks {
+    init_log();
     let cfg = config();
     crate::translate_ui::Hooks {
         spelling: unix::spelling::check,
@@ -823,12 +901,13 @@ fn run_update(path: &Path) -> Result<(), String> {
 
 #[cfg(target_os = "linux")]
 pub fn check_updates() {
+    init_log();
     let cfg = config();
     let proxy = unix::secret_get(PROXY);
     let release = match snapling_translate::latest_release_with_proxy(proxy.as_deref()) {
         Ok(Some(r)) if snapling_translate::is_newer(&r.tag, snapling_core::VERSION) => r,
         Ok(_) => return,
-        Err(e) => return eprintln!("snapling: update check: {e}"),
+        Err(e) => return tracing::warn!("update check: {e}"),
     };
     let updatable = can_update();
     if !cfg.ui.auto_update || !updatable {
@@ -847,7 +926,7 @@ pub fn check_updates() {
         return;
     }
     let Some(setup) = release.linux else {
-        return eprintln!("snapling: update: no Linux build for this architecture");
+        return tracing::warn!("update: no Linux build for this architecture");
     };
     let staged = match snapling_translate::download_setup_with_proxy(
         &setup,
@@ -856,7 +935,7 @@ pub fn check_updates() {
         proxy.as_deref(),
     ) {
         Ok(path) => path,
-        Err(e) => return eprintln!("snapling: update download: {e}"),
+        Err(e) => return tracing::warn!("update download: {e}"),
     };
     if let Err(e) = run_update(&staged) {
         unix::notify("Snapling", &e);

@@ -1085,8 +1085,11 @@ fn draw_step(pm: &mut PixmapMut<'_>, c: Pt, n: u32, style: StepStyle, e: &Elemen
 /// Background and text colors of an OCR line `[x, y, w, h]` in a BGRA picture: the background
 /// is the median of the ring just outside the box, the ink the pixels inside furthest from it.
 pub fn patch_colors(bgra: &[u8], w: u32, h: u32, b: [u32; 4]) -> ([u8; 3], [u8; 3]) {
+    if w == 0 || h == 0 {
+        return ([255; 3], [0; 3]);
+    }
     let px = |x: u32, y: u32| {
-        let i = ((y.min(h - 1) * w + x.min(w - 1)) * 4) as usize;
+        let i = (y.min(h - 1) as usize * w as usize + x.min(w - 1) as usize) * 4;
         [bgra[i + 2], bgra[i + 1], bgra[i]]
     };
     let [x0, y0, bw, bh] = b;
@@ -1280,11 +1283,11 @@ pub fn export(base: &Pixmap, doc: &Doc) -> (Vec<u8>, u32, u32) {
         }
         None => (pm, x0, y0, x1, y1),
     };
-    let w = pm.width();
-    let mut out = Vec::with_capacity(((x1 - x0) * (y1 - y0) * 4) as usize);
+    let w = pm.width() as usize;
+    let mut out = Vec::with_capacity((x1 - x0) as usize * (y1 - y0) as usize * 4);
     let data = pm.data();
-    for y in y0..y1 {
-        let row = &data[((y * w + x0) * 4) as usize..((y * w + x1) * 4) as usize];
+    for y in y0 as usize..y1 as usize {
+        let row = &data[(y * w + x0 as usize) * 4..(y * w + x1 as usize) * 4];
         for px in row.as_chunks::<4>().0 {
             out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
         }

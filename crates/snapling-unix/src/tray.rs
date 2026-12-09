@@ -57,8 +57,12 @@ impl Tray for Snapling {
 }
 
 fn run(flag: &str) {
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe).arg(flag).spawn();
+    if let Ok(exe) = std::env::current_exe()
+        && let Ok(mut child) = std::process::Command::new(exe).arg(flag).spawn()
+    {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
     }
 }
 

@@ -62,14 +62,33 @@ pub(crate) fn placed_elements(placed: Vec<Placed>) -> Vec<Element> {
 }
 
 /// What the capture overlay reads in a finished selection: translated lines and a QR code.
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn lookup_selection(
     bgra: &[u8],
     w: u32,
     h: u32,
     translate: bool,
 ) -> (Vec<Element>, bool) {
-    let qr = snapling_core::qr::decode(bgra, w, h).is_ok_and(|found| !found.is_empty());
+    let long = w.max(h);
+    let qr = if long > 2560 {
+        let (nw, nh) = (
+            (w as u64 * 2560 / long as u64).max(1) as u32,
+            (h as u64 * 2560 / long as u64).max(1) as u32,
+        );
+        let mut small = Vec::with_capacity(nw as usize * nh as usize * 4);
+        for y in 0..nh {
+            for x in 0..nw {
+                let at = ((y as u64 * h as u64 / nh as u64) * w as u64
+                    + x as u64 * w as u64 / nw as u64) as usize
+                    * 4;
+                small.extend_from_slice(&bgra[at..at + 4]);
+            }
+        }
+        snapling_core::qr::decode_quick(&small, nw, nh)
+    } else {
+        snapling_core::qr::decode_quick(bgra, w, h)
+    }
+    .is_ok_and(|found| !found.is_empty());
     if !translate {
         return (Vec::new(), qr);
     }
@@ -100,6 +119,13 @@ pub(crate) fn place_lines(
     }
     let texts: Vec<String> = found.iter().map(|(s, _)| s.clone()).collect();
     let done = translate(&texts)?;
+    if done.len() != found.len() {
+        return Err(format!(
+            "translation returned {} lines for {}",
+            done.len(),
+            found.len()
+        ));
+    }
     Ok(found
         .into_iter()
         .zip(done)
@@ -119,6 +145,27 @@ pub(crate) fn place_lines(
             }
         })
         .collect())
+}
+
+/// The picture as a texture image, shrunk to the GPU's side limit.
+fn texture_image(ctx: &egui::Context, rgba: &[u8], w: usize, h: usize) -> ColorImage {
+    let max = ctx.input(|i| i.max_texture_side);
+    if w <= max && h <= max {
+        return ColorImage::from_rgba_unmultiplied([w, h], rgba);
+    }
+    let k = max as f32 / w.max(h) as f32;
+    let (nw, nh) = (
+        ((w as f32 * k) as usize).max(1),
+        ((h as f32 * k) as usize).max(1),
+    );
+    let mut small = Vec::with_capacity(nw * nh * 4);
+    for y in 0..nh {
+        for x in 0..nw {
+            let at = (y * h / nh * w + x * w / nw) * 4;
+            small.extend_from_slice(&rgba[at..at + 4]);
+        }
+    }
+    ColorImage::from_rgba_unmultiplied([nw, nh], &small)
 }
 
 const COLORS: [[u8; 3]; 8] = [
@@ -469,8 +516,10 @@ impl Editor {
         self.status = match found {
             Some(Ok(Ok(placed))) if !placed.is_empty() => {
                 let count = placed.len();
-                self.history
-                    .change(|d| d.elements.extend(placed_elements(placed)));
+                self.history.change(|d| {
+                    d.elements.retain(|e| !matches!(e.kind, Kind::Patch(..)));
+                    d.elements.extend(placed_elements(placed));
+                });
                 self.picked = None;
                 self.dirty = true;
                 tf("Переведено строк: {n}", &[("n", &count)])
@@ -1176,7 +1225,7 @@ impl Editor {
                 p.swap(0, 2);
             }
             let size = [w as usize, h as usize];
-            let img = ColorImage::from_rgba_unmultiplied(size, &rgba);
+            let img = texture_image(ui.ctx(), &rgba, size[0], size[1]);
             let tex = match self.styled.take() {
                 Some((mut t, ..)) => {
                     t.set(img, TextureOptions::LINEAR);
@@ -1345,9 +1394,11 @@ impl Editor {
         let (iw, ih) = (self.base.width() as f32, self.base.height() as f32);
         if self.dirty || self.tex.is_none() {
             let pm = annotate::compose(&self.base, &self.history.doc);
-            let img = ColorImage::from_rgba_unmultiplied(
-                [pm.width() as usize, pm.height() as usize],
+            let img = texture_image(
+                ui.ctx(),
                 pm.data(),
+                pm.width() as usize,
+                pm.height() as usize,
             );
             match &mut self.tex {
                 Some(t) => t.set(img, TextureOptions::LINEAR),

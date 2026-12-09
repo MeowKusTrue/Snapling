@@ -113,9 +113,13 @@ pub fn show(area: Rect, scrolling: bool) {
     ASKED.set(None);
     SCROLLING.set(scrolling);
     SCALE.set(s);
+    let (fw, fh) = (area.width + EDGE * 2, area.height + EDGE * 2);
+    let dim = |v: i32| u32::try_from(v).ok().filter(|v| *v > 0 && *v < 16384);
+    let (Some(fwu), Some(fhu)) = (dim(fw), dim(fh)) else {
+        return;
+    };
     BEGIN.set(Some(Instant::now()));
     PAUSED.set(None);
-    let (fw, fh) = (area.width + EDGE * 2, area.height + EDGE * 2);
     let (pw, ph) = ((PILL_SIZE.0 * s) as i32, (PILL_SIZE.1 * s) as i32);
     let px = (area.left + (area.width - pw) / 2).max(work.left);
     let above = area.top - ph - EDGE * 3;
@@ -132,7 +136,7 @@ pub fn show(area: Rect, scrolling: bool) {
         place(frame, area.left - EDGE, area.top - EDGE, fw, fh);
         place(pill, px, py, pw, ph);
     }
-    blit(frame, fw as u32, fh as u32, draw_rec_frame);
+    blit(frame, fwu, fhu, draw_rec_frame);
     render_pill();
     unsafe {
         let _ = ShowWindow(frame, SW_SHOWNOACTIVATE);

@@ -7,7 +7,7 @@ use snapling_core::annotate::{ArrowStyle, BlurStyle, DrawStyle, Element, Head, S
 use snapling_core::color::ColorFormat;
 use snapling_core::i18n::t;
 use snapling_core::selection::{Point, Rect};
-use snapling_scene::session::{Key, Mods, Options, Pointer, Session, Shot, Step};
+use snapling_scene::session::{Key, Lookup, Mods, Options, Pointer, Session, Shot, Step};
 pub use snapling_scene::session::{Outcome, Prefs};
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -64,6 +64,7 @@ static LOOKUP: std::sync::OnceLock<LookupFn> = std::sync::OnceLock::new();
 /// The newest reply: ticket, session request, lines, QR found.
 type Looked = (u64, u64, Vec<Element>, bool);
 static LOOKED: std::sync::Mutex<Option<Looked>> = std::sync::Mutex::new(None);
+static WORKER: std::sync::OnceLock<Sender<(isize, u64, Lookup)>> = std::sync::OnceLock::new();
 /// Unique across overlay openings, so a late worker reply cannot enter a new session.
 static NEXT_UIA_REQUEST: AtomicU64 = AtomicU64::new(1);
 
@@ -139,13 +140,26 @@ fn pump(s: &mut State) {
         let ticket = NEXT_UIA_REQUEST.fetch_add(1, Ordering::Relaxed);
         s.lookup_ticket = ticket;
         let hwnd = HWND_OVERLAY.get().0 as isize;
-        std::thread::spawn(move || {
-            let (lines, qr) = read(&look.bgra, look.width, look.height, look.translate);
-            if let Ok(mut slot) = LOOKED.lock() {
-                *slot = Some((ticket, look.seq, lines, qr));
-            }
-            let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_LOOKUP, WPARAM(0), LPARAM(0)) };
+        let tx = WORKER.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<(isize, u64, Lookup)>();
+            std::thread::spawn(move || {
+                while let Ok(mut req) = rx.recv() {
+                    while let Ok(newer) = rx.try_recv() {
+                        req = newer;
+                    }
+                    let (hwnd, ticket, look) = req;
+                    let (lines, qr) = read(&look.bgra, look.width, look.height, look.translate);
+                    if let Ok(mut slot) = LOOKED.lock() {
+                        *slot = Some((ticket, look.seq, lines, qr));
+                    }
+                    let _ = unsafe {
+                        PostMessageW(Some(HWND(hwnd as _)), WM_LOOKUP, WPARAM(0), LPARAM(0))
+                    };
+                }
+            });
+            tx
         });
+        let _ = tx.send((hwnd, ticket, look));
     }
     let prefs = s.session.prefs();
     if prefs != s.prefs {

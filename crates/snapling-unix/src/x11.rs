@@ -13,6 +13,9 @@ pub fn root_image() -> Result<(Vec<u8>, u32, u32), String> {
         .reply()
         .map_err(|e| e.to_string())?;
     let mut bgra = image.data;
+    if bgra.len() != usize::from(w) * usize::from(h) * 4 {
+        return Err("X11 returned an unexpected pixel format".into());
+    }
     for px in bgra.as_chunks_mut::<4>().0 {
         px[3] = 255;
     }

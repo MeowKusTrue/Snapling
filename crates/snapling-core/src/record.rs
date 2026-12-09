@@ -119,6 +119,9 @@ impl Stitcher {
 
     pub fn add(&mut self, bgra: &[u8]) -> Added {
         let h = self.height;
+        if bgra.len() != self.width * h * 4 {
+            return Added::Lost;
+        }
         let next = self.hashes(bgra);
         let top = self
             .last

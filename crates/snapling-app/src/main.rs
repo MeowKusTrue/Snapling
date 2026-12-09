@@ -4,6 +4,7 @@
 mod app_unix;
 #[cfg(windows)]
 mod app_win;
+mod crash;
 #[cfg(windows)]
 mod cut_ui;
 mod editor;
@@ -17,6 +18,9 @@ mod settings;
 mod studio_ui;
 mod translate_ui;
 mod ui;
+
+#[global_allocator]
+static ALLOC: crash::Logged = crash::Logged;
 
 /// `data` next to the exe when `portable.txt` lies there.
 fn portable_dir(exe: &std::path::Path) -> Option<std::path::PathBuf> {

@@ -2,6 +2,15 @@
 use crate::i18n::t;
 
 pub fn decode(bgra: &[u8], width: u32, height: u32) -> Result<Vec<String>, String> {
+    read(bgra, width, height, true)
+}
+
+/// Same without the slow inverted and harder passes, for a quick yes or no.
+pub fn decode_quick(bgra: &[u8], width: u32, height: u32) -> Result<Vec<String>, String> {
+    read(bgra, width, height, false)
+}
+
+fn read(bgra: &[u8], width: u32, height: u32, hard: bool) -> Result<Vec<String>, String> {
     let bytes = (width as usize)
         .checked_mul(height as usize)
         .and_then(|n| n.checked_mul(4));
@@ -16,8 +25,8 @@ pub fn decode(bgra: &[u8], width: u32, height: u32) -> Result<Vec<String>, Strin
         .collect();
     // Styled QR codes often use light/colored modules on dark backgrounds.
     let mut hints = rxing::DecodeHints {
-        TryHarder: Some(true),
-        AlsoInverted: Some(true),
+        TryHarder: Some(hard),
+        AlsoInverted: Some(hard),
         PossibleFormats: Some(std::collections::HashSet::from([
             rxing::BarcodeFormat::QR_CODE,
         ])),

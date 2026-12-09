@@ -179,7 +179,7 @@ impl Source {
                 let item = if idx == self.video {
                     let span = sample
                         .GetSampleDuration()
-                        .unwrap_or(10_000_000 / i64::from(self.fps));
+                        .unwrap_or(10_000_000 / i64::from(self.fps.max(1)));
                     self.frame(data).map(|bgra| Item::Video {
                         bgra,
                         w: self.width,

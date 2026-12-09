@@ -237,9 +237,13 @@ pub struct Hooks {
     pub gallery: fn() -> crate::history_ui::Hooks,
     /// Starts the downloaded installer and closes Snapling.
     pub run_update: fn(&Path) -> Result<(), String>,
-    /// Proxy of online translation, kept in Credential Manager: it may hold a password.
-    pub get_proxy: fn() -> Option<String>,
-    pub set_proxy: fn(&str) -> Result<String, String>,
+    /// Proxies of online translation by priority, kept in Credential Manager: they may hold a password.
+    pub get_proxies: fn() -> Vec<String>,
+    /// Saves the list normalized; empty lines are dropped.
+    pub set_proxies: fn(&[String]) -> Result<Vec<String>, String>,
+    /// API key of an online service; an empty value deletes it.
+    pub get_key: fn(Online) -> Option<String>,
+    pub set_key: fn(Online, &str) -> Result<(), String>,
     pub reserved: fn(&Hotkey) -> Option<&'static str>,
     pub open: fn(&Path),
     pub log: PathBuf,
@@ -472,7 +476,9 @@ struct Settings {
     recording: Option<(Action, std::time::Instant, bool)>,
     /// Why the last pressed combo was refused.
     refused: Option<(Action, String)>,
-    proxy: String,
+    proxies: Vec<String>,
+    /// Service, whether a key is stored for it, and the key being typed.
+    key: (Online, bool, String),
     /// Programs offered for `[app_audio] exe`; read again each time the list opens.
     audio_apps: Option<Vec<String>>,
     /// Programs offered for `[privacy] hide_apps`; read again each time the list opens.
@@ -609,7 +615,8 @@ impl Settings {
                 error: String::new(),
             },
             autostart: (hooks.autostart)(),
-            proxy: (hooks.get_proxy)().unwrap_or_default(),
+            proxies: (hooks.get_proxies)(),
+            key: (Online::Off, false, String::new()),
             audio_apps: None,
             window_apps: None,
             webcams: None,
@@ -646,11 +653,9 @@ impl Settings {
     fn check_update(&mut self) {
         let (tx, rx) = channel();
         let ctx = self.ctx.clone();
-        let proxy = (self.hooks.get_proxy)();
+        let proxy = (self.hooks.get_proxies)();
         std::thread::spawn(move || {
-            let _ = tx.send(snapling_translate::latest_release_with_proxy(
-                proxy.as_deref(),
-            ));
+            let _ = tx.send(snapling_translate::latest_release_with_proxy(&proxy));
             ctx.request_repaint();
         });
         self.update = Some(rx);
@@ -664,16 +669,12 @@ impl Settings {
         let dir = self.hooks.models.join("update");
         self.installed = Arc::default();
         let progress = self.installed.clone();
-        let proxy = (self.hooks.get_proxy)();
+        let proxy = (self.hooks.get_proxies)();
         let run = self.hooks.run_update;
         std::thread::spawn(move || {
-            let got = snapling_translate::download_setup_with_proxy(
-                &setup,
-                &dir,
-                &progress,
-                proxy.as_deref(),
-            )
-            .and_then(|path| run(&path));
+            let got =
+                snapling_translate::download_setup_with_proxy(&setup, &dir, &progress, &proxy)
+                    .and_then(|path| run(&path));
             let _ = tx.send(got);
             ctx.request_repaint();
         });
@@ -2750,18 +2751,7 @@ impl Settings {
                     .color(p.muted),
             );
         } else {
-            let keys = if cfg!(windows) {
-                t(
-                    "Ключ API вводится в окне перевода, хранится в диспетчере учётных данных \
-                     Windows, не попадает в логи и config.",
-                )
-            } else {
-                t(
-                    "Ключ API вводится в окне перевода, хранится в системном хранилище ключей, \
-                     не попадает в логи и config.",
-                )
-            };
-            ui.label(RichText::new(keys).size(ui::TEXT_S).color(p.muted));
+            self.key_field(ui, online);
             let note = if used > 0 {
                 tf(
                     "Для онлайн-перевода языки не нужны. Скачанные языки занимают {0} МБ.",
@@ -2773,29 +2763,45 @@ impl Settings {
             ui.label(RichText::new(note).size(ui::TEXT_S).color(p.muted));
         }
         egui::CollapsingHeader::new(t("Прокси")).show(ui, |ui| {
-            let r = ui.add(
-                TextEdit::singleline(&mut self.proxy)
-                    .font(ui::mono(ui::TEXT_S))
-                    .password(true)
-                    .hint_text("127.0.0.1:1080 · socks5://… · host:port:user:pass")
-                    .desired_width(f32::INFINITY)
-                    .margin(Margin::symmetric(12, 9)),
-            );
-            if r.lost_focus() {
-                match (self.hooks.set_proxy)(self.proxy.trim()) {
-                    Ok(url) => {
-                        self.proxy = url;
+            let (mut remove, mut save) = (None, false);
+            for (i, line) in self.proxies.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    let r = ui.add(
+                        TextEdit::singleline(line)
+                            .font(ui::mono(ui::TEXT_S))
+                            .password(true)
+                            .hint_text("127.0.0.1:1080 · socks5://… · host:port:user:pass")
+                            .desired_width(ui.available_width() - 48.0)
+                            .margin(Margin::symmetric(12, 9)),
+                    );
+                    save |= r.lost_focus();
+                    if ui::tone(ui, "×", Some(36.0), ui::BTN_S).clicked() {
+                        remove = Some(i);
+                    }
+                });
+            }
+            if let Some(i) = remove {
+                self.proxies.remove(i);
+                save = true;
+            }
+            if save {
+                match (self.hooks.set_proxies)(&self.proxies) {
+                    Ok(list) => {
+                        self.proxies = list;
                         self.store.error.clear();
                     }
                     Err(e) => self.store.error = e,
                 }
+            }
+            if ui::tone(ui, t("Добавить прокси"), None, ui::BTN_S).clicked() {
+                self.proxies.push(String::new());
             }
             ui.label(
                 RichText::new(t(
                     "Для онлайн-перевода и скачивания языков и моделей. Вставь как есть: \
                      host:port, с логином через @ или двоеточия, ссылку t.me/socks — приведу \
                      к нужному виду сам. Без схемы — http. Хранится там же, где ключ. Пусто — \
-                     без прокси.",
+                     без прокси. Если прокси не отвечает, берётся следующий по списку.",
                 ))
                 .size(ui::TEXT_S)
                 .color(p.muted),
@@ -3084,6 +3090,57 @@ impl Settings {
         r.inner.clicked().then_some(installed)
     }
 
+    fn key_field(&mut self, ui: &mut egui::Ui, service: Online) {
+        let p = ui::pal(ui.ctx());
+        if self.key.0 != service {
+            self.key = (
+                service,
+                (self.hooks.get_key)(service).is_some(),
+                String::new(),
+            );
+        }
+        ui.label(
+            RichText::new(crate::translate_ui::key_hint(service))
+                .size(ui::TEXT_S)
+                .color(p.muted),
+        );
+        ui.horizontal(|ui| {
+            let r = ui.add(
+                TextEdit::singleline(&mut self.key.2)
+                    .font(ui::mono(ui::TEXT_S))
+                    .password(true)
+                    .hint_text(if self.key.1 {
+                        "••••••••"
+                    } else {
+                        t("Ключ API")
+                    })
+                    .desired_width(ui.available_width() - 150.0)
+                    .margin(Margin::symmetric(12, 9)),
+            );
+            if r.lost_focus() && !self.key.2.trim().is_empty() {
+                match (self.hooks.set_key)(service, self.key.2.trim()) {
+                    Ok(()) => {
+                        self.key = (service, true, String::new());
+                        self.store.error.clear();
+                    }
+                    Err(e) => self.store.error = e,
+                }
+            }
+            if self.key.1 && ui::tone(ui, t("Удалить ключ"), None, ui::BTN_S).clicked() {
+                match (self.hooks.set_key)(service, "") {
+                    Ok(()) => self.key.1 = false,
+                    Err(e) => self.store.error = e,
+                }
+            }
+        });
+        let stored = if cfg!(windows) {
+            t("Ключ хранится в диспетчере учётных данных Windows, не попадает в логи и config.")
+        } else {
+            t("Ключ хранится в системном хранилище ключей, не попадает в логи и config.")
+        };
+        ui.label(RichText::new(stored).size(ui::TEXT_XS).color(p.muted));
+    }
+
     fn model_action(
         &mut self,
         ctx: &egui::Context,
@@ -3093,17 +3150,17 @@ impl Settings {
         use snapling_translate::{DIRECTIONS, paddle};
         match action {
             Some((None, false)) => {
-                let via = (self.hooks.get_proxy)();
+                let via = (self.hooks.get_proxies)();
                 let files = paddle::FILES.len();
                 self.start_fetch(ctx, paddle::FOLDER, files, move |models, progress| {
-                    paddle::download(models, via.as_deref(), progress)
+                    paddle::download(models, &via, progress)
                 });
             }
             Some((None, true)) => {
                 let _ = std::fs::remove_dir_all(root.join(paddle::FOLDER));
             }
             Some((Some(code), false)) => {
-                let via = (self.hooks.get_proxy)();
+                let via = (self.hooks.get_proxies)();
                 let of_code = |d: &&snapling_translate::Direction| d.from == code || d.to == code;
                 let files =
                     DIRECTIONS.iter().filter(of_code).count() * snapling_translate::FILES.len();
@@ -3111,9 +3168,7 @@ impl Settings {
                     DIRECTIONS
                         .iter()
                         .filter(|d| d.from == code || d.to == code)
-                        .try_for_each(|d| {
-                            snapling_translate::download(models, d, via.as_deref(), progress)
-                        })
+                        .try_for_each(|d| snapling_translate::download(models, d, &via, progress))
                 });
             }
             Some((Some(code), true)) => {

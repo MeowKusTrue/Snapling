@@ -207,11 +207,44 @@ fn agent_for(proxy: Option<ureq::Proxy>, limit: Option<std::time::Duration>) -> 
     )
 }
 
-fn update_proxy(proxy: Option<&str>) -> Result<Option<ureq::Proxy>, String> {
-    Ok(proxy
-        .map(parse_proxy)
-        .transpose()?
-        .or_else(ureq::Proxy::try_from_env))
+/// Runs `send` through each proxy in order, next one only after a transport failure
+/// (not an HTTP status). No proxies: direct, or the system proxy when `env`.
+/// The outer error is an unreadable proxy address; nothing here repeats an address.
+fn through<T>(
+    proxies: &[String],
+    env: bool,
+    mut send: impl FnMut(Option<ureq::Proxy>) -> Result<T, ureq::Error>,
+) -> Result<Result<T, ureq::Error>, String> {
+    if proxies.is_empty() {
+        return Ok(send(env.then(ureq::Proxy::try_from_env).flatten()));
+    }
+    let mut last = None;
+    for p in proxies {
+        match send(Some(parse_proxy(p)?)) {
+            Err(e) if !matches!(e, ureq::Error::StatusCode(_)) => last = Some(e),
+            done => return Ok(done),
+        }
+    }
+    Ok(Err(last.expect("proxies not empty")))
+}
+
+/// One proxy per line, blank lines skipped, each in `normalize_proxy` form;
+/// an old single value is a list of one. The error names the bad line.
+pub fn proxy_list(raw: &str) -> Result<Vec<String>, String> {
+    normalize_proxies(&raw.lines().map(str::to_string).collect::<Vec<_>>())
+}
+
+pub fn normalize_proxies(list: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for (i, raw) in list.iter().enumerate() {
+        if !raw.trim().is_empty() {
+            out.push(
+                normalize_proxy(raw)
+                    .map_err(|e| tf("Прокси {0}: {1}", &[("0", &(i + 1)), ("1", &e)]))?,
+            );
+        }
+    }
+    Ok(out)
 }
 
 /// `socks5://`, `socks4://`, `http://` or `https://`, login and password allowed.
@@ -362,18 +395,19 @@ pub fn online(
     text: &str,
     from: Lang,
     to: Lang,
-    proxy: Option<&str>,
+    proxies: &[String],
 ) -> Result<String, String> {
     let name = service.name();
     let (url, (header, auth), body) =
         request(service, key, text, from, to).ok_or(t("Онлайн-перевод выключен"))?;
-    let via = proxy.map(parse_proxy).transpose()?;
-    let through = via.is_some();
-    let resp = agent_via(via)
-        .post(url)
-        .header(header, auth)
-        .content_type("application/json")
-        .send(body);
+    let through_proxy = !proxies.is_empty();
+    let resp = through(proxies, false, |via| {
+        agent_via(via)
+            .post(&url)
+            .header(header, &auth)
+            .content_type("application/json")
+            .send(&body)
+    })?;
     let mut resp = match resp {
         Ok(r) => r,
         Err(ureq::Error::StatusCode(code)) => {
@@ -389,7 +423,7 @@ pub fn online(
                 c => tf("{0}: ошибка сервера {c}", &[("0", &name), ("c", &c)]),
             });
         }
-        Err(_) if through => return Err(tf("{0}: нет связи через прокси", &[("0", &name)])),
+        Err(_) if through_proxy => return Err(tf("{0}: нет связи через прокси", &[("0", &name)])),
         Err(e) => return Err(tf("{0}: нет связи ({e})", &[("0", &name), ("e", &e)])),
     };
     let json: serde_json::Value =
@@ -481,15 +515,17 @@ fn parse_release(json: &serde_json::Value) -> Option<Release> {
 /// Latest published version, `None` when nothing is published.
 /// Sends nothing but the request itself; call only on the user's click.
 pub fn latest_release() -> Result<Option<Release>, String> {
-    latest_release_with_proxy(None)
+    latest_release_with_proxy(&[])
 }
 
-pub fn latest_release_with_proxy(proxy: Option<&str>) -> Result<Option<Release>, String> {
-    let resp = agent_via(update_proxy(proxy)?)
-        .get(RELEASES)
-        .header("User-Agent", "Snapling")
-        .header("Accept", "application/vnd.github+json")
-        .call();
+pub fn latest_release_with_proxy(proxies: &[String]) -> Result<Option<Release>, String> {
+    let resp = through(proxies, true, |via| {
+        agent_via(via)
+            .get(RELEASES)
+            .header("User-Agent", "Snapling")
+            .header("Accept", "application/vnd.github+json")
+            .call()
+    })?;
     let mut resp = match resp {
         Ok(r) => r,
         Err(ureq::Error::StatusCode(404)) => return Ok(None),
@@ -587,14 +623,14 @@ pub fn download_setup(
     dir: &Path,
     progress: &Progress,
 ) -> Result<PathBuf, String> {
-    download_setup_with_proxy(setup, dir, progress, None)
+    download_setup_with_proxy(setup, dir, progress, &[])
 }
 
 pub fn download_setup_with_proxy(
     setup: &(String, String),
     dir: &Path,
     progress: &Progress,
-    proxy: Option<&str>,
+    proxies: &[String],
 ) -> Result<PathBuf, String> {
     if progress.cancelled() {
         return Err(t("Загрузка отменена").into());
@@ -603,9 +639,7 @@ pub fn download_setup_with_proxy(
     if !setup.0.starts_with(prefix) || !setup.1.starts_with(prefix) {
         return Err(t("Обновление должно быть из официального выпуска Snapling").into());
     }
-    let mut sums = agent_via(update_proxy(proxy)?)
-        .get(&setup.1)
-        .call()
+    let mut sums = through(proxies, true, |via| agent_via(via).get(&setup.1).call())?
         .map_err(|e| tf("Не удалось получить контрольную сумму ({e})", &[("e", &e)]))?;
     let text = sums.body_mut().read_to_string().map_err(err)?;
     let want = text
@@ -629,7 +663,7 @@ pub fn download_setup_with_proxy(
     if dest.is_file() && std::fs::remove_file(&dest).is_err() && file_sha256(&dest)? != want {
         return Err(t("Старый файл обновления не удалось заменить").into());
     }
-    fetch_file_with(&setup.0, &dest, &want, proxy, progress, true)?;
+    fetch_file_with(&setup.0, &dest, &want, proxies, progress, true)?;
     Ok(dest)
 }
 
@@ -645,7 +679,7 @@ fn file_sha256(path: &Path) -> Result<String, String> {
 pub fn download(
     models: &Path,
     d: &Direction,
-    proxy: Option<&str>,
+    proxies: &[String],
     progress: &Progress,
 ) -> Result<(), String> {
     let root = models.join(d.model());
@@ -655,7 +689,7 @@ pub fn download(
             &d.url(file),
             &root.join(file),
             d.sha256(file),
-            proxy,
+            proxies,
             progress,
         )?;
     }
@@ -667,17 +701,17 @@ pub(crate) fn fetch_file(
     url: &str,
     dest: &Path,
     want: &str,
-    proxy: Option<&str>,
+    proxies: &[String],
     progress: &Progress,
 ) -> Result<(), String> {
-    fetch_file_with(url, dest, want, proxy, progress, false)
+    fetch_file_with(url, dest, want, proxies, progress, false)
 }
 
 fn fetch_file_with(
     url: &str,
     dest: &Path,
     want: &str,
-    proxy: Option<&str>,
+    proxies: &[String],
     progress: &Progress,
     system_proxy: bool,
 ) -> Result<(), String> {
@@ -692,18 +726,15 @@ fn fetch_file_with(
         .map_or_else(String::new, |f| f.to_string_lossy().to_string());
     let part = dest.with_extension(format!("{}.part", std::process::id()));
     let fetch = || -> Result<(), String> {
-        let via = if system_proxy {
-            update_proxy(proxy)?
-        } else {
-            proxy.map(parse_proxy).transpose()?
-        };
-        let resp = agent_for(via, None)
-            .get(url)
-            .config()
-            .timeout_recv_body(Some(std::time::Duration::from_secs(30 * 60)))
-            .build()
-            .call()
-            .map_err(|e| format!("{file}: {e}"))?;
+        let resp = through(proxies, system_proxy, |via| {
+            agent_for(via, None)
+                .get(url)
+                .config()
+                .timeout_recv_body(Some(std::time::Duration::from_secs(30 * 60)))
+                .build()
+                .call()
+        })?
+        .map_err(|e| format!("{file}: {e}"))?;
         progress.begin(resp.body().content_length().unwrap_or(0));
         let mut body = resp.into_body().into_reader();
         let mut out = std::fs::File::create(&part).map_err(err)?;
@@ -948,6 +979,18 @@ mod tests {
     }
 
     #[test]
+    fn proxy_list_from_lines() {
+        assert_eq!(proxy_list("1.2.3.4:8080").unwrap(), ["http://1.2.3.4:8080"]);
+        assert_eq!(
+            proxy_list("1.2.3.4:8080\n\n  \nsocks5://h:1080/\n").unwrap(),
+            ["http://1.2.3.4:8080", "socks5://h:1080"]
+        );
+        assert!(proxy_list("").unwrap().is_empty());
+        let e = proxy_list("h:1\nftp://user:secret@h:21").unwrap_err();
+        assert!(e.contains('2') && !e.contains("secret"));
+    }
+
+    #[test]
     fn detects_the_alphabet() {
         assert_eq!(detect("Привет, мир"), "ru");
         assert_eq!(detect("Привіт, світе"), "uk");
@@ -1031,7 +1074,7 @@ mod tests {
             &("invalid-url".into(), "invalid-checksum".into()),
             &std::env::temp_dir(),
             &progress,
-            None,
+            &[],
         );
         assert!(result.is_err());
         assert!(progress.cancelled());
@@ -1145,7 +1188,7 @@ Cancel",
             let mut text = text.to_string();
             let t0 = std::time::Instant::now();
             for d in route(from, to) {
-                download(&models, d, None, &Progress::default()).unwrap();
+                download(&models, d, &[], &Progress::default()).unwrap();
                 text = Model::load(&models, d).unwrap().translate(&text).unwrap();
             }
             println!("{from}-{to} {:?}: {text}", t0.elapsed());

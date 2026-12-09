@@ -244,7 +244,7 @@ fn read_text(bgra: &[u8], width: u32, height: u32) -> Result<String, String> {
     // The user asked for text: the model (~11 MB, once) comes without a question.
     if !paddle::installed(&models) {
         let progress = snapling_translate::Progress::default();
-        paddle::download(&models, unix::secret_get(PROXY).as_deref(), &progress)?;
+        paddle::download(&models, &proxies(), &progress)?;
     }
     paddle::recognize(&models, bgra, width, height)
 }
@@ -774,7 +774,7 @@ pub fn editor_hooks() -> crate::editor::Hooks {
             let models = models_dir();
             if !paddle::installed(&models) {
                 let progress = snapling_translate::Progress::default();
-                paddle::download(&models, unix::secret_get(PROXY).as_deref(), &progress)?;
+                paddle::download(&models, &proxies(), &progress)?;
             }
             paddle::recognize_boxes(&models, bgra, width, height)
         },
@@ -783,6 +783,17 @@ pub fn editor_hooks() -> crate::editor::Hooks {
 }
 
 const PROXY: &str = "proxy";
+
+fn proxies() -> Vec<String> {
+    unix::secret_get(PROXY)
+        .and_then(|s| snapling_translate::proxy_list(&s).ok())
+        .unwrap_or_default()
+}
+
+fn set_proxies(list: &[String]) -> Result<Vec<String>, String> {
+    let list = snapling_translate::normalize_proxies(list)?;
+    unix::secret_set(PROXY, &list.join("\n")).map(|()| list)
+}
 
 pub fn settings_hooks() -> crate::settings::Hooks {
     init_log();
@@ -802,15 +813,10 @@ pub fn settings_hooks() -> crate::settings::Hooks {
         ask: unix::ask,
         gallery: history_hooks,
         run_update,
-        get_proxy: || unix::secret_get(PROXY),
-        set_proxy: |url| {
-            let url = if url.is_empty() {
-                String::new()
-            } else {
-                snapling_translate::normalize_proxy(url)?
-            };
-            unix::secret_set(PROXY, &url).map(|()| url)
-        },
+        get_proxies: proxies,
+        set_proxies,
+        get_key: |s| unix::secret_get(s.name()),
+        set_key: |s, k| unix::secret_set(s.name(), k),
         reserved: |_| None,
         open: unix::open,
         pick_toml: || unix::pick_file("toml"),
@@ -878,7 +884,7 @@ pub fn text_hooks() -> crate::translate_ui::Hooks {
         engine: Engine::Paddle.name(),
         get_key: |s| unix::secret_get(s.name()),
         set_key: |s, k| unix::secret_set(s.name(), k),
-        get_proxy: || unix::secret_get(PROXY),
+        get_proxy: proxies,
     }
 }
 
@@ -908,8 +914,8 @@ fn run_update(path: &Path) -> Result<(), String> {
 pub fn check_updates() {
     init_log();
     let cfg = config();
-    let proxy = unix::secret_get(PROXY);
-    let release = match snapling_translate::latest_release_with_proxy(proxy.as_deref()) {
+    let proxy = proxies();
+    let release = match snapling_translate::latest_release_with_proxy(&proxy) {
         Ok(Some(r)) if snapling_translate::is_newer(&r.tag, snapling_core::VERSION) => r,
         Ok(_) => return,
         Err(e) => return tracing::warn!("update check: {e}"),
@@ -937,7 +943,7 @@ pub fn check_updates() {
         &setup,
         &models_dir().join("update"),
         &Default::default(),
-        proxy.as_deref(),
+        &proxy,
     ) {
         Ok(path) => path,
         Err(e) => return tracing::warn!("update download: {e}"),

@@ -45,7 +45,7 @@ pub fn installed(models: &Path) -> bool {
 }
 
 /// Called only after the user agreed.
-pub fn download(models: &Path, proxy: Option<&str>, progress: &Progress) -> Result<(), String> {
+pub fn download(models: &Path, proxy: &[String], progress: &Progress) -> Result<(), String> {
     let root = models.join(FOLDER);
     std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
     for (file, remote, sha) in FILES {

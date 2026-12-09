@@ -27,6 +27,29 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const DEEPL_PROXY: &str = "DeepLProxy";
+
+fn proxies() -> Vec<String> {
+    snapling_win::secret::get(DEEPL_PROXY)
+        .and_then(|s| snapling_translate::proxy_list(&s).ok())
+        .unwrap_or_default()
+}
+
+fn set_proxies(list: &[String]) -> Result<Vec<String>, String> {
+    let list = snapling_translate::normalize_proxies(list)?;
+    if list.is_empty() {
+        snapling_win::secret::delete(DEEPL_PROXY);
+        return Ok(list);
+    }
+    snapling_win::secret::set(DEEPL_PROXY, &list.join("\n")).map(|()| list)
+}
+
+fn set_key(service: snapling_core::config::Online, key: &str) -> Result<(), String> {
+    if key.is_empty() {
+        snapling_win::secret::delete(service.name());
+        return Ok(());
+    }
+    snapling_win::secret::set(service.name(), key)
+}
 const LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
 const CONFIG_POLL_MS: u32 = 400;
 
@@ -730,9 +753,8 @@ fn read_text(img: &snapling_win::Image, lang: &str, paddle: bool) -> Result<Stri
     // The user asked for text: the model (~11 MB, once) comes without a question.
     if !engine::installed(&models) {
         info!("model download: {}", engine::FOLDER);
-        let proxy = snapling_win::secret::get(DEEPL_PROXY);
         let progress = snapling_translate::Progress::default();
-        engine::download(&models, proxy.as_deref(), &progress)?;
+        engine::download(&models, &proxies(), &progress)?;
     }
     engine::recognize(&models, &img.bgra, img.width, img.height)
 }
@@ -798,7 +820,7 @@ pub fn text_hooks() -> crate::translate_ui::Hooks {
         engine: cfg.ocr.engine.name(),
         get_key: |s| snapling_win::secret::get(s.name()),
         set_key: |s, k| snapling_win::secret::set(s.name(), k),
-        get_proxy: || snapling_win::secret::get(DEEPL_PROXY),
+        get_proxy: proxies,
     }
 }
 
@@ -902,9 +924,8 @@ pub fn editor_hooks() -> crate::editor::Hooks {
             use snapling_translate::paddle as engine;
             let models = models_dir();
             if !engine::installed(&models) {
-                let proxy = snapling_win::secret::get(DEEPL_PROXY);
                 let progress = snapling_translate::Progress::default();
-                engine::download(&models, proxy.as_deref(), &progress)?;
+                engine::download(&models, &proxies(), &progress)?;
             }
             engine::recognize_boxes(&models, bgra, width, height)
         },
@@ -945,15 +966,10 @@ pub fn settings_hooks() -> crate::settings::Hooks {
         ask: snapling_win::ask,
         gallery: history_hooks,
         run_update,
-        get_proxy: || snapling_win::secret::get(DEEPL_PROXY),
-        set_proxy: |url| {
-            if url.is_empty() {
-                snapling_win::secret::delete(DEEPL_PROXY);
-                return Ok(String::new());
-            }
-            let url = snapling_translate::normalize_proxy(url)?;
-            snapling_win::secret::set(DEEPL_PROXY, &url).map(|()| url)
-        },
+        get_proxies: proxies,
+        set_proxies,
+        get_key: |s| snapling_win::secret::get(s.name()),
+        set_key,
         reserved: hotkey::reserved_on_windows,
         open: open_path,
         log: app_dir("LOCALAPPDATA").join("snapling.log"),
@@ -2110,8 +2126,8 @@ const UPDATE_EVERY: std::time::Duration = std::time::Duration::from_secs(6 * 360
 static DECLINED: Mutex<String> = Mutex::new(String::new());
 
 fn offer_update() {
-    let proxy = snapling_win::secret::get(DEEPL_PROXY);
-    let release = match snapling_translate::latest_release_with_proxy(proxy.as_deref()) {
+    let proxy = proxies();
+    let release = match snapling_translate::latest_release_with_proxy(&proxy) {
         Ok(Some(release)) => release,
         Ok(None) => return,
         Err(e) => {

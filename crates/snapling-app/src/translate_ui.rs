@@ -25,8 +25,8 @@ pub struct Hooks {
     pub engine: &'static str,
     pub get_key: fn(Online) -> Option<String>,
     pub set_key: fn(Online, &str) -> Result<(), String>,
-    /// Proxy for online requests, from Credential Manager: it may hold a password.
-    pub get_proxy: fn() -> Option<String>,
+    /// Proxies for online requests in order of priority, from Credential Manager: they may hold a password.
+    pub get_proxy: fn() -> Vec<String>,
 }
 
 type Reply = (u64, Result<String, String>);
@@ -78,10 +78,25 @@ pub fn run(file: &Path, hooks: Hooks, text_only: bool) {
     }
 }
 
+/// Where to get the API key of the service.
+pub fn key_hint(service: Online) -> &'static str {
+    match service {
+        Online::Yandex => t(
+            "Создайте сервисный аккаунт в Yandex Cloud с ролью ai.translate.user и \
+             API-ключ для него. Перевод платный.",
+        ),
+        Online::Google => t(
+            "Включите Cloud Translation API в Google Cloud и создайте API-ключ в разделе \
+             Credentials. Перевод платный.",
+        ),
+        _ => t("Ключ есть в аккаунте DeepL → API Keys. Бесплатный ключ оканчивается на «:fx»."),
+    }
+}
+
 /// Loads each direction's model once and translates requests in order; a key = online.
 fn worker(
     models: PathBuf,
-    proxy: fn() -> Option<String>,
+    proxy: fn() -> Vec<String>,
     rx: Receiver<Job>,
     tx: Sender<Reply>,
     ctx: egui::Context,
@@ -91,15 +106,13 @@ fn worker(
         let (id, res) = match job {
             Job::Fetch(id, dirs, progress) => {
                 let via = proxy();
-                let got = dirs.iter().try_for_each(|d| {
-                    snapling_translate::download(&models, d, via.as_deref(), &progress)
-                });
+                let got = dirs
+                    .iter()
+                    .try_for_each(|d| snapling_translate::download(&models, d, &via, &progress));
                 (id, got.map(|()| String::new()))
             }
             Job::Text(id, from, to, text, Some((service, key))) => {
-                let proxy = proxy();
-                let proxy = proxy.as_deref();
-                let got = snapling_translate::online(service, &key, &text, from, to, proxy);
+                let got = snapling_translate::online(service, &key, &text, from, to, &proxy());
                 (id, got)
             }
             Job::Text(id, from, to, mut text, None) => {
@@ -458,19 +471,7 @@ impl Window {
                 &tf("Ключ {0} API", &[("0", &service.name())]),
                 ui::TEXT_L,
             );
-            ui.label(match service {
-                Online::Yandex => t(
-                    "Создайте сервисный аккаунт в Yandex Cloud с ролью ai.translate.user и \
-                     API-ключ для него. Перевод платный.",
-                ),
-                Online::Google => t(
-                    "Включите Cloud Translation API в Google Cloud и создайте API-ключ в разделе \
-                     Credentials. Перевод платный.",
-                ),
-                _ => t(
-                    "Ключ есть в аккаунте DeepL → API Keys. Бесплатный ключ оканчивается на «:fx».",
-                ),
-            });
+            ui.label(key_hint(service));
             ui.label(
                 egui::RichText::new(t(
                     "Хранится в диспетчере учётных данных Windows, не в файлах.",

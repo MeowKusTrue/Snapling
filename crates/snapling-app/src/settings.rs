@@ -277,34 +277,32 @@ pub enum Page {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Tab {
-    General,
     Capture,
+    Hotkeys,
     Record,
     Audio,
-    Effects,
     Replay,
-    Ocr,
-    Translate,
-    Hotkeys,
+    Text,
+    Notify,
+    General,
     Privacy,
     About,
 }
 
-const TABS: [(Tab, &str, &str); 11] = [
-    (Tab::General, icon::GEAR_SIX, n("Основные")),
+const TABS: [(Tab, &str, &str); 10] = [
     (Tab::Capture, icon::CORNERS_OUT, n("Снимки")),
-    (Tab::Record, icon::VIDEO_CAMERA, n("Запись")),
-    (Tab::Audio, icon::SPEAKER_HIGH, n("Звук")),
-    (Tab::Effects, icon::SPARKLE, n("Эффекты")),
-    (Tab::Replay, icon::GAME_CONTROLLER, n("Повтор и игры")),
-    (Tab::Ocr, icon::SCAN, n("Распознавание текста")),
-    (Tab::Translate, icon::TRANSLATE, n("Перевод")),
     (Tab::Hotkeys, icon::KEYBOARD, n("Горячие клавиши")),
-    (Tab::Privacy, icon::SHIELD_CHECK, n("Приватность")),
-    (Tab::About, icon::INFO, n("О программе")),
+    (Tab::Record, icon::VIDEO_CAMERA, n("Запись")),
+    (Tab::Audio, icon::SPEAKER_HIGH, n("Звук и камера")),
+    (Tab::Replay, icon::GAME_CONTROLLER, n("Повтор")),
+    (Tab::Text, icon::TRANSLATE, n("Текст и перевод")),
+    (Tab::Notify, icon::BELL, n("Уведомления и звуки")),
+    (Tab::General, icon::GEAR_SIX, n("Основные")),
+    (Tab::Privacy, icon::SHIELD_CHECK, n("Приватность и сеть")),
+    (Tab::About, icon::INFO, n("Программа")),
 ];
 
-const NAV_GROUPS: [(usize, &str); 3] = [(1, n("Захват")), (6, n("Текст")), (8, n("Программа"))];
+const NAV_GROUPS: [(usize, &str); 3] = [(0, n("Захват")), (5, n("Текст")), (6, n("Программа"))];
 /// Narrowest the settings panel gets by dragging its edge.
 const PANEL_MIN: f32 = 640.0;
 
@@ -419,7 +417,7 @@ pub fn open_record_tab() {
     ui::state_set_str("settings_tab_key", &format!("{:?}", Tab::Record));
 }
 
-/// `SNAP_TAB=<0-10>` opens that tab in debug builds, for `ui::preview`.
+/// `SNAP_TAB=<0-9>` opens that tab in debug builds, for `ui::preview`.
 fn first_tab() -> Tab {
     let preview = cfg!(debug_assertions)
         .then(|| std::env::var("SNAP_TAB").ok()?.parse::<usize>().ok())
@@ -427,14 +425,14 @@ fn first_tab() -> Tab {
         .and_then(|i| TABS.get(i));
     let saved = || {
         let key = ui::state_get_str("settings_tab_key")?;
-        let key = if matches!(key.as_str(), "Text" | "Models") {
-            "Ocr".to_string()
-        } else {
-            key
+        let key = match key.as_str() {
+            "Ocr" | "Translate" | "Models" => "Text",
+            "Effects" => "Record",
+            k => k,
         };
         TABS.iter().find(|t| format!("{:?}", t.0) == key)
     };
-    preview.or_else(saved).map_or(Tab::General, |t| t.0)
+    preview.or_else(saved).map_or(Tab::Capture, |t| t.0)
 }
 
 /// Writes keys and remembers the last failure for the status line.
@@ -767,13 +765,14 @@ impl Settings {
                         ui.spacing_mut().item_spacing.y = 14.0;
                         match self.tab {
                             Tab::General => self.general(ui),
+                            Tab::Notify => self.notify(ui),
                             Tab::Capture => self.capture(ui),
-                            Tab::Record | Tab::Audio | Tab::Effects | Tab::Replay => {
-                                self.record_tab(ui)
-                            }
+                            Tab::Record | Tab::Audio | Tab::Replay => self.record_tab(ui),
                             Tab::Hotkeys => self.hotkeys(ui),
-                            Tab::Ocr => self.ocr_tab(ui),
-                            Tab::Translate => self.translate_tab(ui),
+                            Tab::Text => {
+                                self.ocr_tab(ui);
+                                self.translate_tab(ui);
+                            }
                             Tab::Privacy => self.privacy(ui),
                             Tab::About => self.about(ui),
                         }
@@ -972,9 +971,14 @@ impl Settings {
     fn general(&mut self, ui: &mut egui::Ui) {
         let store = &mut self.store;
         ui::heading(ui, t("Основные"), ui::TEXT_XL);
+        caption(ui, t("Запуск"));
         card(ui, |ui| {
             Self::autostart_row(ui, &self.hooks, &mut self.autostart, store);
             divider(ui);
+            Self::language_row(ui, &mut self.cfg.ui.language, store);
+        });
+        caption(ui, t("Вид"));
+        card(ui, |ui| {
             row(ui, t("Тема"), "", |ui| {
                 let now = match self.cfg.ui.theme {
                     Theme::System => 0,
@@ -995,39 +999,6 @@ impl Settings {
                     ui::set_theme(ui.ctx(), t);
                 }
             });
-        });
-        card(ui, |ui| {
-            Self::language_row(ui, &mut self.cfg.ui.language, store);
-            divider(ui);
-            row(
-                ui,
-                t("Панель настроек"),
-                t("С какой стороны экрана выезжает"),
-                |ui| {
-                    let side = &mut self.cfg.ui.panel_side;
-                    let items = [t("Слева"), t("Справа")];
-                    let now = usize::from(*side == PanelSide::Right);
-                    if let Some(i) = segmented(ui, &items, now, 30.0) {
-                        *side = [PanelSide::Left, PanelSide::Right][i];
-                        store.set("ui", "panel_side", ["left", "right"][i]);
-                    }
-                },
-            );
-            divider(ui);
-            row(
-                ui,
-                t("Меню разделов"),
-                t("С какой стороны панели список разделов"),
-                |ui| {
-                    let side = &mut self.cfg.ui.nav_side;
-                    let items = [t("Слева"), t("Справа")];
-                    let now = usize::from(*side == PanelSide::Right);
-                    if let Some(i) = segmented(ui, &items, now, 30.0) {
-                        *side = [PanelSide::Left, PanelSide::Right][i];
-                        store.set("ui", "nav_side", ["left", "right"][i]);
-                    }
-                },
-            );
             divider(ui);
             row(ui, t("Значок в трее"), "", |ui| {
                 let modes = [
@@ -1043,7 +1014,40 @@ impl Settings {
                     store.set("ui", "tray_icon", modes[i].1);
                 }
             });
+            divider(ui);
+            row(
+                ui,
+                t("Сторона выезда настроек"),
+                "",
+                |ui| {
+                    let side = &mut self.cfg.ui.panel_side;
+                    let items = [t("Слева"), t("Справа")];
+                    let now = usize::from(*side == PanelSide::Right);
+                    if let Some(i) = segmented(ui, &items, now, 30.0) {
+                        *side = [PanelSide::Left, PanelSide::Right][i];
+                        store.set("ui", "panel_side", ["left", "right"][i]);
+                    }
+                },
+            );
+            divider(ui);
+            row(
+                ui,
+                t("Сторона списка разделов"),
+                "",
+                |ui| {
+                    let side = &mut self.cfg.ui.nav_side;
+                    let items = [t("Слева"), t("Справа")];
+                    let now = usize::from(*side == PanelSide::Right);
+                    if let Some(i) = segmented(ui, &items, now, 30.0) {
+                        *side = [PanelSide::Left, PanelSide::Right][i];
+                        store.set("ui", "nav_side", ["left", "right"][i]);
+                    }
+                },
+            );
         });
+    }
+
+    fn settings_file(&mut self, ui: &mut egui::Ui) {
         let store = &mut self.store;
         let mut imported = None;
         card(ui, |ui| {
@@ -1081,50 +1085,50 @@ impl Settings {
             ui::set_theme(ui.ctx(), cfg.ui.theme);
             self.cfg = cfg;
         }
+    }
+
+    fn notify(&mut self, ui: &mut egui::Ui) {
         let store = &mut self.store;
-        caption(ui, t("Отклик"));
+        ui::heading(ui, t("Уведомления и звуки"), ui::TEXT_XL);
+        caption(ui, t("Уведомление"));
         card(ui, |ui| {
             let title = t("Уведомление после снимка");
             let key = ("capture", "toast");
             Self::flag(ui, store, title, "", &mut self.cfg.capture.toast, key);
             divider(ui);
-            row(ui, t("Угол уведомления"), "", |ui| {
-                let names = [
-                    t("Справа снизу"),
-                    t("Слева снизу"),
-                    t("Справа сверху"),
-                    t("Слева сверху"),
-                    t("Своё место (перетащить)"),
-                ];
-                let all = [
-                    Corner::BottomRight,
-                    Corner::BottomLeft,
-                    Corner::TopRight,
-                    Corner::TopLeft,
-                    Corner::Free,
-                ];
-                let cap = &mut self.cfg.capture;
-                let now = all.iter().position(|c| *c == cap.toast_corner).unwrap_or(0);
-                egui::ComboBox::from_id_salt("toast_corner")
-                    .selected_text(names[now])
-                    .show_ui(ui, |ui| {
-                        for (c, name) in all.iter().zip(names) {
-                            if ui.selectable_label(cap.toast_corner == *c, name).clicked() {
-                                cap.toast_corner = *c;
-                                store.set("capture", "toast_corner", c.key());
+            row(
+                ui,
+                t("Положение уведомления"),
+                "",
+                |ui| {
+                    let names = [
+                        t("Справа снизу"),
+                        t("Слева снизу"),
+                        t("Справа сверху"),
+                        t("Слева сверху"),
+                        t("Своё место (перетащить)"),
+                    ];
+                    let all = [
+                        Corner::BottomRight,
+                        Corner::BottomLeft,
+                        Corner::TopRight,
+                        Corner::TopLeft,
+                        Corner::Free,
+                    ];
+                    let cap = &mut self.cfg.capture;
+                    let now = all.iter().position(|c| *c == cap.toast_corner).unwrap_or(0);
+                    egui::ComboBox::from_id_salt("toast_corner")
+                        .selected_text(names[now])
+                        .show_ui(ui, |ui| {
+                            for (c, name) in all.iter().zip(names) {
+                                if ui.selectable_label(cap.toast_corner == *c, name).clicked() {
+                                    cap.toast_corner = *c;
+                                    store.set("capture", "toast_corner", c.key());
+                                }
                             }
-                        }
-                    });
-            });
-            divider(ui);
-            row(ui, t("Сколько показывать, с"), "", |ui| {
-                let cap = &mut self.cfg.capture;
-                let mut secs = cap.toast_seconds.clamp(2, 60);
-                if ui.add(egui::Slider::new(&mut secs, 2..=60)).changed() {
-                    cap.toast_seconds = secs;
-                    store.set("capture", "toast_seconds", i64::from(secs));
-                }
-            });
+                        });
+                },
+            );
             divider(ui);
             row(ui, t("Монитор уведомления"), "", |ui| {
                 let mut all = vec![
@@ -1154,11 +1158,22 @@ impl Settings {
                     });
             });
             divider(ui);
+            row(ui, t("Сколько показывать, с"), "", |ui| {
+                let cap = &mut self.cfg.capture;
+                let mut secs = cap.toast_seconds.clamp(2, 60);
+                if ui.add(egui::Slider::new(&mut secs, 2..=60)).changed() {
+                    cap.toast_seconds = secs;
+                    store.set("capture", "toast_seconds", i64::from(secs));
+                }
+            });
+        });
+        caption(ui, t("Звуки"));
+        card(ui, |ui| {
             let s = &mut self.cfg.sound;
             Self::flag(
                 ui,
                 store,
-                t("Звуки"),
+                t("Включить звуки"),
                 "",
                 &mut s.enabled,
                 ("sound", "enabled"),
@@ -1330,34 +1345,7 @@ impl Settings {
     fn capture(&mut self, ui: &mut egui::Ui) {
         let p = ui::pal(ui.ctx());
         ui::heading(ui, t("Снимки"), ui::TEXT_XL);
-        caption(ui, t("Что попадает в кадр"));
-        let (store, pr) = (&mut self.store, &mut self.cfg.privacy);
-        card(ui, |ui| {
-            let v = &mut self.cfg.capture.cursor;
-            let hint = t("Для записи видео — отдельно, во вкладке «Запись».");
-            Self::flag(ui, store, t("Курсор мыши"), hint, v, ("capture", "cursor"));
-            divider(ui);
-            let title = t("Прятать окна Snapling");
-            let hint = t(
-                "Редактор, настройки, галерея не попадут ни в чужие записи, ни в снимки самого \
-                 Snapling. Открытые окна обновятся после перезапуска.",
-            );
-            Self::flag(
-                ui,
-                store,
-                title,
-                hint,
-                &mut pr.hide_windows,
-                ("privacy", "hide_windows"),
-            );
-            divider(ui);
-            let title = t("Прятать выделение и уведомления");
-            let hint =
-                t("Рамка выделения, уведомления и панель записи не видны в Discord, OBS и Teams.");
-            let v = &mut pr.hide_from_capture;
-            Self::flag(ui, store, title, hint, v, ("privacy", "hide_from_capture"));
-        });
-        caption(ui, t("Папка для сохранения"));
+        caption(ui, t("Сохранение"));
         self.folder_card(ui);
         let store = &mut self.store;
         let save = &mut self.cfg.save;
@@ -1420,25 +1408,6 @@ impl Settings {
                     );
                 });
         });
-        caption(ui, t("Размытие кистью"));
-        card(ui, |ui| {
-            let b = &mut self.cfg.blur;
-            row(ui, t("Вид"), "", |ui| {
-                let items = [t("Кубики"), t("Гаусс")];
-                if let Some(i) = segmented(ui, &items, usize::from(b.gauss), 30.0) {
-                    b.gauss = i == 1;
-                    store.set("blur", "gauss", b.gauss);
-                }
-            });
-            divider(ui);
-            row(ui, t("Сила"), "", |ui| {
-                let items = [t("Слабая"), t("Средняя"), t("Сильная")];
-                if let Some(i) = segmented(ui, &items, usize::from(b.strength.min(2)), 30.0) {
-                    b.strength = i as u8;
-                    store.set("blur", "strength", i as i64);
-                }
-            });
-        });
         caption(ui, t("После снимка"));
         card(ui, |ui| {
             let c = &mut self.cfg.capture;
@@ -1488,11 +1457,35 @@ impl Settings {
             Self::flag(
                 ui,
                 store,
-                t("Сразу копировать"),
+                t("Сразу копировать без панели"),
                 hint,
                 &mut c.instant_copy,
                 key,
             );
+        });
+        caption(ui, t("Выделение"));
+        card(ui, |ui| {
+            let c = &mut self.cfg.capture;
+            let key = ("capture", "loupe");
+            let hint = t("Пока выбираешь область. Клавиша I копирует цвет под курсором.");
+            Self::flag(ui, store, t("Лупа у курсора"), hint, &mut c.loupe, key);
+            divider(ui);
+            let key = ("capture", "picker");
+            let hint = t("Клик в выделении копирует цвет. Включается и кнопкой на панели.");
+            Self::flag(ui, store, t("Пипетка"), hint, &mut c.picker, key);
+            divider(ui);
+            row(ui, t("Формат цвета"), "", |ui| {
+                let items = ColorFormat::ALL.map(ColorFormat::label);
+                let now = c.color_format.index();
+                if let Some(i) = segmented(ui, &items, now, 30.0) {
+                    c.color_format = ColorFormat::ALL[i];
+                    store.set("capture", "color_format", c.color_format.key());
+                }
+            });
+            divider(ui);
+            let hint = t("Для записи видео — отдельно, во вкладке «Запись».");
+            let title = t("Курсор мыши на снимке");
+            Self::flag(ui, store, title, hint, &mut c.cursor, ("capture", "cursor"));
             divider(ui);
             row(
                 ui,
@@ -1508,23 +1501,25 @@ impl Settings {
                     }
                 },
             );
-            divider(ui);
-            let key = ("capture", "picker");
-            let hint = t("Клик в выделении копирует цвет. Включается и кнопкой на панели.");
-            Self::flag(ui, store, t("Пипетка"), hint, &mut c.picker, key);
-            divider(ui);
-            row(ui, t("Формат цвета"), "", |ui| {
-                let items = ColorFormat::ALL.map(ColorFormat::label);
-                let now = c.color_format.index();
-                if let Some(i) = segmented(ui, &items, now, 30.0) {
-                    c.color_format = ColorFormat::ALL[i];
-                    store.set("capture", "color_format", c.color_format.key());
+        });
+        caption(ui, t("Редактор"));
+        card(ui, |ui| {
+            let b = &mut self.cfg.blur;
+            row(ui, t("Размытие кистью"), "", |ui| {
+                let items = [t("Кубики"), t("Гаусс")];
+                if let Some(i) = segmented(ui, &items, usize::from(b.gauss), 30.0) {
+                    b.gauss = i == 1;
+                    store.set("blur", "gauss", b.gauss);
                 }
             });
             divider(ui);
-            let key = ("capture", "loupe");
-            let hint = t("Пока выбираешь область. Клавиша I копирует цвет под курсором.");
-            Self::flag(ui, store, t("Лупа у курсора"), hint, &mut c.loupe, key);
+            row(ui, t("Сила"), "", |ui| {
+                let items = [t("Слабая"), t("Средняя"), t("Сильная")];
+                if let Some(i) = segmented(ui, &items, usize::from(b.strength.min(2)), 30.0) {
+                    b.strength = i as u8;
+                    store.set("blur", "strength", i as i64);
+                }
+            });
         });
     }
 
@@ -1808,7 +1803,7 @@ impl Settings {
                 Self::flag(
                     ui,
                     store,
-                    t("Показывать курсор"),
+                    t("Курсор мыши в видео"),
                     "",
                     &mut rec.cursor,
                     ("record", "cursor"),
@@ -1821,6 +1816,38 @@ impl Settings {
                     t("Для мониторов с HDR в Windows: запись и скриншоты без тусклых цветов."),
                     &mut rec.hdr_tonemap,
                     ("record", "hdr_tonemap"),
+                );
+            });
+            caption(ui, t("Поведение"));
+            card(ui, |ui| {
+                let hint = if rec.max_seconds == 0 {
+                    t("Запись идёт, пока не нажмёшь стоп.")
+                } else {
+                    t("Запись закончится сама.")
+                };
+                row(ui, t("Останавливать"), hint, |ui| {
+                    let all = [0, 60, 120, 300];
+                    let now = all.iter().position(|v| *v == rec.max_seconds).unwrap_or(0);
+                    let items = [t("Вручную"), t("1 мин"), t("2 мин"), t("5 мин")];
+                    if let Some(i) = segmented(ui, &items, now, 30.0) {
+                        rec.max_seconds = all[i];
+                        store.set("record", "max_seconds", i64::from(all[i]));
+                    }
+                });
+                divider(ui);
+                row(
+                    ui,
+                    t("Отсчёт перед началом"),
+                    t("Успеть открыть нужное окно."),
+                    |ui| {
+                        let all = [0, 3, 5];
+                        let now = all.iter().position(|v| *v == rec.countdown).unwrap_or(0);
+                        let items = [t("Нет"), t("3 с"), t("5 с")];
+                        if let Some(i) = segmented(ui, &items, now, 30.0) {
+                            rec.countdown = all[i];
+                            store.set("record", "countdown", i64::from(all[i]));
+                        }
+                    },
                 );
             });
         }
@@ -1947,12 +1974,26 @@ impl Settings {
                 );
             });
         }
-        if tab == Tab::Effects && rec.format != RecordFormat::Mp4 {
+        if tab == Tab::Record && rec.format != RecordFormat::Mp4 {
+            caption(ui, t("Эффекты"));
             ui.label(t("Эффекты работают только в MP4."));
         }
-        if tab == Tab::Effects && rec.format == RecordFormat::Mp4 {
-            caption(ui, t("На записи"));
+        if tab == Tab::Record && rec.format == RecordFormat::Mp4 {
+            caption(ui, t("Эффекты"));
             card(ui, |ui| {
+                if cfg!(windows) {
+                    Self::flag(
+                        ui,
+                        store,
+                        t("Студийная запись: курсор и зум потом в редакторе"),
+                        t(
+                            "Без курсора в кадре; курсор, зум и фон делаются в окне «Обрезать». Автозум, кольца, веб-камера и клавиши при записи выключаются.",
+                        ),
+                        &mut rec.studio,
+                        ("record", "studio"),
+                    );
+                    divider(ui);
+                }
                 Self::flag(
                     ui,
                     store,
@@ -1998,183 +2039,135 @@ impl Settings {
                         }
                     });
                 }
-                if cfg!(windows) {
-                    divider(ui);
-                    Self::flag(
-                        ui,
-                        store,
-                        t("Студийная запись (курсор и зум в редакторе)"),
-                        t(
-                            "Без курсора в кадре; курсор, зум и фон делаются в окне «Обрезать». Автозум, кольца, веб-камера и клавиши при записи выключаются.",
-                        ),
-                        &mut rec.studio,
-                        ("record", "studio"),
-                    );
-                    divider(ui);
-                    Self::flag(
-                        ui,
-                        store,
-                        t("Веб-камера"),
-                        t(
-                            "Картинка с камеры в углу кадра. Камера включается только на время записи.",
-                        ),
-                        &mut rec.webcam,
-                        ("record", "webcam"),
-                    );
-                    divider(ui);
-                    Self::flag(
-                        ui,
-                        store,
-                        t("Отдельным файлом"),
-                        t("Чистое видео камеры рядом с записью — удобно для монтажа"),
-                        &mut rec.webcam_file,
-                        ("record", "webcam_file"),
-                    );
-                    if rec.webcam || rec.webcam_file {
-                        if cams.as_ref().is_none_or(|c| {
-                            c.0.is_empty() && c.1.elapsed() > std::time::Duration::from_secs(3)
-                        }) {
-                            *cams = Some((cams_hook(), std::time::Instant::now()));
-                        }
-                        let list = cams.as_ref().map_or(&[][..], |c| c.0.as_slice());
-                        divider(ui);
-                        {
-                            row(ui, t("Камера"), "", |ui| {
-                                if list.is_empty() {
-                                    ui.weak(t("Камера не найдена"));
-                                    return;
-                                }
-                                let shown = list
-                                    .iter()
-                                    .find(|c| c.1 == cam.device)
-                                    .unwrap_or(&list[0])
-                                    .0
-                                    .as_str();
-                                egui::ComboBox::from_id_salt("webcam_device")
-                                    .selected_text(shown)
-                                    .width(300.0)
-                                    .show_ui(ui, |ui| {
-                                        for (name, link) in list.iter() {
-                                            if ui
-                                                .selectable_label(cam.device == *link, name)
-                                                .clicked()
-                                            {
-                                                cam.device = link.clone();
-                                                store.set("webcam", "device", link.as_str());
-                                            }
-                                        }
-                                    });
-                            });
-                        }
-                        if rec.webcam {
-                            divider(ui);
-                            row(ui, t("Угол"), "", |ui| {
-                                let names = [
-                                    t("Справа снизу"),
-                                    t("Слева снизу"),
-                                    t("Справа сверху"),
-                                    t("Слева сверху"),
-                                ];
-                                let now = Corner::ALL
-                                    .iter()
-                                    .position(|c| *c == rec.webcam_corner)
-                                    .unwrap_or(0);
-                                egui::ComboBox::from_id_salt("webcam_corner")
-                                    .selected_text(names[now])
-                                    .show_ui(ui, |ui| {
-                                        for (c, name) in Corner::ALL.iter().zip(names) {
-                                            if ui
-                                                .selectable_label(rec.webcam_corner == *c, name)
-                                                .clicked()
-                                            {
-                                                rec.webcam_corner = *c;
-                                                store.set("record", "webcam_corner", c.key());
-                                            }
-                                        }
-                                    });
-                            });
-                            divider(ui);
-                            row(ui, t("Размер"), "", |ui| {
-                                let r = ui.add(
-                                    egui::Slider::new(&mut rec.webcam_size, 10..=50).suffix(" %"),
-                                );
-                                if r.drag_stopped() || (r.changed() && !r.dragged()) {
-                                    store.set("record", "webcam_size", i64::from(rec.webcam_size));
-                                }
-                            });
-                            divider(ui);
-                            row(ui, t("Форма"), "", |ui| {
-                                let items = [
-                                    t("Прямоугольник"),
-                                    t("Скруглённая"),
-                                    t("Круг"),
-                                    t("Квадрат"),
-                                ];
-                                let now = WebcamShape::ALL
-                                    .iter()
-                                    .position(|s| *s == rec.shape())
-                                    .unwrap_or(2);
-                                if let Some(i) = segmented(ui, &items, now, 30.0) {
-                                    let s = WebcamShape::ALL[i];
-                                    rec.webcam_shape = Some(s);
-                                    store.set("record", "webcam_shape", s.key());
-                                }
-                            });
-                            divider(ui);
-                            Self::flag(
-                                ui,
-                                store,
-                                t("Зеркало"),
-                                "",
-                                &mut rec.webcam_mirror,
-                                ("record", "webcam_mirror"),
-                            );
-                            divider(ui);
-                            Self::flag(
-                                ui,
-                                store,
-                                t("Рамка"),
-                                "",
-                                &mut rec.webcam_border,
-                                ("record", "webcam_border"),
-                            );
-                        }
-                    }
-                }
             });
         }
-        if tab == Tab::Record {
-            caption(ui, t("Поведение"));
+        if tab == Tab::Audio && cfg!(windows) && rec.format == RecordFormat::Mp4 {
+            caption(ui, t("Веб-камера"));
             card(ui, |ui| {
-                let hint = if rec.max_seconds == 0 {
-                    t("Запись идёт, пока не нажмёшь стоп.")
-                } else {
-                    t("Запись закончится сама.")
-                };
-                row(ui, t("Останавливать"), hint, |ui| {
-                    let all = [0, 60, 120, 300];
-                    let now = all.iter().position(|v| *v == rec.max_seconds).unwrap_or(0);
-                    let items = [t("Вручную"), t("1 мин"), t("2 мин"), t("5 мин")];
-                    if let Some(i) = segmented(ui, &items, now, 30.0) {
-                        rec.max_seconds = all[i];
-                        store.set("record", "max_seconds", i64::from(all[i]));
-                    }
-                });
-                divider(ui);
-                row(
+                Self::flag(
                     ui,
-                    t("Отсчёт перед началом"),
-                    t("Успеть открыть нужное окно."),
-                    |ui| {
-                        let all = [0, 3, 5];
-                        let now = all.iter().position(|v| *v == rec.countdown).unwrap_or(0);
-                        let items = [t("Нет"), t("3 с"), t("5 с")];
-                        if let Some(i) = segmented(ui, &items, now, 30.0) {
-                            rec.countdown = all[i];
-                            store.set("record", "countdown", i64::from(all[i]));
-                        }
-                    },
+                    store,
+                    t("Веб-камера"),
+                    t("Картинка с камеры в углу кадра. Камера включается только на время записи."),
+                    &mut rec.webcam,
+                    ("record", "webcam"),
                 );
+                divider(ui);
+                Self::flag(
+                    ui,
+                    store,
+                    t("Отдельным файлом"),
+                    t("Чистое видео камеры рядом с записью — удобно для монтажа"),
+                    &mut rec.webcam_file,
+                    ("record", "webcam_file"),
+                );
+                if rec.webcam || rec.webcam_file {
+                    if cams.as_ref().is_none_or(|c| {
+                        c.0.is_empty() && c.1.elapsed() > std::time::Duration::from_secs(3)
+                    }) {
+                        *cams = Some((cams_hook(), std::time::Instant::now()));
+                    }
+                    let list = cams.as_ref().map_or(&[][..], |c| c.0.as_slice());
+                    divider(ui);
+                    {
+                        row(ui, t("Камера"), "", |ui| {
+                            if list.is_empty() {
+                                ui.weak(t("Камера не найдена"));
+                                return;
+                            }
+                            let shown = list
+                                .iter()
+                                .find(|c| c.1 == cam.device)
+                                .unwrap_or(&list[0])
+                                .0
+                                .as_str();
+                            egui::ComboBox::from_id_salt("webcam_device")
+                                .selected_text(shown)
+                                .width(300.0)
+                                .show_ui(ui, |ui| {
+                                    for (name, link) in list.iter() {
+                                        if ui.selectable_label(cam.device == *link, name).clicked()
+                                        {
+                                            cam.device = link.clone();
+                                            store.set("webcam", "device", link.as_str());
+                                        }
+                                    }
+                                });
+                        });
+                    }
+                    if rec.webcam {
+                        divider(ui);
+                        row(ui, t("Угол"), "", |ui| {
+                            let names = [
+                                t("Справа снизу"),
+                                t("Слева снизу"),
+                                t("Справа сверху"),
+                                t("Слева сверху"),
+                            ];
+                            let now = Corner::ALL
+                                .iter()
+                                .position(|c| *c == rec.webcam_corner)
+                                .unwrap_or(0);
+                            egui::ComboBox::from_id_salt("webcam_corner")
+                                .selected_text(names[now])
+                                .show_ui(ui, |ui| {
+                                    for (c, name) in Corner::ALL.iter().zip(names) {
+                                        if ui
+                                            .selectable_label(rec.webcam_corner == *c, name)
+                                            .clicked()
+                                        {
+                                            rec.webcam_corner = *c;
+                                            store.set("record", "webcam_corner", c.key());
+                                        }
+                                    }
+                                });
+                        });
+                        divider(ui);
+                        row(ui, t("Размер"), "", |ui| {
+                            let r = ui
+                                .add(egui::Slider::new(&mut rec.webcam_size, 10..=50).suffix(" %"));
+                            if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                                store.set("record", "webcam_size", i64::from(rec.webcam_size));
+                            }
+                        });
+                        divider(ui);
+                        row(ui, t("Форма"), "", |ui| {
+                            let items = [
+                                t("Прямоугольник"),
+                                t("Скруглённая"),
+                                t("Круг"),
+                                t("Квадрат"),
+                            ];
+                            let now = WebcamShape::ALL
+                                .iter()
+                                .position(|s| *s == rec.shape())
+                                .unwrap_or(2);
+                            if let Some(i) = segmented(ui, &items, now, 30.0) {
+                                let s = WebcamShape::ALL[i];
+                                rec.webcam_shape = Some(s);
+                                store.set("record", "webcam_shape", s.key());
+                            }
+                        });
+                        divider(ui);
+                        Self::flag(
+                            ui,
+                            store,
+                            t("Зеркало"),
+                            "",
+                            &mut rec.webcam_mirror,
+                            ("record", "webcam_mirror"),
+                        );
+                        divider(ui);
+                        Self::flag(
+                            ui,
+                            store,
+                            t("Рамка"),
+                            "",
+                            &mut rec.webcam_border,
+                            ("record", "webcam_border"),
+                        );
+                    }
+                }
             });
         }
         if tab == Tab::Record && cfg!(windows) && rec.format == RecordFormat::Mp4 {
@@ -2243,29 +2236,34 @@ impl Settings {
                                 }
                             },
                         );
+                        divider(ui);
+                        row(
+                            ui,
+                            t("Сжатая копия, МБ"),
+                            t("Размер копии, которую делает кнопка «Сжать» у готового MP4."),
+                            |ui| {
+                                let all = [5, 8, 10, 25, 50];
+                                let now = all.iter().position(|v| *v == rec.share_mb);
+                                let items = ["5", "8", "10", "25", "50"];
+                                if let Some(i) =
+                                    segmented(ui, &items, now.unwrap_or(usize::MAX), 30.0)
+                                {
+                                    rec.share_mb = all[i];
+                                    store.set("record", "share_mb", i64::from(all[i]));
+                                }
+                            },
+                        );
                     });
                 });
         }
-        if tab == Tab::Replay && cfg!(windows) {
-            caption(ui, t("Сохранение"));
-            card(ui, |ui| {
-                row(
-                    ui,
-                    t("Сжать до, МБ"),
-                    t("Размер копии, которую делает кнопка «Сжать» у готового MP4."),
-                    |ui| {
-                        let all = [5, 8, 10, 25, 50];
-                        let now = all.iter().position(|v| *v == rec.share_mb);
-                        let items = ["5", "8", "10", "25", "50"];
-                        if let Some(i) = segmented(ui, &items, now.unwrap_or(usize::MAX), 30.0) {
-                            rec.share_mb = all[i];
-                            store.set("record", "share_mb", i64::from(all[i]));
-                        }
-                    },
-                );
-            });
-        }
         if tab == Tab::Replay {
+            if cfg!(windows) {
+                ui.label(
+                    RichText::new(t("Битрейт берётся из «Запись» → «Расширенные»."))
+                        .size(ui::TEXT_S)
+                        .color(ui::pal(ui.ctx()).muted),
+                );
+            }
             caption(ui, t("Повтор"));
             card(ui, |ui| {
                 Self::flag(
@@ -2552,7 +2550,8 @@ impl Settings {
     fn ocr_tab(&mut self, ui: &mut egui::Ui) {
         use snapling_translate::paddle;
         let p = ui::pal(ui.ctx());
-        ui::heading(ui, t("Распознавание текста"), ui::TEXT_XL);
+        ui::heading(ui, t("Текст и перевод"), ui::TEXT_XL);
+        caption(ui, t("Распознавание"));
         let root = self.hooks.models.clone();
         let installed = paddle::installed(&root);
         let paddle_on = !cfg!(windows) || self.cfg.ocr.engine == Engine::Paddle;
@@ -2617,7 +2616,7 @@ impl Settings {
     fn translate_tab(&mut self, ui: &mut egui::Ui) {
         use snapling_translate::{DIRECTIONS, LANGS, lang_name};
         let p = ui::pal(ui.ctx());
-        ui::heading(ui, t("Перевод"), ui::TEXT_XL);
+        caption(ui, t("Перевод"));
         ui::card(ui, |ui| {
             let hint = t(
                 "Текст в выделении сразу переводится поверх, снимок не нужен. В выделении включается клавишей T.",
@@ -2762,7 +2761,13 @@ impl Settings {
             };
             ui.label(RichText::new(note).size(ui::TEXT_S).color(p.muted));
         }
-        egui::CollapsingHeader::new(t("Прокси")).show(ui, |ui| {
+        let ctx = ui.ctx().clone();
+        self.model_action(&ctx, &root, action);
+    }
+
+    fn proxies(&mut self, ui: &mut egui::Ui) {
+        let p = ui::pal(ui.ctx());
+        ui.scope(|ui| {
             let (mut remove, mut save) = (None, false);
             for (i, line) in self.proxies.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
@@ -2807,8 +2812,6 @@ impl Settings {
                 .color(p.muted),
             );
         });
-        let ctx = ui.ctx().clone();
-        self.model_action(&ctx, &root, action);
     }
 
     fn privacy(&mut self, ui: &mut egui::Ui) {
@@ -2828,39 +2831,36 @@ impl Settings {
                             .color(p.ok),
                     );
                     ui.label(t(
-                        "Snapling выходит в сеть только для скачивания моделей, онлайн-перевода и \
-                         проверки обновлений — и только по твоей кнопке.",
+                        "В сеть ходит только онлайн-перевод, скачивание языков и моделей по кнопке \
+                         и проверка обновлений (её можно выключить в «Программе»).",
                     ));
                 });
             });
-        let store = &mut self.store;
+        let (store, pr) = (&mut self.store, &mut self.cfg.privacy);
+        caption(ui, t("Что скрывать"));
         card(ui, |ui| {
-            row(
-                ui,
-                t("Хранить записи галереи"),
-                "",
-                |ui| {
-                    let days = [0, 30, 90];
-                    let keep = &mut self.cfg.history.keep_days;
-                    let now = days.iter().position(|d| d == keep).unwrap_or(0);
-                    let items = [t("Всегда"), t("30 дней"), t("90 дней")];
-                    if let Some(i) = segmented(ui, &items, now, 30.0) {
-                        *keep = days[i];
-                        store.set("history", "keep_days", i64::from(days[i]));
-                    }
-                },
+            let title = t("Прятать окна Snapling");
+            let hint = t(
+                "Редактор, настройки, галерея не попадут ни в чужие записи, ни в снимки самого \
+                 Snapling. Открытые окна обновятся после перезапуска.",
             );
-            if self.cfg.history.keep_days > 0 {
-                divider(ui);
-                let title = t("Удалять и файлы снимков");
-                let hint =
-                    t("Когда срок вышел, файл уходит в корзину. Иначе он остаётся на диске.");
-                let v = &mut self.cfg.history.delete_files;
-                Self::flag(ui, store, title, hint, v, ("history", "delete_files"));
-            }
+            Self::flag(
+                ui,
+                store,
+                title,
+                hint,
+                &mut pr.hide_windows,
+                ("privacy", "hide_windows"),
+            );
+            divider(ui);
+            let title = t("Скрывать рамку и уведомления от записи экрана (Discord, OBS)");
+            let hint =
+                t("Рамка выделения, уведомления и панель записи не видны в Discord, OBS и Teams.");
+            let v = &mut pr.hide_from_capture;
+            Self::flag(ui, store, title, hint, v, ("privacy", "hide_from_capture"));
             divider(ui);
             let (list_hook, pick) = (self.hooks.window_apps, &mut self.window_apps);
-            let apps = &mut self.cfg.privacy.hide_apps;
+            let apps = &mut pr.hide_apps;
             let hint = t(
                 "Окна этих программ закрываются на скриншотах и записи. Системные уведомления \
                  Windows скрыть нельзя.",
@@ -2895,6 +2895,34 @@ impl Settings {
                 store.set("privacy", "hide_apps", apps.clone());
             }
         });
+        caption(ui, t("Галерея"));
+        card(ui, |ui| {
+            row(
+                ui,
+                t("Хранить записи галереи"),
+                "",
+                |ui| {
+                    let days = [0, 30, 90];
+                    let keep = &mut self.cfg.history.keep_days;
+                    let now = days.iter().position(|d| d == keep).unwrap_or(0);
+                    let items = [t("Всегда"), t("30 дней"), t("90 дней")];
+                    if let Some(i) = segmented(ui, &items, now, 30.0) {
+                        *keep = days[i];
+                        store.set("history", "keep_days", i64::from(days[i]));
+                    }
+                },
+            );
+            if self.cfg.history.keep_days > 0 {
+                divider(ui);
+                let title = t("Удалять и файлы снимков");
+                let hint =
+                    t("Когда срок вышел, файл уходит в корзину. Иначе он остаётся на диске.");
+                let v = &mut self.cfg.history.delete_files;
+                Self::flag(ui, store, title, hint, v, ("history", "delete_files"));
+            }
+        });
+        caption(ui, t("Сеть"));
+        self.proxies(ui);
     }
 
     fn about(&mut self, ui: &mut egui::Ui) {
@@ -2944,12 +2972,13 @@ impl Settings {
                 }
             });
             ui.add_space(8.0);
+            ui.label(RichText::new(t("Обновления")).size(ui::TEXT_XS).color(p.muted));
             ui.scope(|ui| {
                 ui.set_max_width(420.0);
                 Self::flag(
                     ui,
                     &mut self.store,
-                    t("Проверять при запуске"),
+                    t("Проверять обновления автоматически"),
                     t("Запрос к GitHub, больше ничего не отправляется"),
                     &mut self.cfg.ui.check_updates,
                     ("ui", "check_updates"),
@@ -3007,6 +3036,8 @@ impl Settings {
                 (self.hooks.open)(Path::new(page));
             }
         });
+        caption(ui, t("Файл настроек"));
+        self.settings_file(ui);
     }
 
     fn poll_jobs(&mut self) {
@@ -3237,7 +3268,7 @@ impl eframe::App for Settings {
             .show(ui, |ui| gallery.show(ui, active, left));
         match gallery.wish() {
             Some(Wish::Settings) => {
-                self.tab = Tab::General;
+                self.tab = Tab::Capture;
                 self.panel_open = true;
             }
             Some(Wish::About) => {

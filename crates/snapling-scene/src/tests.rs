@@ -32,7 +32,7 @@ fn toolbar_matches_mockup_geometry() {
     let lay = layout(&scene(Some(sel), true));
     let bar = lay.toolbar.unwrap();
     assert_eq!((bar.left, bar.top, bar.height), (368, 438, 46));
-    assert_eq!(lay.buttons.len(), 12);
+    assert_eq!(lay.buttons.len(), 13);
     assert!(
         lay.buttons
             .iter()
@@ -364,6 +364,7 @@ fn svg_subset_parses_all_icons() {
         Button::Edit,
         Button::Text,
         Button::Translate,
+        Button::Place,
         Button::Qr,
         Button::Pin,
         Button::Record,

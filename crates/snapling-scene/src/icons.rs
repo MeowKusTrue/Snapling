@@ -9,6 +9,7 @@ impl Control {
                 Button::Edit => n("Открыть редактор (E)"),
                 Button::Text => n("Распознать текст (O)"),
                 Button::Translate => n("Распознать и перевести (R)"),
+                Button::Place => n("Перевести прямо на снимке (T)"),
                 Button::Qr => n("Прочитать QR-код (Q)"),
                 Button::Pin => n("Закрепить поверх окон (P)"),
                 Button::Record => n("Записать область экрана (G)"),
@@ -198,6 +199,15 @@ pub(crate) fn icon_data(b: Button) -> &'static [&'static str] {
             "M 5 7.5 Q 7 11 11 12.5",
             "M 13 21 L 17 11 L 21 21",
             "M 14.5 17.5 H 19.5",
+        ],
+        Button::Place => &[
+            "M 4 3 H 20 Q 22 3 22 5 V 19 Q 22 21 20 21 H 4 Q 2 21 2 19 V 5 Q 2 3 4 3 Z",
+            "M 5 7 H 11",
+            "M 8 5.5 V 7",
+            "M 10 7 Q 9.5 10.5 5.5 12.5",
+            "M 6.5 9 Q 8 11.5 11 12.5",
+            "M 13 18.5 L 16 11.5 L 19 18.5",
+            "M 14 16 H 18",
         ],
         Button::Pin => &[
             "M 15 3 L 21 9",

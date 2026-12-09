@@ -21,7 +21,11 @@ pub fn layout(sc: &Scene<'_>) -> Layout {
                         || !matches!(
                             b,
                             Some(
-                                Button::Text | Button::Translate | Button::Record | Button::Scroll
+                                Button::Text
+                                    | Button::Translate
+                                    | Button::Place
+                                    | Button::Record
+                                    | Button::Scroll
                             )
                         )
                 })

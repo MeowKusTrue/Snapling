@@ -52,6 +52,8 @@ pub enum Button {
     Edit,
     Text,
     Translate,
+    /// Translation drawn over the shot itself.
+    Place,
     Pin,
     Record,
     Scroll,
@@ -264,12 +266,13 @@ const RAIL_BTN: (f32, f32) = (44.0, 40.0);
 const OPTS_W: f32 = 160.0;
 
 /// Toolbar buttons in mockup order; `None` is the divider.
-const BAR: [Option<Button>; 13] = [
+const BAR: [Option<Button>; 14] = [
     Some(Button::Copy),
     Some(Button::Save),
     Some(Button::Edit),
     Some(Button::Text),
     Some(Button::Translate),
+    Some(Button::Place),
     Some(Button::Qr),
     Some(Button::Pin),
     Some(Button::Record),

@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 type SaveAs = fn(&[u8], u32, u32, &str) -> Result<Option<PathBuf>, String>;
 
-type Lines = Result<Vec<(String, [u32; 4])>, String>;
+pub(crate) type Lines = Result<Vec<(String, [u32; 4])>, String>;
 
 /// Platform side: clipboard, the configured save folder, OCR.
 pub struct Hooks {
@@ -39,15 +39,45 @@ pub struct Hooks {
 }
 
 /// A translated line ready to lay over the picture.
-struct Placed {
+pub(crate) struct Placed {
     area: [f32; 4],
     text: String,
     bg: [u8; 3],
     ink: [u8; 3],
 }
 
+/// The patches of `placed` as drawing elements, for the editor and the capture overlay.
+pub(crate) fn placed_elements(placed: Vec<Placed>) -> Vec<Element> {
+    placed
+        .into_iter()
+        .map(|p| {
+            let [x, y, w, h] = p.area;
+            Element {
+                kind: Kind::Patch(Pt { x, y }, Pt { x: x + w, y: y + h }, p.text, p.ink),
+                color: p.bg,
+                size: 5.0,
+            }
+        })
+        .collect()
+}
+
+/// The shot with every line covered by its translation; `None` when it has no text.
+pub(crate) fn translate_shot(bgra: &[u8], w: u32, h: u32) -> Result<Option<Vec<u8>>, String> {
+    let hooks = crate::hooks();
+    let placed = place_lines(bgra, w, h, hooks.lines, hooks.translate)?;
+    if placed.is_empty() {
+        return Ok(None);
+    }
+    let base = annotate::pixmap_from_bgra(bgra, w, h).ok_or("bad image")?;
+    let doc = annotate::Doc {
+        elements: placed_elements(placed),
+        ..annotate::Doc::default()
+    };
+    Ok(Some(annotate::export(&base, &doc).0))
+}
+
 /// OCR, translation and colors for «Перевести на картинке».
-fn place_lines(
+pub(crate) fn place_lines(
     bgra: &[u8],
     w: u32,
     h: u32,
@@ -432,18 +462,8 @@ impl Editor {
         self.status = match found {
             Some(Ok(Ok(placed))) if !placed.is_empty() => {
                 let count = placed.len();
-                self.history.change(|d| {
-                    for p in placed {
-                        let [x, y, w, h] = p.area;
-                        let kind =
-                            Kind::Patch(Pt { x, y }, Pt { x: x + w, y: y + h }, p.text, p.ink);
-                        d.elements.push(Element {
-                            kind,
-                            color: p.bg,
-                            size: 5.0,
-                        });
-                    }
-                });
+                self.history
+                    .change(|d| d.elements.extend(placed_elements(placed)));
                 self.picked = None;
                 self.dirty = true;
                 tf("Переведено строк: {n}", &[("n", &count)])
@@ -722,14 +742,14 @@ impl Editor {
                         } else {
                             ui::ghost_text(ui, tip, 36.0).clicked()
                         };
-                        let tip = t("Текст и перевод");
-                        text = if compact {
-                            ui::ghost_icon(ui, icon::TEXT_AA, 36.0, tip).clicked()
-                        } else {
-                            ui::ghost_text(ui, tip, 36.0).clicked()
-                        };
-                        let more = ui::ghost_icon(ui, icon::DOTS_THREE, 36.0, t("Ещё"));
                         let busy = !idle || self.placing.is_some();
+                        let tip = t("Перевести на картинке");
+                        place = ui
+                            .add_enabled_ui(!busy, |ui| {
+                                ui::ghost_icon(ui, icon::TRANSLATE, 36.0, tip).clicked()
+                            })
+                            .inner;
+                        let more = ui::ghost_icon(ui, icon::DOTS_THREE, 36.0, t("Ещё"));
                         egui::Popup::menu(&more).show(|ui| {
                             ui.set_min_width(220.0);
                             let item = |ui: &mut egui::Ui, glyph: &str, name: &str, on: bool| {
@@ -737,8 +757,8 @@ impl Editor {
                                 ui.add_enabled(on, egui::Button::new(label).frame(false))
                                     .clicked()
                             };
+                            text = item(ui, icon::TEXT_AA, t("Текст и перевод"), true);
                             hide = item(ui, icon::EYE_SLASH, t("Скрыть личное"), !busy);
-                            place = item(ui, icon::TRANSLATE, t("Перевести на картинке"), !busy);
                             original = item(ui, icon::IMAGE, t("Сохранить оригинал…"), true);
                         });
                         let tip = t("Оформить");

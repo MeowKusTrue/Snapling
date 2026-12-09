@@ -716,6 +716,46 @@ fn read_text(img: &snapling_win::Image, lang: &str, paddle: bool) -> Result<Stri
     engine::recognize(&models, &img.bgra, img.width, img.height)
 }
 
+static PLACED: Mutex<Vec<(snapling_win::Image, String)>> = Mutex::new(Vec::new());
+
+/// Translation drawn over the shot off the main thread, then copied like a plain shot.
+fn place_on_shot(img: snapling_win::Image, app: String) {
+    play(Sound::Capture);
+    let thread = snapling_win::record::this_thread();
+    std::thread::spawn(move || {
+        match crate::editor::translate_shot(&img.bgra, img.width, img.height) {
+            Ok(Some(bgra)) => {
+                let shot = snapling_win::Image { bgra, ..img };
+                PLACED
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((shot, app));
+                snapling_win::record::wake(thread);
+            }
+            Ok(None) => {
+                info!("place: no text");
+                play(Sound::Error);
+            }
+            Err(e) => {
+                error!("place: {e}");
+                play(Sound::Error);
+                snapling_win::warn(&tf(
+                    "Не удалось перевести.
+{e}",
+                    &[("e", &e)],
+                ));
+            }
+        }
+    });
+}
+
+fn poll_placed() {
+    let done = std::mem::take(&mut *PLACED.lock().unwrap_or_else(|e| e.into_inner()));
+    for (img, app) in done {
+        deliver(img, Instant::now(), app, "region", true);
+    }
+}
+
 /// OCR here, then the translation window process: it loads the model and frees it on close,
 /// and offers the download when a model is missing.
 fn translate(img: snapling_win::Image) {
@@ -1126,6 +1166,7 @@ fn capture_region(auto: Option<Outcome>) {
             }
             Outcome::Text => recognize(img),
             Outcome::Translate => translate(img),
+            Outcome::Place => place_on_shot(img, app),
             Outcome::Pin => {
                 play(Sound::Capture);
                 if let Err(e) = snapling_win::pin::show(img) {
@@ -2276,6 +2317,7 @@ pub fn run() {
         match msg.message {
             snapling_win::WM_SHOW => history_window.open("--gallery"),
             snapling_win::record::WM_JOB_DONE => {
+                poll_placed();
                 finish_jobs();
                 poll_replay();
                 poll_exports();

@@ -62,6 +62,7 @@ pub(crate) fn placed_elements(placed: Vec<Placed>) -> Vec<Element> {
 }
 
 /// What the capture overlay reads in a finished selection: translated lines and a QR code.
+#[cfg(windows)]
 pub(crate) fn lookup_selection(
     bgra: &[u8],
     w: u32,

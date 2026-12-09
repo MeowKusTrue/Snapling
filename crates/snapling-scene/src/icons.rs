@@ -9,7 +9,7 @@ impl Control {
                 Button::Edit => n("Открыть редактор (E)"),
                 Button::Text => n("Распознать текст (O)"),
                 Button::Translate => n("Распознать и перевести (R)"),
-                Button::Place => n("Перевести прямо на снимке (T)"),
+                Button::Place => n("Перевод прямо в выделении (T)"),
                 Button::Qr => n("Прочитать QR-код (Q)"),
                 Button::Pin => n("Закрепить поверх окон (P)"),
                 Button::Record => n("Записать область экрана (G)"),

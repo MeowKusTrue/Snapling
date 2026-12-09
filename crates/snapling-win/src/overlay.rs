@@ -3,7 +3,7 @@
 //! only Windows knows: monitors, windows and their elements through UI Automation.
 
 use crate::{Image, dib_header, lparam_point, targets, uia};
-use snapling_core::annotate::{ArrowStyle, BlurStyle, DrawStyle, Head, StepStyle};
+use snapling_core::annotate::{ArrowStyle, BlurStyle, DrawStyle, Element, Head, StepStyle};
 use snapling_core::color::ColorFormat;
 use snapling_core::i18n::t;
 use snapling_core::selection::{Point, Rect};
@@ -27,11 +27,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, GetCursorPos, HWND_TOPMOST, IDC_CROSS, IDC_HAND,
-    IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENWSE, LoadCursorW, RegisterClassW, SW_HIDE,
-    SW_SHOW, SWP_NOACTIVATE, SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow, WM_ACTIVATE,
-    WM_CHAR, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WNDCLASSW,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENWSE, LoadCursorW, PostMessageW, RegisterClassW,
+    SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow,
+    WM_ACTIVATE, WM_CHAR, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN,
+    WM_SETCURSOR, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -49,11 +49,21 @@ struct State {
     /// Window handles, in the order of `Options::targets`.
     windows: Vec<isize>,
     chain_seq: u64,
+    /// Ticket of the newest selection read, unique across openings.
+    lookup_ticket: u64,
     prefs: Prefs,
     on_done: Option<Done>,
 }
 
 const WM_UIA: u32 = 0x8000 + 1;
+const WM_LOOKUP: u32 = 0x8000 + 2;
+
+/// Reads a selection: translated lines in its coordinates, and whether it holds a QR code.
+pub type LookupFn = fn(&[u8], u32, u32, bool) -> (Vec<Element>, bool);
+static LOOKUP: std::sync::OnceLock<LookupFn> = std::sync::OnceLock::new();
+/// The newest reply: ticket, session request, lines, QR found.
+type Looked = (u64, u64, Vec<Element>, bool);
+static LOOKED: std::sync::Mutex<Option<Looked>> = std::sync::Mutex::new(None);
 /// Unique across overlay openings, so a late worker reply cannot enter a new session.
 static NEXT_UIA_REQUEST: AtomicU64 = AtomicU64::new(1);
 
@@ -65,6 +75,8 @@ thread_local! {
     static LOUPE: Cell<bool> = const { Cell::new(true) };
     /// Color settings a new overlay starts with.
     static COLOR: Cell<(bool, ColorFormat)> = const { Cell::new((false, ColorFormat::Hex)) };
+    /// `[capture] translate`.
+    static TRANSLATE: Cell<bool> = const { Cell::new(false) };
     /// `[capture] rail`.
     static RAIL: Cell<Option<Point>> = const { Cell::new(None) };
     /// Told about what the panels changed, to keep it for the next time.
@@ -121,6 +133,20 @@ fn pump(s: &mut State) {
         };
         UIA.with(|u| u.borrow().as_ref().map(|tx| tx.send(req)));
     }
+    if let Some(look) = s.session.take_lookup()
+        && let Some(read) = LOOKUP.get().copied()
+    {
+        let ticket = NEXT_UIA_REQUEST.fetch_add(1, Ordering::Relaxed);
+        s.lookup_ticket = ticket;
+        let hwnd = HWND_OVERLAY.get().0 as isize;
+        std::thread::spawn(move || {
+            let (lines, qr) = read(&look.bgra, look.width, look.height, look.translate);
+            if let Ok(mut slot) = LOOKED.lock() {
+                *slot = Some((ticket, look.seq, lines, qr));
+            }
+            let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_LOOKUP, WPARAM(0), LPARAM(0)) };
+        });
+    }
     let prefs = s.session.prefs();
     if prefs != s.prefs {
         s.prefs = prefs;
@@ -147,6 +173,13 @@ fn apply_uia() -> bool {
         s.session.add_levels(window, rects)
     })
     .unwrap_or(false)
+}
+
+fn apply_lookup() -> bool {
+    let Some((ticket, seq, lines, qr)) = LOOKED.lock().ok().and_then(|mut r| r.take()) else {
+        return false;
+    };
+    with(|s| ticket == s.lookup_ticket && s.session.set_lookup(seq, lines, qr)).unwrap_or(false)
 }
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
@@ -253,6 +286,7 @@ pub fn show(
             y: cursor.y - y,
         },
         rail_at: RAIL.get(),
+        translate: TRANSLATE.get(),
     };
     let shot = Shot {
         x,
@@ -274,6 +308,7 @@ pub fn show(
             decor: None,
             windows,
             chain_seq: 0,
+            lookup_ticket: 0,
             on_done: Some(Box::new(on_done)),
         })
     });
@@ -568,6 +603,11 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 invalidate(hwnd, false);
             }
         }
+        WM_LOOKUP => {
+            if apply_lookup() {
+                invalidate(hwnd, true);
+            }
+        }
         WM_UIA => {
             if apply_uia() {
                 invalidate(hwnd, false);
@@ -624,6 +664,16 @@ pub fn set_stretch(play: Option<fn(usize)>) {
 /// Eyedropper and color format a new overlay starts with.
 pub fn set_color(picker: bool, format: ColorFormat) {
     COLOR.set((picker, format));
+}
+
+/// Live translation of the selection a new overlay starts with.
+pub fn set_translate(on: bool) {
+    TRANSLATE.set(on);
+}
+
+/// What reads a finished selection; without it nothing is looked up.
+pub fn on_lookup(read: LookupFn) {
+    let _ = LOOKUP.set(read);
 }
 
 /// Where the tool rail opens, on the desktop.

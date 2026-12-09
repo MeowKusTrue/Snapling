@@ -71,6 +71,8 @@ delay = 3
 loupe = true
 # Пипетка включена сразу: клик копирует цвет.
 picker = false
+# Текст в выделении сразу переводится поверх, как в Google Lens. Клавиша T в выделении.
+translate = false
 # Формат цвета: "hex", "rgb", "hsl", "hsv", "cmyk".
 color_format = "hex"
 # Уведомление после снимка: миниатюра и кнопки.
@@ -710,7 +712,7 @@ impl Default for Ui {
             nav_side: PanelSide::Left,
             panel_width: 960,
             welcomed: false,
-            check_updates: false,
+            check_updates: true,
             auto_update: false,
         }
     }
@@ -743,6 +745,8 @@ pub struct Capture {
     pub delay: u32,
     pub loupe: bool,
     pub picker: bool,
+    /// Live translation over the selection (T).
+    pub translate: bool,
     pub color_format: ColorFormat,
     /// Where the tool rail was dragged, on the desktop.
     pub rail: Option<[i32; 2]>,
@@ -761,6 +765,7 @@ impl Default for Capture {
             delay: 3,
             loupe: true,
             picker: false,
+            translate: false,
             color_format: ColorFormat::Hex,
             rail: None,
             toast: true,

@@ -365,11 +365,6 @@ fn after(cfg: &Config, cap: &unix::Capture, img: Shot, outcome: Outcome) -> Resu
         Outcome::Qr => crate::qr_ui::spawn(&img.bgra, img.width, img.height)?,
         Outcome::Text => recognize(cfg, &img, false),
         Outcome::Translate => recognize(cfg, &img, true),
-        Outcome::Place => match crate::editor::translate_shot(&img.bgra, img.width, img.height) {
-            Ok(Some(bgra)) => deliver(cfg, &Shot { bgra, ..img }, "region", true),
-            Ok(None) => play(cfg, Sound::Error),
-            Err(e) => return Err(e),
-        },
         Outcome::Pin => {
             play(cfg, Sound::Capture);
             pin(&img)?;
@@ -418,6 +413,7 @@ fn region(cfg: &Config, auto: Option<Outcome>) -> Result<bool, String> {
         style: cfg.draw.style(),
         targets: cap.targets.clone(),
         rail_at: cfg.capture.rail.map(|[x, y]| Point { x, y }),
+        translate: cfg.capture.translate,
         ..Options::default()
     };
     let ended = snapling_overlay::run(cap.shot.clone(), opts)?;

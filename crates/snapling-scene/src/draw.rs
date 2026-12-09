@@ -173,6 +173,8 @@ pub fn draw(pm: &mut PixmapMut<'_>, sc: &Scene<'_>, lay: &Layout) {
             Control::Picker => t.picker,
             Control::ColorFormat(i) => t.color_format.index() == i,
             Control::Action(Button::Blur) => t.tool == Some(Tool::Blur),
+            Control::Action(Button::Place) => t.translate,
+            Control::Action(Button::Qr) => t.qr,
             Control::Color(i) => t.color == COLORS[i],
             Control::Size(i) => t.size == SIZES[i],
             Control::Gauss(g) => t.blur.gauss == g,
@@ -229,6 +231,8 @@ pub fn draw(pm: &mut PixmapMut<'_>, sc: &Scene<'_>, lay: &Layout) {
                 | Control::Picker
                 | Control::ColorFormat(_)
                 | Control::Action(Button::Blur)
+                | Control::Action(Button::Place)
+                | Control::Action(Button::Qr)
                 | Control::Head(_)
                 | Control::Free(_)
                 | Control::ToStart(_)

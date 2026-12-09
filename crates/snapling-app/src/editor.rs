@@ -61,19 +61,25 @@ pub(crate) fn placed_elements(placed: Vec<Placed>) -> Vec<Element> {
         .collect()
 }
 
-/// The shot with every line covered by its translation; `None` when it has no text.
-pub(crate) fn translate_shot(bgra: &[u8], w: u32, h: u32) -> Result<Option<Vec<u8>>, String> {
-    let hooks = crate::hooks();
-    let placed = place_lines(bgra, w, h, hooks.lines, hooks.translate)?;
-    if placed.is_empty() {
-        return Ok(None);
+/// What the capture overlay reads in a finished selection: translated lines and a QR code.
+pub(crate) fn lookup_selection(
+    bgra: &[u8],
+    w: u32,
+    h: u32,
+    translate: bool,
+) -> (Vec<Element>, bool) {
+    let qr = snapling_core::qr::decode(bgra, w, h).is_ok_and(|found| !found.is_empty());
+    if !translate {
+        return (Vec::new(), qr);
     }
-    let base = annotate::pixmap_from_bgra(bgra, w, h).ok_or("bad image")?;
-    let doc = annotate::Doc {
-        elements: placed_elements(placed),
-        ..annotate::Doc::default()
-    };
-    Ok(Some(annotate::export(&base, &doc).0))
+    let hooks = crate::hooks();
+    match place_lines(bgra, w, h, hooks.lines, hooks.translate) {
+        Ok(placed) => (placed_elements(placed), qr),
+        Err(e) => {
+            tracing::warn!("live translate: {e}");
+            (Vec::new(), qr)
+        }
+    }
 }
 
 /// OCR, translation and colors for «Перевести на картинке».

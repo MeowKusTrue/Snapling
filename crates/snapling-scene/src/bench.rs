@@ -46,6 +46,8 @@ fn bench_frame() {
             caret: None,
             picker: false,
             color_format: ColorFormat::Hex,
+            translate: false,
+            qr: false,
         }),
     };
     let frame = buf.clone();

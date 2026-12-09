@@ -716,46 +716,6 @@ fn read_text(img: &snapling_win::Image, lang: &str, paddle: bool) -> Result<Stri
     engine::recognize(&models, &img.bgra, img.width, img.height)
 }
 
-static PLACED: Mutex<Vec<(snapling_win::Image, String)>> = Mutex::new(Vec::new());
-
-/// Translation drawn over the shot off the main thread, then copied like a plain shot.
-fn place_on_shot(img: snapling_win::Image, app: String) {
-    play(Sound::Capture);
-    let thread = snapling_win::record::this_thread();
-    std::thread::spawn(move || {
-        match crate::editor::translate_shot(&img.bgra, img.width, img.height) {
-            Ok(Some(bgra)) => {
-                let shot = snapling_win::Image { bgra, ..img };
-                PLACED
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push((shot, app));
-                snapling_win::record::wake(thread);
-            }
-            Ok(None) => {
-                info!("place: no text");
-                play(Sound::Error);
-            }
-            Err(e) => {
-                error!("place: {e}");
-                play(Sound::Error);
-                snapling_win::warn(&tf(
-                    "Не удалось перевести.
-{e}",
-                    &[("e", &e)],
-                ));
-            }
-        }
-    });
-}
-
-fn poll_placed() {
-    let done = std::mem::take(&mut *PLACED.lock().unwrap_or_else(|e| e.into_inner()));
-    for (img, app) in done {
-        deliver(img, Instant::now(), app, "region", true);
-    }
-}
-
 /// OCR here, then the translation window process: it loads the model and frees it on close,
 /// and offers the download when a model is missing.
 fn translate(img: snapling_win::Image) {
@@ -1166,7 +1126,6 @@ fn capture_region(auto: Option<Outcome>) {
             }
             Outcome::Text => recognize(img),
             Outcome::Translate => translate(img),
-            Outcome::Place => place_on_shot(img, app),
             Outcome::Pin => {
                 play(Sound::Capture);
                 if let Err(e) = snapling_win::pin::show(img) {
@@ -1252,10 +1211,14 @@ fn save_prefs(p: snapling_win::overlay::Prefs) {
     snapling_win::overlay::set_style(p.style);
     snapling_win::overlay::set_color(p.picker, p.color_format);
     snapling_win::overlay::set_rail(p.rail_at);
+    snapling_win::overlay::set_translate(p.translate);
     let path = crate::ui::config_path();
     let Ok(cfg) = Config::load_or_create(&path) else {
         return;
     };
+    if cfg.capture.translate != p.translate {
+        let _ = Config::update(&path, "capture", "translate", p.translate);
+    }
     if cfg.capture.picker != p.picker {
         let _ = Config::update(&path, "capture", "picker", p.picker);
     }
@@ -1968,6 +1931,7 @@ fn apply_config(cfg: &Config) {
     snapling_win::overlay::set_instant_copy(cfg.capture.instant_copy);
     snapling_win::overlay::set_loupe(cfg.capture.loupe);
     snapling_win::overlay::set_color(cfg.capture.picker, cfg.capture.color_format);
+    snapling_win::overlay::set_translate(cfg.capture.translate);
     snapling_win::overlay::set_rail(cfg.capture.rail.map(|[x, y]| Point { x, y }));
     DELAY.set(cfg.capture.delay.clamp(1, 60));
     RECORD.set(cfg.record);
@@ -2121,6 +2085,11 @@ fn modified(path: &Path) -> Option<SystemTime> {
 }
 
 /// `[ui] check_updates`: asks GitHub once and offers to install a newer version right away.
+/// The tray lives for days: it asks again this often.
+const UPDATE_EVERY: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+/// A version the user said no to is not offered again until the tray restarts.
+static DECLINED: Mutex<String> = Mutex::new(String::new());
+
 fn offer_update() {
     let proxy = snapling_win::secret::get(DEEPL_PROXY);
     let release = match snapling_translate::latest_release_with_proxy(proxy.as_deref()) {
@@ -2134,6 +2103,12 @@ fn offer_update() {
     if !snapling_translate::is_newer(&release.tag, snapling_core::VERSION) {
         return;
     }
+    let mut declined = DECLINED.lock().unwrap_or_else(|e| e.into_inner());
+    if *declined == release.tag {
+        return;
+    }
+    declined.clone_from(&release.tag);
+    drop(declined);
     let installed = std::env::current_exe().is_ok_and(|e| crate::portable_dir(&e).is_none());
     if release.setup.is_none() || !installed {
         if snapling_win::ask(&tf(
@@ -2239,6 +2214,7 @@ pub fn run() {
         error!("countdown init: {e}");
     }
     snapling_win::overlay::on_prefs(save_prefs);
+    snapling_win::overlay::on_lookup(crate::editor::lookup_selection);
     if let Err(e) = snapling_win::rec_ui::init() {
         error!("recording init: {e}");
     }
@@ -2308,7 +2284,16 @@ pub fn run() {
 
     snapling_win::watch_show();
     if cfg.ui.check_updates {
-        std::thread::spawn(offer_update);
+        std::thread::spawn(|| {
+            loop {
+                if Config::load_or_create(&crate::ui::config_path())
+                    .is_ok_and(|c| c.ui.check_updates)
+                {
+                    offer_update();
+                }
+                std::thread::sleep(UPDATE_EVERY);
+            }
+        });
     }
     let mut menu_open = false;
     let mut ticks = 0u32;
@@ -2317,7 +2302,6 @@ pub fn run() {
         match msg.message {
             snapling_win::WM_SHOW => history_window.open("--gallery"),
             snapling_win::record::WM_JOB_DONE => {
-                poll_placed();
                 finish_jobs();
                 poll_replay();
                 poll_exports();

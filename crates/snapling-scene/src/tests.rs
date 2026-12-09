@@ -326,6 +326,8 @@ fn rail_leaves_room_for_a_selection_on_the_left() {
         caret: None,
         picker: false,
         color_format: ColorFormat::Hex,
+        translate: false,
+        qr: false,
     };
     let mut sc = scene(None, false);
     sc.tools = Some(draw(Some(Tool::Arrow)));

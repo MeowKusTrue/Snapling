@@ -52,7 +52,7 @@ pub enum Button {
     Edit,
     Text,
     Translate,
-    /// Translation drawn over the shot itself.
+    /// Live translation over the selection, on or off.
     Place,
     Pin,
     Record,
@@ -165,6 +165,10 @@ pub struct Draw<'a> {
     /// Eyedropper is on: a click takes the color.
     pub picker: bool,
     pub color_format: ColorFormat,
+    /// Live translation of the selection is on.
+    pub translate: bool,
+    /// The selection holds a QR code: its button lights up.
+    pub qr: bool,
 }
 
 /// What the cursor highlights before anything is selected.

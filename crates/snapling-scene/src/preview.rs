@@ -200,6 +200,8 @@ fn render_mockup_scene() {
                     caret: Some((Pt { x: 400.0, y: 230.0 }, "Hello")),
                     picker: false,
                     color_format: ColorFormat::Hex,
+                    translate: false,
+                    qr: false,
                 }),
             },
         ),

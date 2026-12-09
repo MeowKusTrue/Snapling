@@ -2603,6 +2603,19 @@ impl Settings {
         use snapling_translate::{DIRECTIONS, LANGS, lang_name};
         let p = ui::pal(ui.ctx());
         ui::heading(ui, t("Перевод"), ui::TEXT_XL);
+        ui::card(ui, |ui| {
+            let hint = t(
+                "Текст в выделении сразу переводится поверх, снимок не нужен. В выделении включается клавишей T.",
+            );
+            Self::flag(
+                ui,
+                &mut self.store,
+                t("Перевод в выделении"),
+                hint,
+                &mut self.cfg.capture.translate,
+                ("capture", "translate"),
+            );
+        });
         let root = self.hooks.models.clone();
         let mut action: Option<(Option<snapling_translate::Lang>, bool)> = None;
         let used: u32 = DIRECTIONS

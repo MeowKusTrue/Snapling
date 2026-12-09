@@ -25,8 +25,6 @@ pub enum Outcome {
     Edit,
     Text,
     Translate,
-    /// Translation drawn over the shot, then copied like `Copy`.
-    Place,
     Pin,
     Record,
     Scroll,
@@ -68,6 +66,8 @@ pub struct Options {
     pub mouse: Point,
     /// Where the tool rail was left, on the desktop; `None`: its usual place.
     pub rail_at: Option<Point>,
+    /// The selection shows its text translated in place (T).
+    pub translate: bool,
 }
 
 /// What the panels change and the next overlay should remember.
@@ -79,6 +79,17 @@ pub struct Prefs {
     pub color_format: ColorFormat,
     /// Desktop position of the rail.
     pub rail_at: Option<Point>,
+    pub translate: bool,
+}
+
+/// The window is asked to read the finished selection: QR codes, and its text when translating.
+#[derive(Clone, Debug)]
+pub struct Lookup {
+    pub seq: u64,
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+    pub translate: bool,
 }
 
 /// The window asks for the elements of the hovered target.
@@ -171,6 +182,12 @@ pub struct Session {
     ask: Option<Ask>,
     /// The next repaint takes the whole screen.
     repaint_all: bool,
+    translate: bool,
+    /// Selection and mode last sent to be read, and the number of that request.
+    looked: Option<(Rect, bool)>,
+    lookup_seq: u64,
+    /// The selection holds a QR code.
+    qr: bool,
     opts: Options,
 }
 
@@ -246,6 +263,10 @@ impl Session {
             app: String::new(),
             ask: None,
             repaint_all: false,
+            translate: opts.translate,
+            looked: None,
+            lookup_seq: 0,
+            qr: false,
             shot,
             opts,
         };
@@ -447,6 +468,8 @@ impl Session {
                     .map(|(at, text)| (*at, text.as_str())),
                 picker: self.pen.picker,
                 color_format: self.pen.color_format,
+                translate: self.translate,
+                qr: self.qr,
             }),
         }
     }
@@ -593,7 +616,85 @@ impl Session {
             picker: self.pen.picker,
             color_format: self.pen.color_format,
             rail_at: self.rail_kept,
+            translate: self.translate,
         }
+    }
+
+    /// A new finished selection (or mode) to read; `None` while nothing changed.
+    pub fn take_lookup(&mut self) -> Option<Lookup> {
+        let ready = self.sel.confirmed() && !self.sel.is_dragging() && self.pen.live.is_none();
+        let rect = self.sel.rect().filter(|_| ready);
+        let key = rect.map(|r| (r, self.translate));
+        if key == self.looked {
+            return None;
+        }
+        self.looked = key;
+        self.lookup_seq += 1;
+        self.qr = false;
+        let r = clip(
+            rect?,
+            Rect {
+                left: 0,
+                top: 0,
+                width: self.shot.width as i32,
+                height: self.shot.height as i32,
+            },
+        );
+        if r.width < 8 || r.height < 8 {
+            return None;
+        }
+        let row = self.shot.width as usize * 4;
+        let mut bgra = Vec::with_capacity(r.width as usize * r.height as usize * 4);
+        for y in r.top..r.bottom() {
+            let at = y as usize * row + r.left as usize * 4;
+            bgra.extend_from_slice(&self.shot.bgra[at..at + r.width as usize * 4]);
+        }
+        Some(Lookup {
+            seq: self.lookup_seq,
+            width: r.width as u32,
+            height: r.height as u32,
+            bgra,
+            translate: self.translate,
+        })
+    }
+
+    /// What the window read for request `seq`: translated lines in selection coordinates.
+    pub fn set_lookup(&mut self, seq: u64, mut patches: Vec<Element>, qr: bool) -> bool {
+        if seq != self.lookup_seq {
+            return false;
+        }
+        let Some((r, translate)) = self.looked else {
+            return false;
+        };
+        self.qr = qr;
+        if translate {
+            let (dx, dy) = (r.left.max(0) as f32, r.top.max(0) as f32);
+            for e in &mut patches {
+                annotate::translate(&mut e.kind, dx, dy);
+            }
+            self.set_patches(patches);
+        }
+        self.repaint_all = true;
+        true
+    }
+
+    fn set_patches(&mut self, patches: Vec<Element>) {
+        let had = self
+            .pen
+            .history
+            .doc
+            .elements
+            .iter()
+            .any(|e| matches!(e.kind, Kind::Patch(..)));
+        if !had && patches.is_empty() {
+            return;
+        }
+        self.pen.history.change(|d| {
+            d.elements.retain(|e| !matches!(e.kind, Kind::Patch(..)));
+            d.elements.extend(patches);
+        });
+        self.bake();
+        self.repaint_all = true;
     }
 
     fn control(&mut self, c: Control) -> Step {
@@ -610,7 +711,13 @@ impl Session {
                     Button::Edit => Step::Done(Outcome::Edit),
                     Button::Text => Step::Done(Outcome::Text),
                     Button::Translate => Step::Done(Outcome::Translate),
-                    Button::Place => Step::Done(Outcome::Place),
+                    Button::Place => {
+                        self.translate = !self.translate;
+                        if !self.translate {
+                            self.set_patches(Vec::new());
+                        }
+                        Step::Stay
+                    }
                     Button::Pin => Step::Done(Outcome::Pin),
                     Button::Record => Step::Done(Outcome::Record),
                     Button::Scroll => Step::Done(Outcome::Scroll),
@@ -879,6 +986,7 @@ impl Session {
         }
         let out = match c {
             'v' => return self.control(Control::Select),
+            't' => return self.control(Control::Action(Button::Place)),
             'l' => return self.control(Control::Lasso),
             'i' => return Step::Done(Outcome::Color),
             'c' => Outcome::Copy,
@@ -886,7 +994,6 @@ impl Session {
             'e' => Outcome::Edit,
             'o' => Outcome::Text,
             'r' => Outcome::Translate,
-            't' => Outcome::Place,
             'p' => Outcome::Pin,
             'g' => Outcome::Record,
             'd' => Outcome::Scroll,
@@ -1043,6 +1150,46 @@ mod tests {
             std::hint::black_box(&dst);
             println!("dim 4480x1527: {} us", t0.elapsed().as_micros());
         }
+    }
+
+    #[test]
+    fn a_finished_selection_is_read_and_its_translation_drawn_over_it() {
+        let mut s = session(Options::default());
+        assert!(s.take_lookup().is_none());
+        drag(&mut s, pt(20, 30), pt(120, 80));
+        let look = s.take_lookup().expect("finished selection is read");
+        assert_eq!((look.width, look.height, look.translate), (100, 50, false));
+        assert!(s.take_lookup().is_none(), "asked once");
+        assert!(s.set_lookup(look.seq, Vec::new(), true));
+        assert!(s.qr);
+        s.key(Key::Char('t'), NONE);
+        assert!(s.prefs().translate);
+        let look = s.take_lookup().expect("translation asks again");
+        assert!(look.translate && !s.qr);
+        let patch = Element {
+            kind: Kind::Patch(
+                Pt { x: 2.0, y: 3.0 },
+                Pt { x: 40.0, y: 20.0 },
+                "Привет".into(),
+                [0, 0, 0],
+            ),
+            color: [255, 255, 255],
+            size: 5.0,
+        };
+        assert!(
+            !s.set_lookup(look.seq + 1, vec![patch.clone()], false),
+            "stale reply"
+        );
+        assert!(s.set_lookup(look.seq, vec![patch], false));
+        let placed = &s.pen.history.doc.elements;
+        assert!(
+            matches!(placed[..], [Element { kind: Kind::Patch(Pt { x, y }, ..), .. }] if x == 22.0 && y == 33.0)
+        );
+        s.key(Key::Char('t'), NONE);
+        assert!(
+            s.pen.history.doc.elements.is_empty(),
+            "off clears the lines"
+        );
     }
 
     #[test]

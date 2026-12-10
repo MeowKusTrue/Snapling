@@ -31,6 +31,8 @@ pub enum Outcome {
     Qr,
     /// `I`: the image is the one pixel under the cursor.
     Color,
+    /// `C` / `Shift+C` with no selection: the pixel under the cursor, copied in this format.
+    ColorAs(ColorFormat),
 }
 
 /// A captured picture, BGRA; `x`, `y` are its place on the desktop.
@@ -964,6 +966,31 @@ impl Session {
                 self.sel.nudge(dx, dy);
                 Step::Stay
             }
+            Key::Left | Key::Right | Key::Up | Key::Down
+                if !confirmed && !self.sel.is_dragging() =>
+            {
+                let (dx, dy) = match key {
+                    Key::Left => (-step, 0),
+                    Key::Right => (step, 0),
+                    Key::Up => (0, -step),
+                    _ => (0, step),
+                };
+                let b = self.bounds();
+                let p = Point {
+                    x: (self.mouse.x + dx).clamp(0, b.width - 1),
+                    y: (self.mouse.y + dy).clamp(0, b.height - 1),
+                };
+                self.moved(p, mods);
+                Step::Stay
+            }
+            Key::Char('c' | 'C') if !confirmed && (self.opts.loupe || self.pen.picker) => {
+                let format = if mods.shift {
+                    ColorFormat::Rgb
+                } else {
+                    ColorFormat::Hex
+                };
+                Step::Done(Outcome::ColorAs(format))
+            }
             Key::Char(c) if mods.ctrl => match c.to_ascii_lowercase() {
                 'z' if !mods.shift => self.control(Control::Undo),
                 'z' | 'y' => self.control(Control::Redo),
@@ -1036,7 +1063,7 @@ impl Session {
         }
         self.commit_text();
         let (w, h) = (self.shot.width as i32, self.shot.height as i32);
-        if out == Outcome::Color {
+        if matches!(out, Outcome::Color | Outcome::ColorAs(_)) {
             let (x, y) = (self.mouse.x, self.mouse.y);
             if x < 0 || y < 0 || x >= w || y >= h {
                 return None;
@@ -1507,5 +1534,30 @@ mod tests {
         let got = s.result(Outcome::Copy).unwrap();
         assert!(got.width >= 100);
         assert_eq!(got.bgra[3], 255, "the square keeps its corner");
+    }
+
+    #[test]
+    fn c_copies_the_color_under_the_cursor_without_a_selection() {
+        let shift = Mods {
+            shift: true,
+            ctrl: false,
+        };
+        let mut s = session(Options {
+            loupe: true,
+            ..Options::default()
+        });
+        let hex = Step::Done(Outcome::ColorAs(ColorFormat::Hex));
+        assert_eq!(s.key(Key::Char('c'), NONE), hex);
+        let rgb = Step::Done(Outcome::ColorAs(ColorFormat::Rgb));
+        assert_eq!(s.key(Key::Char('C'), shift), rgb);
+        s.moved(pt(5, 5), NONE);
+        s.key(Key::Right, NONE);
+        assert_eq!(s.mouse(), pt(6, 5), "arrows nudge the cursor");
+        let px = s.result(Outcome::ColorAs(ColorFormat::Hex)).unwrap();
+        assert_eq!((px.x, px.y, px.width), (106, 55, 1));
+        drag(&mut s, pt(20, 30), pt(120, 80));
+        assert_eq!(s.key(Key::Char('c'), NONE), Step::Done(Outcome::Copy));
+        let mut off = session(Options::default());
+        assert_eq!(off.key(Key::Char('c'), NONE), Step::Stay);
     }
 }

@@ -1,15 +1,17 @@
 //! Seconds left before a delayed shot: a small click-through mark, never in the shot itself.
 
-use crate::toast::{blit, helper_window, under_cursor};
-use snapling_scene::{COUNT_SIZE, draw_count};
+use crate::toast::{blit, corner_pos, helper_window, place_area, under_cursor};
+use snapling_scene::{
+    COUNT_SIZE, Toast, ToastAction, ToastKind, draw_count, draw_toast, toast_at, toast_size,
+};
 use std::cell::Cell;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, HWND_TOPMOST, KillTimer, PostThreadMessageW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SetTimer, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
-    WDA_EXCLUDEFROMCAPTURE, WM_HOTKEY, WM_TIMER, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    DefWindowProcW, HWND_TOPMOST, KillTimer, MA_NOACTIVATE, PostThreadMessageW, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetTimer, SetWindowDisplayAffinity, SetWindowPos,
+    ShowWindow, WDA_EXCLUDEFROMCAPTURE, WM_HOTKEY, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_TIMER, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 use windows::core::w;
 
@@ -26,6 +28,10 @@ pub fn init() -> Result<(), String> {
     let hwnd = helper_window(w!("SnaplingCountdown"), Some(wndproc), ex)?;
     let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) };
     HWND_COUNT.set(hwnd);
+    let ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    let pill = helper_window(w!("SnaplingCountdownPill"), Some(pill_proc), ex)?;
+    let _ = unsafe { SetWindowDisplayAffinity(pill, WDA_EXCLUDEFROMCAPTURE) };
+    HWND_PILL.set(pill);
     Ok(())
 }
 
@@ -57,6 +63,125 @@ pub fn start(seconds: u32, id: i32) -> bool {
         SetTimer(Some(hwnd), 1, 1000, None);
     }
     true
+}
+
+thread_local! {
+    static HWND_PILL: Cell<HWND> = Cell::new(HWND::default());
+    static PILL: Cell<Option<(u8, u8, i32, f32)>> = const { Cell::new(None) };
+    static HOVER: Cell<bool> = const { Cell::new(false) };
+}
+
+fn pill_kind() -> Option<(ToastKind, i32, f32)> {
+    PILL.get()
+        .map(|(left, total, id, scale)| (ToastKind::Countdown { left, total }, id, scale))
+}
+
+fn render_pill(hwnd: HWND) {
+    let Some((kind, _, scale)) = pill_kind() else {
+        return;
+    };
+    let (w, h) = toast_size(scale, kind, "", "");
+    blit(hwnd, w, h, |pm| {
+        let hover = HOVER.get().then_some(ToastAction::Cancel);
+        let tt = Toast {
+            scale,
+            title: "",
+            sub: "",
+            shot: None,
+            hover,
+            kind,
+        };
+        draw_toast(pm, &tt);
+    });
+}
+
+/// Pill in the notification corner: ring, seconds, «Отмена». After `seconds` and a short wait for
+/// the pill to leave the screen, sends this thread the hotkey `id`.
+pub fn start_pill(seconds: u32, id: i32) -> bool {
+    let hwnd = HWND_PILL.get();
+    if hwnd.is_invalid() || PILL.get().is_some() {
+        return false;
+    }
+    crate::toast::close();
+    let total = seconds.clamp(1, 255) as u8;
+    let (r, scale, corner) = place_area();
+    let kind = ToastKind::Countdown { left: total, total };
+    let (w, h) = toast_size(scale, kind, "", "");
+    let (x, y) = corner_pos(r, corner, w, h, scale);
+    PILL.set(Some((total, total, id, scale)));
+    HOVER.set(false);
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            w as i32,
+            h as i32,
+            SWP_NOACTIVATE,
+        );
+    }
+    render_pill(hwnd);
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        SetTimer(Some(hwnd), 1, 1000, None);
+    }
+    true
+}
+
+fn end_pill(hwnd: HWND) {
+    unsafe {
+        let _ = KillTimer(Some(hwnd), 1);
+        let _ = KillTimer(Some(hwnd), 2);
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    PILL.set(None);
+}
+
+extern "system" fn pill_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEMOVE => {
+            let Some((kind, _, scale)) = pill_kind() else {
+                return LRESULT(0);
+            };
+            let on = toast_at(scale, kind, crate::lparam_point(lp)).is_some();
+            if HOVER.replace(on) != on {
+                render_pill(hwnd);
+            }
+        }
+        WM_LBUTTONUP => {
+            if let Some((kind, _, scale)) = pill_kind()
+                && toast_at(scale, kind, crate::lparam_point(lp)) == Some(ToastAction::Cancel)
+            {
+                end_pill(hwnd);
+            }
+        }
+        WM_TIMER if wp.0 == 1 => {
+            let Some((left, total, id, scale)) = PILL.get() else {
+                return LRESULT(0);
+            };
+            let left = left.saturating_sub(1);
+            PILL.set(Some((left, total, id, scale)));
+            if left > 0 {
+                render_pill(hwnd);
+            } else {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), 1);
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    SetTimer(Some(hwnd), 2, 150, None);
+                }
+            }
+        }
+        WM_TIMER if wp.0 == 2 => {
+            let id = PILL.get().map_or(0, |p| p.2);
+            end_pill(hwnd);
+            let id = WPARAM(id as usize);
+            let _ = unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_HOTKEY, id, LPARAM(0)) };
+        }
+        _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+    LRESULT(0)
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {

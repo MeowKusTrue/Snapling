@@ -424,9 +424,13 @@ fn after(cfg: &Config, cap: &unix::Capture, img: Shot, outcome: Outcome) -> Resu
             let long = long_shot(cap, &img)?;
             deliver(cfg, &long, "long", false);
         }
-        Outcome::Color => {
+        Outcome::Color | Outcome::ColorAs(_) => {
+            let format = match outcome {
+                Outcome::ColorAs(f) => f,
+                _ => cfg.capture.color_format,
+            };
             let rgb = [img.bgra[2], img.bgra[1], img.bgra[0]];
-            unix::copy_text(&cfg.capture.color_format.text(rgb))?;
+            unix::copy_text(&format.text(rgb))?;
             play(cfg, Sound::Copy);
         }
     }

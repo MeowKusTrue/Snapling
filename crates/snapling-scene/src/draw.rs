@@ -444,9 +444,9 @@ fn clip_text(font: &FontRef<'_>, name: &str, max: f32, px: f32) -> String {
 pub(crate) fn draw_loupe(pm: &mut PixmapMut<'_>, panel: Rect, l: &Loupe<'_>, s: f32) {
     let f = fonts();
     let id = Transform::identity();
-    if let Some(p) = rr(panel, 12.0 * s) {
-        pm.fill_path(&p, &paint([22, 27, 39, 245]), FillRule::Winding, id, None);
-        pm.stroke_path(&p, &paint([255, 255, 255, 40]), &stroke(1.0), id, None);
+    if let Some(p) = rr(panel, 10.0 * s) {
+        pm.fill_path(&p, &paint([24, 24, 27, 245]), FillRule::Winding, id, None);
+        pm.stroke_path(&p, &paint([255, 255, 255, 31]), &stroke(1.0), id, None);
     }
     let c = loupe_cell(s);
     let (x0, y0) = (panel.left as f32 + 6.0 * s, panel.top as f32 + 6.0 * s);
@@ -465,6 +465,20 @@ pub(crate) fn draw_loupe(pm: &mut PixmapMut<'_>, panel: Rect, l: &Loupe<'_>, s: 
             if let Some(cell) = cell {
                 pm.fill_rect(cell, &paint([px[2], px[1], px[0], 255]), id, None);
             }
+        }
+    }
+    let side = c * LOUPE_CELLS as f32;
+    let grid = paint([255, 255, 255, 18]);
+    for i in 1..LOUPE_CELLS {
+        let at = i as f32 * c;
+        for line in [
+            tiny_skia::Rect::from_xywh(x0 + at, y0, 1.0, side),
+            tiny_skia::Rect::from_xywh(x0, y0 + at, side, 1.0),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            pm.fill_rect(line, &grid, id, None);
         }
     }
     let mid = half as f32 * c;

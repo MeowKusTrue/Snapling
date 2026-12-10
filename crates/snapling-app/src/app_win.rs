@@ -1177,12 +1177,19 @@ fn capture_region(auto: Option<Outcome>) {
     let grab = t0.elapsed().as_millis();
     let shown = snapling_win::overlay::show(img, auto, move |res| {
         let Some((img, outcome)) = res else { return };
-        if outcome == Outcome::Color {
-            let format = snapling_win::overlay::color_format();
+        let format = match outcome {
+            Outcome::Color => Some(snapling_win::overlay::color_format()),
+            Outcome::ColorAs(f) => Some(f),
+            _ => None,
+        };
+        if let Some(format) = format {
             let text = snapling_scene::color_text(&img.bgra, format);
             info!("color {text}");
             return match snapling_win::copy_text(&text) {
-                Ok(()) => play(Sound::Copy),
+                Ok(()) => {
+                    play(Sound::Copy);
+                    snapling_win::toast::pill(tf("{c} скопирован", &[("c", &text)]));
+                }
                 Err(e) => {
                     error!("clipboard: {e}");
                     play(Sound::Error);
@@ -1224,7 +1231,7 @@ fn capture_region(auto: Option<Outcome>) {
             }
             Outcome::Record => start_recording(img, app),
             Outcome::Scroll => start_long_shot(&img, app),
-            Outcome::Color => {}
+            Outcome::Color | Outcome::ColorAs(_) => {}
         }
     });
     match shown {
@@ -2024,7 +2031,7 @@ fn run_action(a: Action) {
         Action::LongShot => capture_region(Some(Outcome::Scroll)),
         Action::CaptureRegion => capture_region(None),
         Action::DelayedRegion => {
-            snapling_win::countdown::start(DELAY.get(), hotkey_id(Action::CaptureRegion));
+            snapling_win::countdown::start_pill(DELAY.get(), hotkey_id(Action::CaptureRegion));
         }
         Action::RecognizeText => capture_region(Some(Outcome::Text)),
         Action::TranslateText => capture_region(Some(Outcome::Translate)),

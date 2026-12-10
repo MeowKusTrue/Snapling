@@ -1466,8 +1466,9 @@ impl Settings {
         card(ui, |ui| {
             let c = &mut self.cfg.capture;
             let key = ("capture", "loupe");
-            let hint = t("Пока выбираешь область. Клавиша I копирует цвет под курсором.");
-            Self::flag(ui, store, t("Лупа у курсора"), hint, &mut c.loupe, key);
+            let hint = t("C копирует HEX под курсором, Shift+C — RGB, стрелки двигают на пиксель.");
+            let label = t("Лупа и пипетка в выделении");
+            Self::flag(ui, store, label, hint, &mut c.loupe, key);
             divider(ui);
             let key = ("capture", "picker");
             let hint = t("Клик в выделении копирует цвет. Включается и кнопкой на панели.");

@@ -467,6 +467,14 @@ fn render_toasts() {
             false,
         ),
         (
+            "toast_countdown",
+            ToastKind::Countdown { left: 2, total: 3 },
+            "",
+            "",
+            Some(ToastAction::Cancel),
+            false,
+        ),
+        (
             "toast_error",
             ToastKind::Error { retry: true },
             "Повтор остановлен",

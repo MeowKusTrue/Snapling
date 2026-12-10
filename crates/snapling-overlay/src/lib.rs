@@ -227,6 +227,12 @@ impl ApplicationHandler<Reply> for App {
                     && let Some(key) = key
                 {
                     let step = self.session.key(key, self.mods);
+                    if matches!(key, Key::Left | Key::Right | Key::Up | Key::Down)
+                        && let Some(w) = &self.window
+                    {
+                        let p = self.session.mouse();
+                        let _ = w.set_cursor_position(winit::dpi::PhysicalPosition::new(p.x, p.y));
+                    }
                     self.finish(step, event_loop);
                 }
             }

@@ -188,6 +188,17 @@ fn loupe_stays_on_the_monitor_and_shows_the_pixel() {
         color_text(&[0x33, 0x22, 0x11, 255], ColorFormat::Hex),
         "#112233"
     );
+    assert_eq!(
+        color_text(&[0x1F, 0x8A, 0xFF, 255], ColorFormat::Rgb),
+        "rgb(255, 138, 31)"
+    );
+    let near = Point { x: 10, y: 10 };
+    let sc = Scene {
+        loupe: sc.loupe.map(|l| Loupe { at: near, ..l }),
+        ..sc
+    };
+    let panel = layout(&sc).loupe.unwrap();
+    assert!(panel.left > near.x && panel.top > near.y, "{panel:?}");
 }
 
 #[test]
@@ -367,6 +378,13 @@ fn small_kinds_stay_small() {
         assert!(toast_buttons(1.0, kind).is_empty(), "{kind:?}");
         assert!(toast_size(1.0, kind, "Коротко", "").1 < 60);
     }
+    let count = ToastKind::Countdown { left: 2, total: 3 };
+    let (w, h) = toast_size(1.0, count, "", "");
+    assert!(w < 260 && h == 36, "{w}×{h}");
+    let cancel = toast_buttons(1.0, count);
+    assert_eq!(cancel.len(), 1);
+    assert_eq!(cancel[0].action, ToastAction::Cancel);
+    assert!(cancel[0].rect.right() <= w as i32);
     let error = toast_buttons(1.0, ToastKind::Error { retry: true });
     let actions: Vec<_> = error.iter().map(|b| b.action).collect();
     assert_eq!(
@@ -411,6 +429,9 @@ fn every_kind_draws() {
         };
         draw_kind(status, s, "Делаю GIF…", "", None);
         draw_kind(ToastKind::Pill, s, "Путь скопирован", "", None);
+        for left in [3, 1, 0] {
+            draw_kind(ToastKind::Countdown { left, total: 3 }, s, "", "", None);
+        }
         draw_kind(
             ToastKind::Error { retry: true },
             s,

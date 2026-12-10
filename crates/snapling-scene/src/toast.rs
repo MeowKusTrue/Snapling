@@ -47,6 +47,8 @@ pub enum ToastKind {
     Progress { pct: Option<u8>, clip: bool },
     /// A short confirmation without a card.
     Pill,
+    /// Seconds before a delayed shot: a ring, the text and a cancel button.
+    Countdown { left: u8, total: u8 },
     /// A real failure, stays until closed; `retry`: offers to start again.
     Error { retry: bool },
     /// «Not now»: one line; `sub` is the key that helps, may be empty.
@@ -220,6 +222,21 @@ fn row(s: f32, x: f32, y: f32, h: f32, defs: &[Def], share_mb: Option<u32>) -> V
         .collect()
 }
 
+fn count_text(left: u8) -> String {
+    tf(n("Снимок через {n} с"), &[("n", &left)])
+}
+
+fn count_cancel(s: f32, total: u8) -> Rect {
+    let f = &fonts().semibold;
+    let x = 36.0 * s + text_w(f, &count_text(total), 13.0 * s) + 12.0 * s;
+    r(
+        x,
+        5.0 * s,
+        text_w(f, t(CANCEL.1), 12.0 * s) + 20.0 * s,
+        26.0 * s,
+    )
+}
+
 /// Window size: a card widens to its buttons, a message to its text.
 pub fn toast_size(s: f32, kind: ToastKind, title: &str, sub: &str) -> (u32, u32) {
     let f = fonts();
@@ -246,6 +263,10 @@ pub fn toast_size(s: f32, kind: ToastKind, title: &str, sub: &str) -> (u32, u32)
         ToastKind::Progress { clip: true, .. } => (VIDEO_W * s, VIDEO_H * s),
         ToastKind::Progress { clip: false, .. } => (VIDEO_W * s, 80.0 * s),
         ToastKind::Pill => (text_w(&f.semibold, title, 13.0 * s) + 40.0 * s, PILL_H * s),
+        ToastKind::Countdown { total, .. } => {
+            let end = count_cancel(s, total).right() as f32 + 5.0 * s;
+            (end, PILL_H * s)
+        }
         ToastKind::Error { .. } => (ERROR_W * s, ERROR_H * s),
         ToastKind::Warn => {
             let key = if sub.is_empty() {
@@ -302,6 +323,7 @@ pub(crate) fn toast_buttons(s: f32, kind: ToastKind) -> Vec<ToastButton> {
             let y = if clip { 62.0 } else { 46.0 };
             row(s, x, y * s, 26.0 * s, &[CANCEL], None)
         }
+        ToastKind::Countdown { total, .. } => vec![button(count_cancel(s, total), CANCEL)],
         ToastKind::Error { retry } => {
             let defs: &[Def] = if retry { &[RETRY, LOG] } else { &[LOG] };
             let mut v = row(s, 46.0 * s, 60.0 * s, 28.0 * s, defs, None);
@@ -536,7 +558,7 @@ pub fn draw_toast(pm: &mut PixmapMut<'_>, tt: &Toast<'_>) {
     let (w, h) = (pm.width() as f32, pm.height() as f32);
     let (bg, line, rad) = match tt.kind {
         ToastKind::Error { .. } => ([0x1E, 0x14, 0x16, 250], [0xEF, 0x68, 0x68, 89], 12.0 * s),
-        ToastKind::Pill => (CARD, [255, 255, 255, 26], h / 2.0),
+        ToastKind::Pill | ToastKind::Countdown { .. } => (CARD, [255, 255, 255, 26], h / 2.0),
         _ => (CARD, LINE, 12.0 * s),
     };
     fill(pm, rrect(0.5, 0.5, w - 1.0, h - 1.0, rad), bg, Some(line));
@@ -561,6 +583,41 @@ pub fn draw_toast(pm: &mut PixmapMut<'_>, tt: &Toast<'_>) {
         ToastKind::Pill => {
             dot(pm, 14.0 * s, h / 2.0, 4.0 * s, OK);
             text(pm, &f.semibold, tt.title, 26.0 * s, h / 2.0, 13.0 * s, FG);
+        }
+        ToastKind::Countdown { left, total } => {
+            let (cx, cy, rad) = (18.0 * s, h / 2.0, 8.0 * s);
+            let id = Transform::identity();
+            if let Some(p) = PathBuilder::from_circle(cx, cy, rad) {
+                pm.stroke_path(&p, &paint(TRACK), &stroke(2.5 * s), id, None);
+            }
+            let part = f32::from(left.min(total)) / f32::from(total.max(1));
+            let steps = (part * 48.0).ceil() as u32;
+            if steps > 0 {
+                let mut pb = PathBuilder::new();
+                for i in 0..=steps {
+                    let a = -std::f32::consts::FRAC_PI_2
+                        + std::f32::consts::TAU * part * i as f32 / steps as f32;
+                    let (px, py) = (cx + rad * a.cos(), cy + rad * a.sin());
+                    if i == 0 {
+                        pb.move_to(px, py);
+                    } else {
+                        pb.line_to(px, py);
+                    }
+                }
+                if let Some(p) = pb.finish() {
+                    pm.stroke_path(&p, &paint(ACCENT), &stroke(2.5 * s), id, None);
+                }
+            }
+            text(
+                pm,
+                &f.semibold,
+                &count_text(left),
+                36.0 * s,
+                cy,
+                13.0 * s,
+                FG,
+            );
+            draw_buttons(pm, tt);
         }
         ToastKind::Warn => {
             dot(pm, 20.0 * s, h / 2.0, 4.0 * s, AMBER);

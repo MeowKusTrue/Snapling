@@ -200,7 +200,7 @@ pub fn layout(sc: &Scene<'_>) -> Layout {
 pub(crate) const LOUPE_CELLS: i32 = 11;
 
 pub(crate) fn loupe_cell(s: f32) -> f32 {
-    (13.0 * s).round()
+    (12.0 * s).round()
 }
 
 pub(crate) fn loupe_side(s: f32) -> f32 {

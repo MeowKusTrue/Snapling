@@ -208,7 +208,7 @@ const TOOLS: [(Tool, &str, &str, Key); 12] = [
     (Tool::Text, icon::TEXT_T, n("Текст"), Key::T),
     (Tool::Step, icon::NUMBER_CIRCLE_ONE, n("Нумерация"), Key::N),
     (Tool::Pixelate, icon::CHECKERBOARD, n("Размытие"), Key::B),
-    (Tool::Redact, icon::SQUARE, n("Скрыть данные"), Key::H),
+    (Tool::Redact, icon::EYE_SLASH, n("Скрыть данные"), Key::H),
     (Tool::Crop, icon::CROP, n("Обрезка"), Key::C),
 ];
 
@@ -305,6 +305,10 @@ struct Editor {
     /// Display points per image pixel; `None` = fit the window.
     zoom: Option<f32>,
     pan: Vec2,
+    /// Unspent part of a wheel notch.
+    wheel: f32,
+    /// Picked element and time of the last wheel resize: one undo step per gesture.
+    wheel_at: Option<(usize, f64)>,
     status: String,
     /// A save running on its thread.
     saving: Option<std::thread::JoinHandle<Result<PathBuf, String>>>,
@@ -361,6 +365,8 @@ impl Editor {
             moving: None,
             zoom: None,
             pan: Vec2::ZERO,
+            wheel: 0.0,
+            wheel_at: None,
             status: String::new(),
             saving: None,
             hiding: None,
@@ -420,10 +426,20 @@ impl Editor {
         true
     }
 
-    fn undo(&mut self) {
+    /// Drops the text box; a re-typed label comes back as it was.
+    fn cancel_text(&mut self) {
         self.typing = None;
-        self.retyping = None;
+        if self.retyping.take().is_some() {
+            self.dirty |= self.history.cancel();
+        }
+    }
+
+    fn undo(&mut self) {
+        if self.typing.is_some() {
+            return self.cancel_text();
+        }
         self.picked = None;
+        self.wheel_at = None;
         self.dirty |= self.history.undo();
     }
 
@@ -690,7 +706,8 @@ impl Editor {
                 !typing && i.consume_shortcut(&cmd(Key::Z)),
                 !typing
                     && (i.consume_shortcut(&cmd(Key::Y)) || i.consume_shortcut(&cmd_shift(Key::Z))),
-                !typing && i.consume_shortcut(&cmd(Key::C)),
+                // The window layer turns Ctrl+C into `Copy`: no key event arrives.
+                !typing && i.events.contains(&egui::Event::Copy),
                 i.consume_shortcut(&cmd(Key::S)),
             )
         });
@@ -700,8 +717,8 @@ impl Editor {
         if redo {
             self.redo();
         }
-        if copy {
-            self.copy();
+        if copy && self.copy() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if save {
             self.save();
@@ -740,6 +757,8 @@ impl Editor {
         let ctx = &ctx;
         let p = ui::pal(ctx);
         let compact = ctx.content_rect().width() < 1320.0;
+        // Below this the tools and the full right group would overlap.
+        let narrow = ctx.content_rect().width() < 1100.0;
         let (mut copy, mut save_as, mut text, mut original) = (false, false, false, false);
         let mut hide = false;
         let mut place = false;
@@ -766,9 +785,11 @@ impl Editor {
                 );
                 let row = egui::Layout::left_to_right(egui::Align::Center);
                 ui.allocate_ui_with_layout(vec2(rect.width(), 52.0), row, |ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    ui::draw_logo(ui, 16.0);
-                    ui.add_space(10.0);
+                    ui.spacing_mut().item_spacing.x = if narrow { 0.0 } else { 2.0 };
+                    if !narrow {
+                        ui::draw_logo(ui, 16.0);
+                        ui.add_space(10.0);
+                    }
                     for (tool, glyph, tip, _) in TOOLS {
                         let name = format!("{} ({})", t(tip), key_name(tool));
                         if ui::rail_button(ui, glyph, self.tool == tool, true, &name).clicked() {
@@ -798,21 +819,28 @@ impl Editor {
                     ui.with_layout(right, |ui| {
                         ui::window_buttons(ui, 36.0);
                         ui.add_space(6.0);
-                        copy = ui::primary(ui, t("Копировать и закрыть"), None, 36.0).clicked();
-                        ui.add_space(4.0);
-                        let tip = t("Сохранить как…");
-                        save_as = if compact {
-                            ui::ghost_icon(ui, icon::FLOPPY_DISK, 36.0, tip).clicked()
+                        let tip = t("Копировать и закрыть");
+                        copy = if ctx.content_rect().width() < 940.0 {
+                            ui::rail_button(ui, icon::COPY, true, true, tip).clicked()
                         } else {
-                            ui::ghost_text(ui, tip, 36.0).clicked()
+                            ui::primary(ui, tip, None, 36.0).clicked()
                         };
+                        ui.add_space(4.0);
                         let busy = !idle || self.placing.is_some();
-                        let tip = t("Перевести на картинке");
-                        place = ui
-                            .add_enabled_ui(!busy, |ui| {
-                                ui::ghost_icon(ui, icon::TRANSLATE, 36.0, tip).clicked()
-                            })
-                            .inner;
+                        if !narrow {
+                            let tip = t("Сохранить как…");
+                            save_as = if compact {
+                                ui::ghost_icon(ui, icon::FLOPPY_DISK, 36.0, tip).clicked()
+                            } else {
+                                ui::ghost_text(ui, tip, 36.0).clicked()
+                            };
+                            let tip = t("Перевести на картинке");
+                            place = ui
+                                .add_enabled_ui(!busy, |ui| {
+                                    ui::ghost_icon(ui, icon::TRANSLATE, 36.0, tip).clicked()
+                                })
+                                .inner;
+                        }
                         let more = ui::ghost_icon(ui, icon::DOTS_THREE, 36.0, t("Ещё"));
                         egui::Popup::menu(&more).show(|ui| {
                             ui.set_min_width(220.0);
@@ -824,13 +852,21 @@ impl Editor {
                             text = item(ui, icon::TEXT_AA, t("Текст и перевод"), true);
                             hide = item(ui, icon::EYE_SLASH, t("Скрыть личное"), !busy);
                             original = item(ui, icon::IMAGE, t("Сохранить оригинал…"), true);
+                            if narrow {
+                                save_as = item(ui, icon::FLOPPY_DISK, t("Сохранить как…"), true);
+                                place =
+                                    item(ui, icon::TRANSLATE, t("Перевести на картинке"), !busy);
+                                style = item(ui, icon::SPARKLE, t("Оформить"), true);
+                            }
                         });
-                        let tip = t("Оформить");
-                        style = if self.styling {
-                            ui::rail_button(ui, icon::SPARKLE, true, true, tip).clicked()
-                        } else {
-                            ui::ghost_icon(ui, icon::SPARKLE, 36.0, tip).clicked()
-                        };
+                        if !narrow {
+                            let tip = t("Оформить");
+                            style = if self.styling {
+                                ui::rail_button(ui, icon::SPARKLE, true, true, tip).clicked()
+                            } else {
+                                ui::ghost_icon(ui, icon::SPARKLE, 36.0, tip).clicked()
+                            };
+                        }
                     });
                 });
             });
@@ -1066,6 +1102,7 @@ impl Editor {
                         ui.add_space(16.0);
                         ui.label(RichText::new(t("Вид")).size(ui::TEXT_XS).color(p.muted));
                         egui::Grid::new("numbering styles").num_columns(4).spacing([6.0, 6.0]).show(ui, |ui| {
+                            ui.spacing_mut().button_padding = vec2(3.0, 3.0);
                             for (i, style) in StepStyle::ALL.into_iter().enumerate() {
                                 if step_swatch(ui, style, color, style == step_now).clicked() { new_step = Some(style); }
                                 if i % 4 == 3 { ui.end_row(); }
@@ -1425,22 +1462,36 @@ impl Editor {
         let mut k = self.zoom.unwrap_or_else(|| self.fit(view, ppp));
 
         let back = ui.interact(all, ui.id().with("pan"), Sense::drag());
-        let (scroll, pinch, hover, space) = ui.input(|i| {
+        let (scroll, notches, pinch, hover, space, now) = ui.input(|i| {
+            let notches: f32 = i
+                .events
+                .iter()
+                .map(|e| match e {
+                    egui::Event::MouseWheel {
+                        unit,
+                        delta,
+                        modifiers,
+                        ..
+                    } if !modifiers.command => match unit {
+                        egui::MouseWheelUnit::Point => delta.y / 40.0,
+                        _ => delta.y,
+                    },
+                    _ => 0.0,
+                })
+                .sum();
             (
                 i.smooth_scroll_delta.y,
+                notches,
                 i.zoom_delta(),
                 i.pointer.hover_pos(),
                 i.key_down(Key::Space),
+                i.time,
             )
         });
-        // Over text (typing, the tool, a picked label) the wheel sizes the text; Ctrl+wheel zooms.
-        let text_size = pinch == 1.0 && scroll != 0.0 && self.texty();
-        if text_size && hover.is_some_and(|h| all.contains(h)) {
-            self.size = (self.size + scroll.signum() * 0.5).clamp(1.0, 16.0);
-            let size = self.size;
-            if let Some(i) = self.picked {
-                self.history.change(|d| d.elements[i].size = size);
-                self.dirty = true;
+        // For text and numbering the wheel sizes instead; Ctrl+wheel still zooms.
+        if pinch == 1.0 && self.wheel_sizes() {
+            if hover.is_some_and(|h| all.contains(h)) {
+                self.wheel_resize(notches, now);
             }
         } else if let Some(at) = hover.filter(|h| all.contains(*h)) {
             let factor = pinch * (scroll * 0.002).exp();
@@ -1497,7 +1548,7 @@ impl Editor {
             });
         }
 
-        if resp.drag_started() && !panning {
+        if resp.drag_started_by(egui::PointerButton::Primary) && !panning {
             self.commit_text();
             if let Some(start) = ui.input(|i| i.pointer.press_origin()).map(to_img) {
                 if self.tool == Tool::Select && near_handle(start) {
@@ -1576,6 +1627,8 @@ impl Editor {
         if resp.clicked()
             && let Some(p) = resp.interact_pointer_pos().map(to_img)
         {
+            // Before any pick: committing a re-typed label shifts indices.
+            self.commit_text();
             match self.tool {
                 Tool::Select if resp.double_clicked() => {
                     if let Some(i) = annotate::pick(&self.history.doc, p) {
@@ -1591,7 +1644,6 @@ impl Editor {
                     }
                 }
                 Tool::Step => {
-                    self.commit_text();
                     let el = self.el(Kind::Step(p, self.history.next_step(), self.style.step));
                     self.history.push(el);
                     self.dirty = true;
@@ -1599,7 +1651,6 @@ impl Editor {
                 Tool::Text => {
                     let hit = annotate::pick(&self.history.doc, p);
                     if !hit.is_some_and(|i| self.retype(i)) {
-                        self.commit_text();
                         self.typing = Some((p, String::new(), None));
                     }
                 }
@@ -1641,12 +1692,35 @@ impl Editor {
         Some(annotate::bounds(e).1)
     }
 
-    /// Text is being typed, the tool is «Текст», or «Выбор» holds a label.
-    fn texty(&self) -> bool {
+    /// Text is being typed, the tool is «Текст» or «Нумерация», or «Выбор» holds one of them.
+    fn wheel_sizes(&self) -> bool {
         let picked = self.picked.and_then(|i| self.history.doc.elements.get(i));
         self.typing.is_some()
-            || self.tool == Tool::Text
-            || picked.is_some_and(|e| matches!(e.kind, Kind::Text(..)))
+            || matches!(self.tool, Tool::Text | Tool::Step)
+            || picked.is_some_and(|e| matches!(e.kind, Kind::Text(..) | Kind::Step(..)))
+    }
+
+    fn wheel_resize(&mut self, notches: f32, now: f64) {
+        self.wheel += notches;
+        let whole = self.wheel.trunc();
+        if whole == 0.0 {
+            return;
+        }
+        self.wheel -= whole;
+        self.size = (self.size + whole * 0.5).clamp(1.0, 16.0);
+        let (size, picked) = (self.size, self.picked);
+        let Some(i) = picked.filter(|&i| self.history.doc.elements[i].size != size) else {
+            return;
+        };
+        if !self
+            .wheel_at
+            .is_some_and(|(at, then)| at == i && now - then < 0.5)
+        {
+            self.history.snapshot();
+        }
+        self.wheel_at = Some((i, now));
+        self.history.doc.elements[i].size = size;
+        self.dirty = true;
     }
 
     fn text_box(&mut self, ui: &mut egui::Ui, k: f32, to_scr: impl Fn(Pt) -> Pos2) {
@@ -1710,10 +1784,7 @@ impl Editor {
                 }
             });
         if cancel {
-            self.typing = None;
-            if self.retyping.take().is_some() {
-                self.dirty |= self.history.undo();
-            }
+            self.cancel_text();
         } else if done {
             self.commit_text();
         }

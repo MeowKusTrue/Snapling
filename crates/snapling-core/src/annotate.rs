@@ -253,6 +253,15 @@ impl History {
         true
     }
 
+    /// Back to the last undo point, leaving nothing to redo.
+    pub fn cancel(&mut self) -> bool {
+        let Some(prev) = self.undo.pop() else {
+            return false;
+        };
+        self.doc = prev;
+        true
+    }
+
     pub fn redo(&mut self) -> bool {
         let Some(next) = self.redo.pop() else {
             return false;
@@ -1504,6 +1513,16 @@ mod tests {
         h.undo();
         h.change(|d| d.crop = Some((p(0.0, 0.0), p(50.0, 50.0))));
         assert!(!h.can_redo(), "new change clears redo");
+    }
+
+    #[test]
+    fn cancel_leaves_no_redo() {
+        let mut h = History::default();
+        h.push(el(Kind::Rect(p(0.0, 0.0), p(20.0, 20.0))));
+        h.change(|d| d.elements.clear());
+        assert!(h.cancel());
+        assert_eq!(h.doc.elements.len(), 1);
+        assert!(!h.can_redo());
     }
 
     #[test]

@@ -69,6 +69,8 @@ struct Exported {
     share: bool,
     /// Sampled frames that show personal data.
     private: usize,
+    /// First frame of the result, made off the UI thread.
+    frame: Option<Frame>,
 }
 
 /// Of ~6 frames across the video, how many show personal data. 0 when the local OCR model is
@@ -880,6 +882,11 @@ fn open_editor(img: snapling_win::Image, app: String) {
             .and_then(|()| annotate::write_raw(&path, &img.bgra, img.width, img.height, &app))
             .and_then(|()| std::env::current_exe())
             .and_then(|exe| {
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                        windows::Win32::UI::WindowsAndMessaging::ASFW_ANY,
+                    );
+                }
                 std::process::Command::new(exe)
                     .arg("--edit")
                     .arg(&path)
@@ -1008,7 +1015,6 @@ pub fn settings_hooks() -> crate::settings::Hooks {
         free_printscreen: snapling_win::free_printscreen,
         models: models_dir(),
         can_update: std::env::current_exe().is_ok_and(|e| crate::portable_dir(&e).is_none()),
-        ask: snapling_win::ask,
         gallery: history_hooks,
         run_update,
         get_proxies: proxies,
@@ -1353,7 +1359,8 @@ fn save_replay() -> Option<PathBuf> {
 
 /// A status line without buttons.
 fn notify_message(title: &str, sub: &str, error: bool) {
-    if snapling_win::fullscreen_game() {
+    if snapling_win::fullscreen_game() || is_recording() {
+        snapling_win::toast::close();
         return;
     }
     snapling_win::toast::message(title.to_string(), sub.to_string(), error);
@@ -1361,7 +1368,8 @@ fn notify_message(title: &str, sub: &str, error: bool) {
 
 /// «Not now», with the key that helps when there is one.
 fn notify_warn(title: &str, key: &str) {
-    if snapling_win::fullscreen_game() {
+    if snapling_win::fullscreen_game() || is_recording() {
+        snapling_win::toast::close();
         return;
     }
     snapling_win::toast::warn(title.to_string(), key.to_string());
@@ -1369,7 +1377,8 @@ fn notify_warn(title: &str, key: &str) {
 
 /// A real failure in plain words; `raw` stays in the log. `retry`: starts the replay again.
 fn notify_error(title: &str, raw: &str, retry: bool) {
-    if snapling_win::fullscreen_game() {
+    if snapling_win::fullscreen_game() || is_recording() {
+        snapling_win::toast::close();
         return;
     }
     let low = raw.to_lowercase();
@@ -1405,16 +1414,22 @@ fn file_name(p: &Path) -> String {
         .to_string()
 }
 
+type Frame = (u32, u32, Vec<u8>, Option<f64>);
+
+fn frame_of(file: &Path) -> Option<Frame> {
+    snapling_win::export::first_frame(file, 256)
+        .inspect_err(|e| warn!("first frame: {e}"))
+        .ok()
+}
+
 /// A finished video with its first frame, or a GIF, with its buttons. `clip`: it is on the
 /// clipboard; `secs`: its length when known.
-fn notify_video(title: &str, file: PathBuf, clip: bool, secs: Option<u32>) {
-    if snapling_win::fullscreen_game() {
+fn notify_video(title: &str, file: PathBuf, clip: bool, secs: Option<u32>, frame: Option<Frame>) {
+    if snapling_win::fullscreen_game() || is_recording() {
+        snapling_win::toast::close();
         return;
     }
     let (img, kind) = if is_mp4(&file) {
-        let frame = snapling_win::export::first_frame(&file, 256)
-            .inspect_err(|e| warn!("first frame: {e}"))
-            .ok();
         let secs = secs.or_else(|| frame.as_ref()?.3.map(|s| s.round() as u32));
         let img = frame.map(|(width, height, bgra, _)| snapling_win::Image {
             x: 0,
@@ -1634,6 +1649,7 @@ fn export_video(src: Option<PathBuf>, gif: bool, share: bool, frame: Option<snap
     } else {
         tf("Сжимаю до {n} МБ…", &[("n", &mb)])
     };
+    snapling_win::export::CANCEL.store(false, std::sync::atomic::Ordering::Relaxed);
     if !snapling_win::fullscreen_game() {
         snapling_win::toast::progress(frame, title, file_name(&src));
     }
@@ -1654,6 +1670,7 @@ fn export_video(src: Option<PathBuf>, gif: bool, share: bool, frame: Option<snap
                     );
                 }
                 Exported {
+                    frame: is_mp4(&dst).then(|| frame_of(&dst)).flatten(),
                     path: dst,
                     bytes,
                     gif,
@@ -1688,6 +1705,7 @@ fn warn_private(src: &Path, path: PathBuf, thread: u32) {
                 mb: 0,
                 share: false,
                 private,
+                frame: None,
             }));
         snapling_win::record::wake(thread);
     }
@@ -1697,7 +1715,8 @@ fn clip_ready(path: PathBuf) {
     match snapling_win::copy_file(&path) {
         Ok(()) => {
             play(Sound::Copy);
-            notify_video(t("Клип в буфере"), path, true, None);
+            let frame = frame_of(&path);
+            notify_video(t("Клип в буфере"), path, true, None, frame);
         }
         Err(e) => {
             error!("clipboard: {e}");
@@ -1763,7 +1782,7 @@ fn poll_exports() {
                     ),
                     _ => tf("Сжато: {n} МБ", &[("n", &size)]),
                 };
-                notify_video(&title, x.path, false, None);
+                notify_video(&title, x.path, false, None, x.frame);
             }
             Err((e, _)) if e == snapling_win::export::TOO_LONG => {
                 play(Sound::Error);
@@ -1810,7 +1829,8 @@ fn poll_replay() {
                 }
                 play(Sound::Copy);
                 let title = tf("Повтор сохранён: {n} с", &[("n", &s.seconds)]);
-                notify_video(&title, s.path.clone(), false, Some(s.seconds));
+                let frame = frame_of(&s.path);
+                notify_video(&title, s.path.clone(), false, Some(s.seconds), frame);
             }
             Err(e) => {
                 SHARE_PATHS.with_borrow_mut(Vec::clear);
@@ -2294,7 +2314,7 @@ fn run_update(setup: &Path) -> Result<(), String> {
     std::thread::sleep(std::time::Duration::from_millis(500));
     match std::process::Command::new(setup)
         .args([
-            "/SILENT",
+            "/VERYSILENT",
             "/NOCANCEL",
             "/SUPPRESSMSGBOXES",
             "/MERGETASKS=!autostart,!desktop",

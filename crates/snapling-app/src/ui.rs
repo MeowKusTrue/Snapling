@@ -397,6 +397,45 @@ fn on_screen(_: f32, _: f32, _: f32) -> bool {
     false
 }
 
+/// Work area of the monitor under the cursor in points: x, y, w, h, scale.
+#[cfg(windows)]
+pub fn work_area_at_cursor() -> Option<(f32, f32, f32, f32, f32)> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    };
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    unsafe {
+        let mut pt = POINT::default();
+        GetCursorPos(&mut pt).ok()?;
+        let m = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(m, &mut info).as_bool() {
+            return None;
+        }
+        let (mut dx, mut _dy) = (96, 96);
+        GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut _dy).ok()?;
+        let s = dx as f32 / 96.0;
+        let r = info.rcWork;
+        Some((
+            r.left as f32 / s,
+            r.top as f32 / s,
+            (r.right - r.left) as f32 / s,
+            (r.bottom - r.top) as f32 / s,
+            s,
+        ))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn work_area_at_cursor() -> Option<(f32, f32, f32, f32, f32)> {
+    None
+}
+
 pub fn state_get_str(key: &str) -> Option<String> {
     let text = std::fs::read_to_string(state_path()).unwrap_or_default();
     text.lines()

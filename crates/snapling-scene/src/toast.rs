@@ -159,7 +159,6 @@ const VIDEO_W: f32 = 520.0;
 const VIDEO_H: f32 = 100.0;
 const VIDEO_THUMB: (f32, f32) = (128.0, 80.0);
 const ROW_H: f32 = 30.0;
-const STATUS_W: f32 = 340.0;
 const ERROR_W: f32 = 460.0;
 const ERROR_H: f32 = 100.0;
 const PILL_H: f32 = 36.0;
@@ -245,10 +244,7 @@ pub fn toast_size(s: f32, kind: ToastKind, title: &str, sub: &str) -> (u32, u32)
             (end.max(CARD_W * s), CARD_H * s)
         }
         ToastKind::Progress { clip: true, .. } => (VIDEO_W * s, VIDEO_H * s),
-        ToastKind::Progress { clip: false, .. } => {
-            let tw = text_w(&f.semibold, title, 14.0 * s);
-            ((tw + 100.0 * s).clamp(STATUS_W * s, VIDEO_W * s), 54.0 * s)
-        }
+        ToastKind::Progress { clip: false, .. } => (VIDEO_W * s, 80.0 * s),
         ToastKind::Pill => (text_w(&f.semibold, title, 13.0 * s) + 40.0 * s, PILL_H * s),
         ToastKind::Error { .. } => (ERROR_W * s, ERROR_H * s),
         ToastKind::Warn => {
@@ -300,10 +296,11 @@ pub(crate) fn toast_buttons(s: f32, kind: ToastKind) -> Vec<ToastButton> {
             v
         }
         ToastKind::File => row(s, 138.0 * s, 56.0 * s, 30.0 * s, &PLAIN_BUTTONS, None),
-        ToastKind::Progress { clip: true, .. } => {
+        ToastKind::Progress { clip, .. } => {
             let w = text_w(&fonts().semibold, t(CANCEL.1), 12.0 * s) + 20.0 * s;
             let x = (VIDEO_W - 12.0) * s - w;
-            row(s, x, 62.0 * s, 26.0 * s, &[CANCEL], None)
+            let y = if clip { 62.0 } else { 46.0 };
+            row(s, x, y * s, 26.0 * s, &[CANCEL], None)
         }
         ToastKind::Error { retry } => {
             let defs: &[Def] = if retry { &[RETRY, LOG] } else { &[LOG] };
@@ -601,6 +598,7 @@ pub fn draw_toast(pm: &mut PixmapMut<'_>, tt: &Toast<'_>) {
             let c = [0xA1, 0xA1, 0xAA, 255];
             text(pm, &f.mono, &p, w - 16.0 * s - pw, 22.0 * s, 12.0 * s, c);
             bar(pm, 16.0 * s, 38.0 * s, w - 32.0 * s, 4.0 * s, pct);
+            draw_buttons(pm, tt);
         }
         ToastKind::Progress { pct, clip: true } => {
             let (tw, th) = (VIDEO_THUMB.0 * s, VIDEO_THUMB.1 * s);

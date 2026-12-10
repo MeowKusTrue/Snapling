@@ -319,6 +319,13 @@ fn toast_buttons_fit_the_toast() {
                 },
                 1,
             ),
+            (
+                ToastKind::Progress {
+                    pct: None,
+                    clip: false,
+                },
+                1,
+            ),
             (ToastKind::Error { retry: true }, 3),
             (ToastKind::Error { retry: false }, 2),
         ] {
@@ -356,14 +363,7 @@ fn small_kinds_stay_small() {
     let (w, h) = toast_size(1.0, ToastKind::Pill, "Скопировано", "");
     assert!(w < 160 && h == 36, "{w}×{h}");
     assert!(toast_buttons(1.0, ToastKind::Pill).is_empty());
-    for kind in [
-        ToastKind::Progress {
-            pct: None,
-            clip: false,
-        },
-        ToastKind::Warn,
-        ToastKind::Message { error: true },
-    ] {
+    for kind in [ToastKind::Warn, ToastKind::Message { error: true }] {
         assert!(toast_buttons(1.0, kind).is_empty(), "{kind:?}");
         assert!(toast_size(1.0, kind, "Коротко", "").1 < 60);
     }

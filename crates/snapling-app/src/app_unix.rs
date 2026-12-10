@@ -810,7 +810,6 @@ pub fn settings_hooks() -> crate::settings::Hooks {
         free_printscreen: || Ok(()),
         models: models_dir(),
         can_update: can_update(),
-        ask: unix::ask,
         gallery: history_hooks,
         run_update,
         get_proxies: proxies,

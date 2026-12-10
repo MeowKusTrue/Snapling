@@ -235,13 +235,21 @@ pub fn run(file: &Path, hooks: Hooks) {
         Err(e) => return (hooks.warn)(&tf("Не удалось открыть снимок.\n{e}", &[("e", &e)])),
     };
     let (w, h) = (opened.base.width() as f32, opened.base.height() as f32);
-    let big = w > 1040.0 || h > 700.0;
-    let size = [
-        (w + 380.0).clamp(1000.0, 1440.0),
-        (h + 180.0).clamp(700.0, 900.0),
+    let area = ui::work_area_at_cursor();
+    let scale = area.map_or(1.0, |a| a.4);
+    let big = w / scale > 1040.0 || h / scale > 700.0;
+    let mut size = [
+        (w / scale + 380.0).clamp(1000.0, 1440.0),
+        (h / scale + 180.0).clamp(700.0, 900.0),
     ];
+    if let Some((_, _, aw, ah, _)) = area {
+        size = [size[0].min(aw * 0.9), size[1].min(ah * 0.9)];
+    }
     let mut viewport =
-        ui::viewport(t("Snapling — редактор"), size, [1000.0, 700.0]).with_maximized(big);
+        ui::viewport(t("Snapling — редактор"), size, [760.0, 500.0]).with_maximized(big);
+    if let Some((ax, ay, aw, ah, _)) = area {
+        viewport = viewport.with_position([ax + (aw - size[0]) / 2.0, ay + (ah - size[1]) / 2.0]);
+    }
     viewport.drag_and_drop = Some(false);
     let options = eframe::NativeOptions {
         viewport,
@@ -309,6 +317,7 @@ struct Editor {
     confirm_close: bool,
     close_after_save: bool,
     leaving: bool,
+    raised: bool,
     ctx: egui::Context,
 }
 
@@ -329,6 +338,7 @@ impl Editor {
             confirm_close: false,
             close_after_save: false,
             leaving: false,
+            raised: false,
             history: History::new(opened.doc),
             tex: None,
             styling: cfg!(debug_assertions) && std::env::var_os("SNAP_STYLE").is_some(),
@@ -671,6 +681,10 @@ impl Editor {
         let cmd = |k| KeyboardShortcut::new(Modifiers::COMMAND, k);
         let cmd_shift = |k| KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, k);
         let typing = ctx.memory(|m| m.focused().is_some());
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F11)) && !typing {
+            let max = ctx.input(|i| i.viewport().maximized == Some(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+        }
         let (undo, redo, copy, save) = ctx.input_mut(|i| {
             (
                 !typing && i.consume_shortcut(&cmd(Key::Z)),
@@ -782,13 +796,7 @@ impl Editor {
                     .clicked();
                     let right = egui::Layout::right_to_left(egui::Align::Center);
                     ui.with_layout(right, |ui| {
-                        if compact {
-                            if ui::ghost_icon(ui, icon::X, 36.0, t("Закрыть")).clicked() {
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                            }
-                        } else {
-                            ui::window_buttons(ui, 36.0);
-                        }
+                        ui::window_buttons(ui, 36.0);
                         ui.add_space(6.0);
                         copy = ui::primary(ui, t("Копировать и закрыть"), None, 36.0).clicked();
                         ui.add_space(4.0);
@@ -960,6 +968,7 @@ impl Editor {
                                 });
                             }
                         });
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     ui.set_width(216.0);
                     ui.spacing_mut().item_spacing.y = 8.0;
                     ui.label(RichText::new(title).font(ui::semi(ui::TEXT_M)));
@@ -1089,6 +1098,7 @@ impl Editor {
                                 }
                             });
                     }
+                    });
                 });
         if let Some(c) = new_color {
             self.color = c;
@@ -1865,7 +1875,11 @@ fn swatch(ui: &mut egui::Ui, c: [u8; 3], on: bool) -> egui::Response {
 }
 
 impl eframe::App for Editor {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if !self.raised {
+            self.raised = true;
+            ui::focus_result(ui.ctx(), frame);
+        }
         ui::preview(ui.ctx());
         self.poll_save();
         self.poll_hide(ui.ctx());

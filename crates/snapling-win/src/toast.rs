@@ -301,7 +301,30 @@ fn toggle_more(hwnd: HWND) {
         Some((s.kind, s.title.clone(), s.sub.clone()))
     });
     if let Some((kind, title, sub)) = geo {
-        move_to(hwnd, kind, &title, &sub);
+        let mut r = RECT::default();
+        let _ = unsafe { GetWindowRect(hwnd, &mut r) };
+        let (work, scale) = under_point(POINT {
+            x: r.left,
+            y: r.top,
+        });
+        let (w, h) = toast_size(scale, kind, &title, &sub);
+        let y = r.top.min(work.bottom - h as i32).max(work.top);
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                r.left,
+                y,
+                w as i32,
+                h as i32,
+                SWP_NOACTIVATE,
+            );
+        }
+        STATE.with(|s| {
+            if let Some(s) = s.borrow_mut().as_mut() {
+                s.scale = scale;
+            }
+        });
         render(hwnd);
     }
 }
@@ -483,6 +506,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 return LRESULT(0);
             }
             let action = action_at(lp);
+            let progress = STATE.with(|s| {
+                let s = s.borrow();
+                matches!(s.as_ref().map(|s| s.kind), Some(ToastKind::Progress { .. }))
+            });
+            if progress && action.is_none() {
+                return LRESULT(0);
+            }
             match action {
                 Some(ToastAction::More) => {
                     toggle_more(hwnd);

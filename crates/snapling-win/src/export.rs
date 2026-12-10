@@ -441,7 +441,6 @@ pub fn compress(src: &Path, dst: &Path, share_mb: u32) -> Result<u64, String> {
 
 fn start_progress() {
     PROGRESS.store(0, Ordering::Relaxed);
-    CANCEL.store(false, Ordering::Relaxed);
 }
 
 /// The first frame of `src` at most `max_w` wide as BGRA, and its length in seconds.

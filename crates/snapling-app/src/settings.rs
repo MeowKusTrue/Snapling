@@ -233,7 +233,6 @@ pub struct Hooks {
     pub models: PathBuf,
     /// Only installations with a supported replacement mechanism can self-update.
     pub can_update: bool,
-    pub ask: fn(&str) -> bool,
     pub gallery: fn() -> crate::history_ui::Hooks,
     /// Starts the downloaded installer and closes Snapling.
     pub run_update: fn(&Path) -> Result<(), String>,
@@ -3015,12 +3014,6 @@ impl Settings {
                 && let Some(setup) = self.update_setup.clone()
                 && self.installing.is_none()
                 && ui::primary(ui, t("Скачать и установить"), None, 38.0).clicked()
-                && (self.hooks.ask)(if cfg!(target_os = "linux") {
-                    t("Обновить Snapling и перезапустить трей? Сначала заверши запись и закрой другие окна Snapling. Твои настройки и файлы сохранятся.")
-                } else {
-                    t("Все окна Snapling закроются, версия обновится и он запустится снова. \
-                     Несохранённые правки в редакторе пропадут.")
-                })
             {
                 self.install_update(setup);
             }

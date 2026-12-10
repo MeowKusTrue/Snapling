@@ -290,7 +290,10 @@ fn draw_kind(
 
 #[test]
 fn toast_draws_a_shot_and_finds_its_tiles() {
-    let kind = ToastKind::Shot { file: true };
+    let kind = ToastKind::Shot {
+        file: true,
+        link: false,
+    };
     let long = "очень длинное имя файла ".repeat(10);
     let shot = [200u8, 200, 200, 255].repeat(40 * 20);
     let w = toast_size(1.0, kind, "", &long).0;
@@ -298,7 +301,8 @@ fn toast_draws_a_shot_and_finds_its_tiles() {
     let at = |x: u32, y: u32| buf[((y * w + x) * 4) as usize];
     assert_eq!(at(48, 36), 200, "the shot fills the thumbnail");
     let tiles = toast_buttons(1.0, kind);
-    assert_eq!(tiles.len(), 4);
+    assert_eq!(tiles.len(), 5);
+    assert_eq!(tiles[2].action, ToastAction::Pin);
     let b = tiles[1].rect;
     let p = Point {
         x: b.left + 2,
@@ -317,8 +321,27 @@ fn toast_draws_a_shot_and_finds_its_tiles() {
 fn toast_buttons_fit_the_toast() {
     for s in [1.0, 2.0] {
         for (kind, n) in [
-            (ToastKind::Shot { file: false }, 3),
-            (ToastKind::Shot { file: true }, 4),
+            (
+                ToastKind::Shot {
+                    file: false,
+                    link: false,
+                },
+                4,
+            ),
+            (
+                ToastKind::Shot {
+                    file: true,
+                    link: false,
+                },
+                5,
+            ),
+            (
+                ToastKind::Shot {
+                    file: true,
+                    link: true,
+                },
+                6,
+            ),
             (video(Some(10), false), 4),
             (video(None, false), 3),
             (video(Some(10), true), 6),
@@ -358,14 +381,25 @@ fn toast_buttons_fit_the_toast() {
                 matches!(kind, ToastKind::Shot { .. }).then_some(ToastAction::Editor)
             });
         }
-        let tiles = toast_buttons(s, ToastKind::Shot { file: true });
-        let w = toast_size(s, ToastKind::Shot { file: true }, "", "").0 as i32;
-        let right = tiles.last().unwrap().rect.right();
-        assert!(
-            (w - (12.0 * s) as i32 - right).abs() <= 2,
-            "tiles fill the width at {s}"
-        );
-        assert!(tiles.iter().all(|t| t.rect.width == tiles[0].rect.width));
+        for link in [false, true] {
+            let kind = ToastKind::Shot { file: true, link };
+            let tiles = toast_buttons(s, kind);
+            let w = toast_size(s, kind, "", "").0 as i32;
+            let right = tiles.last().unwrap().rect.right();
+            assert!(
+                (w - (12.0 * s) as i32 - right).abs() <= 2,
+                "tiles fill the width at {s}"
+            );
+            assert!(tiles.iter().all(|t| t.rect.width == tiles[0].rect.width));
+            for t in &tiles {
+                let lw = text_w(&fonts().semibold, &t.label, 11.5 * s);
+                assert!(
+                    lw + 8.0 * s <= t.rect.width as f32,
+                    "{} fits at {s}",
+                    t.label
+                );
+            }
+        }
     }
 }
 
@@ -403,7 +437,10 @@ fn every_kind_draws() {
     let frame = Some((&shot[..], 64, 36));
     for s in [1.0, 2.0] {
         draw_kind(
-            ToastKind::Shot { file: false },
+            ToastKind::Shot {
+                file: false,
+                link: true,
+            },
             s,
             "Снимок",
             "1920 × 1080",

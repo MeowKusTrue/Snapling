@@ -1,6 +1,10 @@
 //! Transparent GPU-backed pin on Unix; RGB-only softbuffer cannot blend with the desktop.
 use crate::ui;
-use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureOptions};
+use eframe::egui::{
+    self, Align2, Color32, ColorImage, Rect, Sense, Stroke, StrokeKind, TextureHandle,
+    TextureOptions, vec2,
+};
+use egui_phosphor::regular::{COPY, X};
 use snapling_overlay::Shot;
 
 pub fn run(shot: Shot) -> Result<(), String> {
@@ -16,13 +20,16 @@ pub fn run(shot: Shot) -> Result<(), String> {
         "Snapling pin",
         opts,
         Box::new(move |cc| {
+            ui::init(cc);
             let mut rgba = shot.bgra;
             for px in rgba.as_chunks_mut::<4>().0 {
                 if px[3] == 0 {
                     *px = [255; 4];
-                } else {
-                    px.swap(0, 2);
                 }
+            }
+            let bgra = rgba.clone();
+            for px in rgba.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
             }
             let image = ColorImage::from_rgba_unmultiplied(
                 [shot.width as usize, shot.height as usize],
@@ -36,6 +43,7 @@ pub fn run(shot: Shot) -> Result<(), String> {
                 opacity: 255,
                 scale: 1.0,
                 size,
+                bgra,
             }))
         }),
     )
@@ -47,6 +55,48 @@ struct Pin {
     opacity: u8,
     scale: f32,
     size: [f32; 2],
+    /// Copied as is, white outside a freeform selection.
+    bgra: Vec<u8>,
+}
+
+impl Pin {
+    /// Hover toolbar in the top-right corner: copy, opacity cycle, close.
+    fn toolbar(&mut self, ui: &egui::Ui, rect: Rect) {
+        let bar = Rect::from_min_size(rect.right_top() + vec2(-92.0, 8.0), vec2(84.0, 32.0));
+        let p = ui.painter().clone();
+        let bg = Color32::from_rgba_unmultiplied(24, 24, 27, 235);
+        let line = Stroke::new(1.0, Color32::from_white_alpha(26));
+        p.rect(bar, 7.0, bg, line, StrokeKind::Inside);
+        let pct = format!("{}%", snapling_core::pin::opacity_pct(self.opacity));
+        for (i, label) in [COPY, pct.as_str(), X].into_iter().enumerate() {
+            let min = bar.min + vec2(3.0 + 26.0 * i as f32, 3.0);
+            let cell = Rect::from_min_size(min, vec2(26.0, 26.0));
+            let r = ui.interact(cell, ui.id().with(("pin_bar", i)), Sense::click());
+            if r.hovered() {
+                p.rect_filled(cell, 5.0, Color32::from_white_alpha(20));
+            }
+            let font = if i == 1 {
+                ui::semi(11.0)
+            } else {
+                ui::icon_font(16.0)
+            };
+            let fg = Color32::from_rgb(0xED, 0xED, 0xEF);
+            p.text(cell.center(), Align2::CENTER_CENTER, label, font, fg);
+            if !r.clicked() {
+                continue;
+            }
+            match i {
+                0 => {
+                    let [w, h] = self.tex.size();
+                    if let Err(e) = crate::app_unix::copy_shot(&self.bgra, w as u32, h as u32) {
+                        tracing::error!("clipboard: {e}");
+                    }
+                }
+                1 => self.opacity = snapling_core::pin::opacity_cycle(self.opacity),
+                _ => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+            }
+        }
+    }
 }
 impl eframe::App for Pin {
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
@@ -98,6 +148,13 @@ impl eframe::App for Pin {
                 }
                 if response.double_clicked() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                let rect = response.rect;
+                let orange = Stroke::new(2.0, Color32::from_rgb(0xFF, 0x8A, 0x1F));
+                ui.painter()
+                    .rect_stroke(rect, 0.0, orange, StrokeKind::Inside);
+                if ui.rect_contains_pointer(rect) {
+                    self.toolbar(ui, rect);
                 }
                 response.on_hover_text(
                     "Ctrl + колесо — прозрачность · колесо — размер · Esc — закрыть",

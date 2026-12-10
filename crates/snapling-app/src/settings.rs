@@ -8,7 +8,8 @@ use egui_phosphor::regular as icon;
 use snapling_core::color::ColorFormat;
 use snapling_core::config::{
     Action, AppAudio, Config, Corner, Encoder, Engine, Format, Hotkeys, KeysMode, Online,
-    PanelSide, RecordFormat, Scale, SelectSound, SoundCfg, SoundPack, Theme, TrayIcon, WebcamShape,
+    PanelSide, RecordFormat, Scale, SelectSound, SoundCfg, SoundPack, Theme, TrayIcon, UploadHost,
+    WebcamShape,
 };
 use snapling_core::hotkey::{self, Hotkey};
 use snapling_core::i18n;
@@ -243,6 +244,9 @@ pub struct Hooks {
     /// API key of an online service; an empty value deletes it.
     pub get_key: fn(Online) -> Option<String>,
     pub set_key: fn(Online, &str) -> Result<(), String>,
+    /// Any named secret in the same store; an empty value deletes it.
+    pub get_secret: fn(&str) -> Option<String>,
+    pub set_secret: fn(&str, &str) -> Result<(), String>,
     pub reserved: fn(&Hotkey) -> Option<&'static str>,
     pub open: fn(&Path),
     pub log: PathBuf,
@@ -476,6 +480,8 @@ struct Settings {
     proxies: Vec<String>,
     /// Service, whether a key is stored for it, and the key being typed.
     key: (Online, bool, String),
+    /// Same for the secret of the upload host.
+    secret: (UploadHost, bool, String),
     /// Programs offered for `[app_audio] exe`; read again each time the list opens.
     audio_apps: Option<Vec<String>>,
     /// Programs offered for `[privacy] hide_apps`; read again each time the list opens.
@@ -614,6 +620,7 @@ impl Settings {
             autostart: (hooks.autostart)(),
             proxies: (hooks.get_proxies)(),
             key: (Online::Off, false, String::new()),
+            secret: (UploadHost::Off, false, String::new()),
             audio_apps: None,
             window_apps: None,
             webcams: None,
@@ -2921,8 +2928,101 @@ impl Settings {
                 Self::flag(ui, store, title, hint, v, ("history", "delete_files"));
             }
         });
+        self.upload(ui);
         caption(ui, t("Сеть"));
         self.proxies(ui);
+    }
+
+    fn upload(&mut self, ui: &mut egui::Ui) {
+        caption(ui, t("Загрузка снимков"));
+        let (store, up) = (&mut self.store, &mut self.cfg.upload);
+        card(ui, |ui| {
+            let hint = t("Кнопка «Ссылка» в уведомлении загружает снимок и копирует ссылку.");
+            row(ui, t("Куда загружать"), hint, |ui| {
+                let hosts = [UploadHost::Off, UploadHost::Imgur, UploadHost::Custom];
+                let items = [t("Выключено"), "Imgur", t("Свой сервер")];
+                let now = hosts.iter().position(|h| *h == up.host).unwrap_or(0);
+                if let Some(i) = segmented(ui, &items, now, 30.0) {
+                    up.host = hosts[i];
+                    store.set("upload", "host", ["off", "imgur", "custom"][i]);
+                }
+            });
+            if up.host == UploadHost::Custom {
+                let fields = [
+                    (t("Адрес"), &mut up.url, "url"),
+                    (t("Поле файла"), &mut up.field, "field"),
+                    (t("Путь к ссылке в ответе"), &mut up.link_path, "link_path"),
+                ];
+                for (title, value, key) in fields {
+                    divider(ui);
+                    row(ui, title, "", |ui| {
+                        let r = ui.add(
+                            TextEdit::singleline(&mut *value)
+                                .font(ui::mono(ui::TEXT_S))
+                                .desired_width(280.0)
+                                .margin(Margin::symmetric(12, 9)),
+                        );
+                        if r.lost_focus() {
+                            store.set("upload", key, value.trim().to_string());
+                        }
+                    });
+                }
+            }
+        });
+        let host = self.cfg.upload.host;
+        if host != UploadHost::Off {
+            card(ui, |ui| self.secret_field(ui, host));
+        }
+    }
+
+    fn secret_field(&mut self, ui: &mut egui::Ui, host: UploadHost) {
+        let p = ui::pal(ui.ctx());
+        if self.secret.0 != host {
+            let stored = (self.hooks.get_secret)(host.secret()).is_some();
+            self.secret = (host, stored, String::new());
+        }
+        let (hint, empty) = if host == UploadHost::Imgur {
+            (
+                t("Client-ID своего приложения Imgur: api.imgur.com/oauth2/addclient"),
+                "Client-ID",
+            )
+        } else {
+            (
+                t("Токен сервера уходит в заголовке Authorization: Bearer. Можно не задавать."),
+                t("Токен"),
+            )
+        };
+        ui.label(RichText::new(hint).size(ui::TEXT_S).color(p.muted));
+        ui.horizontal(|ui| {
+            let r = ui.add(
+                TextEdit::singleline(&mut self.secret.2)
+                    .font(ui::mono(ui::TEXT_S))
+                    .password(true)
+                    .hint_text(if self.secret.1 {
+                        "••••••••"
+                    } else {
+                        empty
+                    })
+                    .desired_width(ui.available_width() - 150.0)
+                    .margin(Margin::symmetric(12, 9)),
+            );
+            if r.lost_focus() && !self.secret.2.trim().is_empty() {
+                match (self.hooks.set_secret)(host.secret(), self.secret.2.trim()) {
+                    Ok(()) => {
+                        self.secret = (host, true, String::new());
+                        self.store.error.clear();
+                    }
+                    Err(e) => self.store.error = e,
+                }
+            }
+            if self.secret.1 && ui::tone(ui, t("Удалить ключ"), None, ui::BTN_S).clicked()
+            {
+                match (self.hooks.set_secret)(host.secret(), "") {
+                    Ok(()) => self.secret.1 = false,
+                    Err(e) => self.store.error = e,
+                }
+            }
+        });
     }
 
     fn about(&mut self, ui: &mut egui::Ui) {

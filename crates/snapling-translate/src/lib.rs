@@ -3,6 +3,7 @@
 
 mod models;
 pub mod paddle;
+pub mod upload;
 
 pub use models::{DIRECTIONS, Direction};
 

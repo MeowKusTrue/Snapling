@@ -6,6 +6,10 @@ use snapling_core::i18n::tf;
 pub enum ToastAction {
     Editor,
     Text,
+    /// Shot only: a window pinned on top of others.
+    Pin,
+    /// Shot only: uploads it and copies the link.
+    Link,
     /// The folder, or the file selected in it when there is one.
     Folder,
     CopyPath,
@@ -30,8 +34,8 @@ pub enum ToastAction {
 /// What the notification says, and so what it offers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastKind {
-    /// A shot with its thumbnail; `file`: it has a saved file.
-    Shot { file: bool },
+    /// A shot with its thumbnail; `file`: it has a saved file; `link`: upload is on.
+    Shot { file: bool, link: bool },
     /// A saved video with its frame. `clip`: it is on the clipboard; `secs`: its length;
     /// `share_mb`: offers a copy of that size; `more`: the folder and path rows are open.
     Video {
@@ -87,6 +91,22 @@ const TEXT: Def = (
     n("Текст"),
     n("Найти текст на снимке и скопировать"),
     &["M 5 6 V 4 H 19 V 6", "M 12 4 V 20", "M 9 20 H 15"],
+);
+const PIN: Def = (
+    ToastAction::Pin,
+    n("Закрепить"),
+    n("Поверх всех окон"),
+    &["M 9 4 H 15 L 14 10 L 17 14 H 7 L 10 10 Z", "M 12 14 V 20"],
+);
+const LINK: Def = (
+    ToastAction::Link,
+    n("Ссылка"),
+    n("Загрузить и скопировать ссылку"),
+    &[
+        "M 10 14 L 14 10",
+        "M 9 11 L 6 14 C 4.5 15.5 4.5 18 6 19.5 C 7.5 21 10 21 11.5 19.5 L 13 18",
+        "M 11 6 L 12.5 4.5 C 14 3 16.5 3 18 4.5 C 19.5 6 19.5 8.5 18 10 L 15 13",
+    ],
 );
 const FOLDER_OPEN: Def = (
     ToastAction::Folder,
@@ -154,6 +174,7 @@ const CARD_W: f32 = 490.0;
 const CARD_H: f32 = 96.0;
 const MSG_H: f32 = 58.0;
 const SHOT_W: f32 = 500.0;
+const SHOT_WIDE: f32 = 560.0;
 const SHOT_THUMB: (f32, f32) = (72.0, 48.0);
 const TILE_Y: f32 = 72.0;
 const TILE_H: f32 = 58.0;
@@ -248,7 +269,7 @@ pub fn toast_size(s: f32, kind: ToastKind, title: &str, sub: &str) -> (u32, u32)
                 MSG_H * s,
             )
         }
-        ToastKind::Shot { .. } => (SHOT_W * s, (TILE_Y + TILE_H + 12.0) * s),
+        ToastKind::Shot { file, link } => (shot_w(file, link) * s, (TILE_Y + TILE_H + 12.0) * s),
         ToastKind::Video { more, .. } => {
             let rows = if more { 2.0 * ROW_H + 8.0 } else { 0.0 };
             (VIDEO_W * s, (VIDEO_H + rows) * s)
@@ -281,17 +302,33 @@ pub fn toast_size(s: f32, kind: ToastKind, title: &str, sub: &str) -> (u32, u32)
     (w.ceil() as u32, h.ceil() as u32)
 }
 
+fn shot_tiles(file: bool, link: bool) -> Vec<Def> {
+    let mut defs = if file {
+        vec![EDIT, TEXT, PIN, FOLDER_TILE, COPY_TILE]
+    } else {
+        vec![EDIT, TEXT, PIN, FOLDER_OPEN]
+    };
+    if link {
+        defs.push(LINK);
+    }
+    defs
+}
+
+fn shot_w(file: bool, link: bool) -> f32 {
+    if shot_tiles(file, link).len() >= 6 {
+        SHOT_WIDE
+    } else {
+        SHOT_W
+    }
+}
+
 pub(crate) fn toast_buttons(s: f32, kind: ToastKind) -> Vec<ToastButton> {
     match kind {
-        ToastKind::Shot { file } => {
-            let defs: &[Def] = if file {
-                &[EDIT, TEXT, FOLDER_TILE, COPY_TILE]
-            } else {
-                &[EDIT, TEXT, FOLDER_OPEN]
-            };
+        ToastKind::Shot { file, link } => {
+            let defs = shot_tiles(file, link);
             let gap = 6.0 * s;
             let n = defs.len() as f32;
-            let w = ((SHOT_W - 24.0) * s - gap * (n - 1.0)) / n;
+            let w = ((shot_w(file, link) - 24.0) * s - gap * (n - 1.0)) / n;
             defs.iter()
                 .enumerate()
                 .map(|(i, &d)| {
@@ -489,9 +526,15 @@ fn draw_buttons(pm: &mut PixmapMut<'_>, tt: &Toast<'_>) {
         let hover = [255, 255, 255, if on { 20 } else { 0 }];
         match (tt.kind, b.action) {
             (ToastKind::Shot { .. }, _) => {
-                let bg = [255, 255, 255, if on { 20 } else { 10 }];
-                fill(pm, rr(b.rect, 8.0 * s), bg, Some(LINE));
-                icon(pm, b.icon, cx, y + 21.0 * s, 18.0 * s, KEY);
+                let link = b.action == ToastAction::Link;
+                let (bg, edge, ink, label) = if link {
+                    let (c, a) = ([0xFF, 0xB0, 0x66, 255], if on { 46 } else { 26 });
+                    ([0xFF, 0x8A, 0x1F, a], [0xFF, 0x8A, 0x1F, 102], c, c)
+                } else {
+                    ([255, 255, 255, if on { 20 } else { 10 }], LINE, KEY, FG)
+                };
+                fill(pm, rr(b.rect, 8.0 * s), bg, Some(edge));
+                icon(pm, b.icon, cx, y + 21.0 * s, 18.0 * s, ink);
                 let lw = text_w(&f.semibold, &b.label, 11.5 * s);
                 text(
                     pm,
@@ -500,7 +543,7 @@ fn draw_buttons(pm: &mut PixmapMut<'_>, tt: &Toast<'_>) {
                     cx - lw / 2.0,
                     y + 42.0 * s,
                     11.5 * s,
-                    FG,
+                    label,
                 );
             }
             (_, ToastAction::Close) => {

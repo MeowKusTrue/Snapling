@@ -1,33 +1,47 @@
 //! A shot pinned over all windows, in the tray process. Dragged by any point, the wheel scales
-//! it, Ctrl+wheel changes opacity, Ctrl+C copies the opaque original.
+//! it, Ctrl+wheel changes opacity, Ctrl+C copies the opaque original. An orange outline frames
+//! it; on hover a toolbar copies, cycles opacity and closes; the bottom-right corner resizes.
 
-use crate::{Image, copy_image, dib_header, style_window};
+use crate::{Image, copy_image, dib_header, lparam_point, style_window};
+use snapling_core::pin::{opacity_cycle, opacity_pct, opacity_step};
+use snapling_scene::{PIN_EDGE, draw_pin_chrome, pin_button};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BITMAPINFO, BeginPaint, DIB_RGB_COLORS, EndPaint, HALFTONE, InvalidateRect, PAINTSTRUCT,
-    SRCCOPY, SetStretchBltMode, StretchDIBits,
+    BITMAPINFO, BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC,
+    DeleteObject, EndPaint, GdiFlush, HALFTONE, InvalidateRect, PAINTSTRUCT, SRCCOPY,
+    ScreenToClient, SelectObject, SetStretchBltMode, StretchDIBits,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_ESCAPE};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_ESCAPE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HTCAPTION,
-    HWND_TOPMOST, IDC_SIZEALL, LWA_ALPHA, LoadCursorW, MSG, PostQuitMessage, RegisterClassW,
-    SW_SHOW, SWP_NOMOVE, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, TranslateMessage,
-    WM_DESTROY, WM_KEYDOWN, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCRBUTTONDOWN,
-    WM_PAINT, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetClientRect, GetCursorPos, GetMessageW, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HWND_TOPMOST,
+    IDC_ARROW, IDC_SIZEALL, LWA_ALPHA, LoadCursorW, MSG, PostQuitMessage, RegisterClassW, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetCursor, SetLayeredWindowAttributes, SetWindowPos,
+    ShowWindow, TranslateMessage, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
+    WM_NCRBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_SIZING, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
 };
 use windows::core::w;
 
 const MIN_SCALE: f32 = 0.2;
 const MAX_SCALE: f32 = 4.0;
 const WHEEL_STEP: f32 = 1.1;
+/// Bottom-right resize zone at scale 1.
+const CORNER: f32 = 14.0;
 
 struct Pin {
     img: Image,
     scale: f32,
     opacity: u8,
+    hover: bool,
 }
 
 thread_local! {
@@ -43,6 +57,20 @@ fn scaled(scale: f32, up: bool) -> f32 {
     (scale * k).clamp(MIN_SCALE, MAX_SCALE)
 }
 
+fn dpi(hwnd: HWND) -> f32 {
+    unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0
+}
+
+fn edge(hwnd: HWND) -> i32 {
+    (PIN_EDGE * dpi(hwnd)).round() as i32
+}
+
+fn client(hwnd: HWND) -> RECT {
+    let mut rc = RECT::default();
+    let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+    rc
+}
+
 pub fn show(mut img: Image) -> Result<(), String> {
     // Outside a freeform selection the pin shows white, as the clipboard does.
     for px in img.bgra.as_chunks_mut::<4>().0 {
@@ -50,6 +78,7 @@ pub fn show(mut img: Image) -> Result<(), String> {
             *px = [255; 4];
         }
     }
+    let (x, y, w, h) = (img.x, img.y, img.width as i32, img.height as i32);
     unsafe {
         let hinst = GetModuleHandleW(None).map_err(|e| e.to_string())?;
         let class = w!("SnaplingPin");
@@ -58,6 +87,7 @@ pub fn show(mut img: Image) -> Result<(), String> {
                 lpfnWndProc: Some(wndproc),
                 hInstance: hinst.into(),
                 lpszClassName: class,
+                style: CS_HREDRAW | CS_VREDRAW,
                 hCursor: LoadCursorW(None, IDC_SIZEALL).unwrap_or_default(),
                 ..Default::default()
             };
@@ -70,10 +100,10 @@ pub fn show(mut img: Image) -> Result<(), String> {
             class,
             w!("Snapling"),
             WS_POPUP,
-            img.x,
-            img.y,
-            img.width as i32,
-            img.height as i32,
+            x,
+            y,
+            w,
+            h,
             None,
             None,
             Some(hinst.into()),
@@ -87,16 +117,14 @@ pub fn show(mut img: Image) -> Result<(), String> {
                     img,
                     scale: 1.0,
                     opacity: 255,
+                    hover: false,
                 },
             )
         });
-        SetLayeredWindowAttributes(
-            hwnd,
-            windows::Win32::Foundation::COLORREF(0),
-            255,
-            LWA_ALPHA,
-        )
-        .map_err(|e| e.to_string())?;
+        let e = edge(hwnd);
+        let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+        let _ = SetWindowPos(hwnd, None, x - e, y - e, w + 2 * e, h + 2 * e, flags);
+        SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA).map_err(|e| e.to_string())?;
         style_window(hwnd.0 as isize);
         let _ = ShowWindow(hwnd, SW_SHOW);
     }
@@ -117,7 +145,11 @@ pub fn run_alone(img: Image) -> Result<(), String> {
     Ok(())
 }
 
+/// The image scaled into the outline, then the outline and the toolbar over it.
 fn paint(hwnd: HWND) {
+    let (s, e) = (dpi(hwnd), edge(hwnd));
+    let rc = client(hwnd);
+    let (w, h) = (rc.right, rc.bottom);
     unsafe {
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut ps);
@@ -126,55 +158,133 @@ fn paint(hwnd: HWND) {
             let Some(pin) = p.get(&(hwnd.0 as isize)) else {
                 return;
             };
-            let (w, h) = (pin.img.width as i32, pin.img.height as i32);
+            if w <= 0 || h <= 0 {
+                return;
+            }
             let bmi = BITMAPINFO {
-                bmiHeader: dib_header(pin.img.width, -h),
+                bmiHeader: dib_header(w as u32, -h),
                 ..Default::default()
             };
-            SetStretchBltMode(hdc, HALFTONE);
+            let mut bits = std::ptr::null_mut();
+            let Ok(bmp) = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+            else {
+                return;
+            };
+            let mem = CreateCompatibleDC(Some(hdc));
+            let old = SelectObject(mem, bmp.into());
+            let (iw, ih) = (pin.img.width as i32, pin.img.height as i32);
+            let src = BITMAPINFO {
+                bmiHeader: dib_header(pin.img.width, -ih),
+                ..Default::default()
+            };
+            SetStretchBltMode(mem, HALFTONE);
             StretchDIBits(
-                hdc,
+                mem,
+                e,
+                e,
+                w - 2 * e,
+                h - 2 * e,
                 0,
                 0,
-                (w as f32 * pin.scale) as i32,
-                (h as f32 * pin.scale) as i32,
-                0,
-                0,
-                w,
-                h,
+                iw,
+                ih,
                 Some(pin.img.bgra.as_ptr().cast()),
-                &bmi,
+                &src,
                 DIB_RGB_COLORS,
                 SRCCOPY,
             );
+            let _ = GdiFlush();
+            if !bits.is_null() {
+                let len = w as usize * h as usize * 4;
+                let buf = std::slice::from_raw_parts_mut(bits.cast::<u8>(), len);
+                if let Some(mut pm) = tiny_skia::PixmapMut::from_bytes(buf, w as u32, h as u32) {
+                    let pct = pin.hover.then(|| opacity_pct(pin.opacity));
+                    draw_pin_chrome(&mut pm, pct, s);
+                }
+            }
+            let _ = BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+            let _ = DeleteDC(mem);
+            let _ = DeleteObject(bmp.into());
         });
         let _ = EndPaint(hwnd, &ps);
     }
 }
 
+fn set_opacity(hwnd: HWND, next: impl FnOnce(u8) -> u8) {
+    PINS.with(|p| {
+        if let Some(pin) = p.borrow_mut().get_mut(&(hwnd.0 as isize)) {
+            pin.opacity = next(pin.opacity);
+            let alpha = pin.opacity;
+            let _ = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA) };
+        }
+    });
+    let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+}
+
+fn copy(hwnd: HWND) {
+    PINS.with(|p| {
+        if let Some(pin) = p.borrow().get(&(hwnd.0 as isize)) {
+            let _ = copy_image(&pin.img);
+        }
+    });
+}
+
+fn set_hover(hwnd: HWND, on: bool) {
+    let changed = PINS.with(|p| {
+        p.borrow_mut()
+            .get_mut(&(hwnd.0 as isize))
+            .is_some_and(|pin| std::mem::replace(&mut pin.hover, on) != on)
+    });
+    if changed {
+        let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+    }
+}
+
+/// Toolbar buttons take clicks, the corner resizes, the rest drags.
+fn hit(hwnd: HWND, lp: LPARAM) -> u32 {
+    let p = lparam_point(lp);
+    let mut pt = POINT { x: p.x, y: p.y };
+    let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
+    let rc = client(hwnd);
+    let s = dpi(hwnd);
+    let corner = (CORNER * s) as i32;
+    if pin_button(rc.right as f32, s, pt.x as f32, pt.y as f32).is_some() {
+        HTCLIENT
+    } else if pt.x >= rc.right - corner && pt.y >= rc.bottom - corner {
+        HTBOTTOMRIGHT
+    } else {
+        HTCAPTION
+    }
+}
+
+/// Corner drag keeps the aspect ratio and the wheel limits.
+fn sizing(hwnd: HWND, r: &mut RECT) {
+    let e = edge(hwnd);
+    PINS.with(|p| {
+        if let Some(pin) = p.borrow_mut().get_mut(&(hwnd.0 as isize)) {
+            let (iw, ih) = (pin.img.width as f32, pin.img.height as f32);
+            let kx = (r.right - r.left - 2 * e) as f32 / iw;
+            let ky = (r.bottom - r.top - 2 * e) as f32 / ih;
+            pin.scale = kx.max(ky).clamp(MIN_SCALE, MAX_SCALE);
+            r.right = r.left + (iw * pin.scale) as i32 + 2 * e;
+            r.bottom = r.top + (ih * pin.scale) as i32 + 2 * e;
+        }
+    });
+}
+
 fn wheel(hwnd: HWND, up: bool) {
     if unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 {
-        PINS.with(|p| {
-            if let Some(pin) = p.borrow_mut().get_mut(&(hwnd.0 as isize)) {
-                pin.opacity = snapling_core::pin::opacity_step(pin.opacity, up);
-                let _ = unsafe {
-                    SetLayeredWindowAttributes(
-                        hwnd,
-                        windows::Win32::Foundation::COLORREF(0),
-                        pin.opacity,
-                        LWA_ALPHA,
-                    )
-                };
-            }
-        });
+        set_opacity(hwnd, |a| opacity_step(a, up));
         return;
     }
+    let e = edge(hwnd);
     let size = PINS.with(|p| {
         let mut p = p.borrow_mut();
         let pin = p.get_mut(&(hwnd.0 as isize))?;
         pin.scale = scaled(pin.scale, up);
         let side = |v: u32| (v as f32 * pin.scale) as i32;
-        Some((side(pin.img.width), side(pin.img.height)))
+        Some((side(pin.img.width) + 2 * e, side(pin.img.height) + 2 * e))
     });
     if let Some((w, h)) = size {
         unsafe {
@@ -186,7 +296,48 @@ fn wheel(hwnd: HWND, up: bool) {
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        WM_NCHITTEST => return LRESULT(HTCAPTION as isize),
+        WM_NCHITTEST => return LRESULT(hit(hwnd, lp) as isize),
+        WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT => {
+            let _ = unsafe { SetCursor(LoadCursorW(None, IDC_ARROW).ok()) };
+            return LRESULT(1);
+        }
+        WM_SIZING => {
+            sizing(hwnd, unsafe { &mut *(lp.0 as *mut RECT) });
+            return LRESULT(1);
+        }
+        WM_MOUSEMOVE | WM_NCMOUSEMOVE => {
+            set_hover(hwnd, true);
+            let mut flags = TME_LEAVE;
+            if msg == WM_NCMOUSEMOVE {
+                flags |= TME_NONCLIENT;
+            }
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: flags,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            let _ = unsafe { TrackMouseEvent(&mut track) };
+        }
+        // Between the toolbar and the rest the window gets a leave too, so check the cursor.
+        WM_MOUSELEAVE | WM_NCMOUSELEAVE => {
+            let mut pt = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut pt) };
+            if unsafe { WindowFromPoint(pt) } != hwnd {
+                set_hover(hwnd, false);
+            }
+        }
+        WM_LBUTTONUP => {
+            let p = lparam_point(lp);
+            match pin_button(client(hwnd).right as f32, dpi(hwnd), p.x as f32, p.y as f32) {
+                Some(0) => copy(hwnd),
+                Some(1) => set_opacity(hwnd, opacity_cycle),
+                Some(_) => {
+                    let _ = unsafe { DestroyWindow(hwnd) };
+                }
+                None => {}
+            }
+        }
         WM_PAINT => paint(hwnd),
         WM_MOUSEWHEEL => wheel(hwnd, ((wp.0 >> 16) & 0xFFFF) as u16 as i16 > 0),
         WM_NCLBUTTONDBLCLK | WM_NCRBUTTONDOWN => {
@@ -196,11 +347,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             let _ = unsafe { DestroyWindow(hwnd) };
         }
         WM_KEYDOWN if wp.0 == 0x43 && unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 => {
-            PINS.with(|p| {
-                if let Some(pin) = p.borrow().get(&(hwnd.0 as isize)) {
-                    let _ = copy_image(&pin.img);
-                }
-            });
+            copy(hwnd);
         }
         WM_DESTROY => {
             let empty = PINS.with(|p| {

@@ -141,3 +141,55 @@ pub fn draw_count(pm: &mut PixmapMut<'_>, left: u32, s: f32) {
     let w = text_w(font, &digits, 44.0 * s);
     text(pm, font, &digits, c - w / 2.0, c, 44.0 * s, FG);
 }
+
+/// Pinned shot: orange outline width and toolbar geometry at scale 1.
+pub const PIN_EDGE: f32 = 2.0;
+const PIN_BTN: f32 = 26.0;
+const PIN_PAD: f32 = 3.0;
+const PIN_MARGIN: f32 = 8.0;
+
+/// Toolbar of a pin `w` wide: x, y, width, height.
+pub fn pin_bar(w: f32, s: f32) -> (f32, f32, f32, f32) {
+    let bw = (PIN_BTN * 3.0 + PIN_PAD * 2.0) * s;
+    let bh = (PIN_BTN + PIN_PAD * 2.0) * s;
+    (w - PIN_MARGIN * s - bw, PIN_MARGIN * s, bw, bh)
+}
+
+/// Toolbar button under `(x, y)`: 0 copy, 1 opacity, 2 close.
+pub fn pin_button(w: f32, s: f32, x: f32, y: f32) -> Option<usize> {
+    let (bx, by, bw, bh) = pin_bar(w, s);
+    (x >= bx && y >= by && x < bx + bw && y < by + bh)
+        .then(|| (((x - bx - PIN_PAD * s) / (PIN_BTN * s)).max(0.0) as usize).min(2))
+}
+
+/// Outline along the pixmap edge, rounded as Windows 11 rounds the window; `pct`: the toolbar
+/// with that opacity, shown on hover.
+pub fn draw_pin_chrome(pm: &mut PixmapMut<'_>, pct: Option<u8>, s: f32) {
+    let (w, h) = (pm.width() as f32, pm.height() as f32);
+    let id = Transform::identity();
+    let e = (PIN_EDGE * s).round();
+    if let Some(p) = rrect(e / 2.0, e / 2.0, w - e, h - e, 8.0 * s - e / 2.0) {
+        pm.stroke_path(&p, &paint(ORANGE), &stroke(e), id, None);
+    }
+    let Some(pct) = pct else { return };
+    let (bx, by, bw, bh) = pin_bar(w, s);
+    if let Some(p) = rrect(bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, 7.0 * s) {
+        pm.fill_path(&p, &paint([24, 24, 27, 235]), FillRule::Winding, id, None);
+        pm.stroke_path(&p, &paint(OUTLINE), &stroke(1.0), id, None);
+    }
+    let cx = |i: f32| bx + (PIN_PAD + PIN_BTN * (i + 0.5)) * s;
+    let cy = by + bh / 2.0;
+    icon(pm, icon_data(Button::Copy), cx(0.0), cy, 16.0 * s, FG);
+    let label = format!("{pct}%");
+    let f = &fonts().semibold;
+    let tw = text_w(f, &label, 11.0 * s);
+    text(pm, f, &label, cx(1.0) - tw / 2.0, cy, 11.0 * s, FG);
+    icon(
+        pm,
+        &["M 6 6 L 18 18", "M 18 6 L 6 18"],
+        cx(2.0),
+        cy,
+        16.0 * s,
+        FG,
+    );
+}

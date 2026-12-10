@@ -246,6 +246,17 @@ online = "off"
 # Язык перевода: "ru", "en", "de", "fr", "es", "it", "pt", "uk", "pl", "nl", "tr", "zh", "ja", "ko".
 target = "ru"
 
+[upload]
+# Загрузка снимка по кнопке «Ссылка». "off" — выключено, "imgur" — Imgur (свой Client-ID),
+# "custom" — свой сервер в формате ShareX. Ключи хранятся в диспетчере учётных данных, не здесь.
+host = "off"
+# Для "custom": адрес, имя поля файла и путь к ссылке в JSON-ответе, например "data.url".
+url = ""
+field = "file"
+link_path = "url"
+# Согласие на загрузку уже спрошено.
+asked = false
+
 [ui]
 # Язык: "en", "ru", "auto" — как в системе, или свой файл из папки i18n рядом с этим файлом.
 language = "auto"
@@ -279,6 +290,7 @@ pub struct Config {
     pub privacy: Privacy,
     pub ocr: Ocr,
     pub translate: Translate,
+    pub upload: Upload,
     pub blur: Blur,
     pub draw: DrawCfg,
     pub ui: Ui,
@@ -911,6 +923,47 @@ impl Default for Translate {
         Self {
             online: Online::Off,
             target: "ru".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UploadHost {
+    #[default]
+    Off,
+    Imgur,
+    Custom,
+}
+
+impl UploadHost {
+    /// Credential Manager name of the host's secret.
+    pub fn secret(self) -> &'static str {
+        match self {
+            UploadHost::Imgur => "IMGUR_CLIENT_ID",
+            _ => "UPLOAD_TOKEN",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Upload {
+    pub host: UploadHost,
+    pub url: String,
+    pub field: String,
+    pub link_path: String,
+    pub asked: bool,
+}
+
+impl Default for Upload {
+    fn default() -> Self {
+        Self {
+            host: UploadHost::Off,
+            url: String::new(),
+            field: "file".into(),
+            link_path: "url".into(),
+            asked: false,
         }
     }
 }

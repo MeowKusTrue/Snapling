@@ -1,7 +1,7 @@
 use crate::app_dir;
 use snapling_core::config::{
     Action, AppAudio, Config, Engine, Format, Record as RecordCfg, RecordFormat, ReplayCfg, Save,
-    Scale, SoundCfg, Theme, TrayIcon,
+    Scale, SoundCfg, Theme, TrayIcon, UploadHost,
 };
 use snapling_core::hotkey::{self, Hotkey};
 use snapling_core::i18n::{t, tf};
@@ -43,12 +43,12 @@ fn set_proxies(list: &[String]) -> Result<Vec<String>, String> {
     snapling_win::secret::set(DEEPL_PROXY, &list.join("\n")).map(|()| list)
 }
 
-fn set_key(service: snapling_core::config::Online, key: &str) -> Result<(), String> {
+fn set_secret(name: &str, key: &str) -> Result<(), String> {
     if key.is_empty() {
-        snapling_win::secret::delete(service.name());
+        snapling_win::secret::delete(name);
         return Ok(());
     }
-    snapling_win::secret::set(service.name(), key)
+    snapling_win::secret::set(name, key)
 }
 const LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
 const CONFIG_POLL_MS: u32 = 400;
@@ -108,6 +108,8 @@ fn is_mp4(p: &Path) -> bool {
 
 static EXPORTS: Mutex<Vec<Result<Exported, (String, PathBuf)>>> = Mutex::new(Vec::new());
 static EXPORT_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Link of the last upload, from its thread.
+static UPLOADED: Mutex<Option<Result<String, String>>> = Mutex::new(None);
 
 thread_local! {
     /// Last confirmed region in screen coordinates, for "repeat region".
@@ -188,6 +190,8 @@ thread_local! {
     static DELAY: Cell<u32> = const { Cell::new(3) };
     /// `[ocr] panel`.
     static OCR_PANEL: Cell<bool> = const { Cell::new(true) };
+    /// `[upload] host` is not off.
+    static UPLOAD_ON: Cell<bool> = const { Cell::new(false) };
     static SHOT_CURSOR: Cell<bool> = const { Cell::new(false) };
     /// What the last warning listed: the same problems are not shown again on every reload.
     static REPORTED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
@@ -675,7 +679,10 @@ fn notify(
             let kind = video_kind(&p, copied && note.is_empty(), Some(secs));
             (kind, if note.is_empty() { file_name(&p) } else { sub })
         }
-        _ => (ToastKind::Shot { file }, sub),
+        _ => {
+            let link = UPLOAD_ON.get();
+            (ToastKind::Shot { file, link }, sub)
+        }
     };
     snapling_win::toast::show(
         Some(shot),
@@ -696,6 +703,17 @@ fn notify(
                     recognize(img);
                 }
             }
+            ToastAction::Pin => {
+                if let Some(Err(e)) = img.map(snapling_win::pin::show) {
+                    error!("pin: {e}");
+                    play(Sound::Error);
+                }
+            }
+            ToastAction::Link => {
+                if let Some(img) = img {
+                    share_link(img);
+                }
+            }
             ToastAction::Folder => match path() {
                 Some(p) => select_in_explorer(&p),
                 None => open_shots_folder(),
@@ -707,6 +725,79 @@ fn notify(
             _ => {}
         }),
     );
+}
+
+/// Where an upload goes, without a path or a login.
+fn upload_host(up: &snapling_core::config::Upload) -> String {
+    if up.host == UploadHost::Imgur {
+        return "imgur.com".into();
+    }
+    let rest = up.url.split_once("://").map_or(up.url.as_str(), |(_, r)| r);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    host.rsplit('@').next().unwrap_or("").to_string()
+}
+
+/// «Ссылка»: asks once, uploads on a worker thread; `poll_upload` shows the result.
+fn share_link(img: snapling_win::Image) {
+    let path = crate::ui::config_path();
+    let Ok(up) = Config::load_or_create(&path).map(|c| c.upload) else {
+        return play(Sound::Error);
+    };
+    if up.host == UploadHost::Off {
+        return;
+    }
+    let host = upload_host(&up);
+    if !up.asked {
+        if !snapling_win::ask(&tf(
+            "Загрузить снимок в интернет? Файл уйдёт на {h}. Ссылку сможет открыть любой, у кого она есть.",
+            &[("h", &host)],
+        )) {
+            return;
+        }
+        if let Err(e) = Config::update(&path, "upload", "asked", true) {
+            warn!("config: {e}");
+        }
+    }
+    snapling_win::toast::progress(None, t("Загружаю…").to_string(), host.clone());
+    let thread = snapling_win::record::this_thread();
+    std::thread::spawn(move || {
+        let secret = snapling_win::secret::get(up.host.secret());
+        let res = storage::encode_png(&img.bgra, img.width, img.height).and_then(|png| {
+            snapling_translate::upload::upload(&png, &up, secret.as_deref(), &proxies())
+        });
+        match &res {
+            Ok(_) => info!("upload {host}: ok"),
+            Err(e) => warn!("upload {host}: {e}"),
+        }
+        *UPLOADED.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+        snapling_win::record::wake(thread);
+    });
+}
+
+fn poll_upload() {
+    let Some(res) = UPLOADED.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return;
+    };
+    match res.and_then(|url| snapling_win::copy_text(&url)) {
+        Ok(()) => {
+            play(Sound::Copy);
+            snapling_win::toast::pill(t("Ссылка скопирована").to_string());
+        }
+        Err(e) => {
+            play(Sound::Error);
+            snapling_win::toast::show(
+                None,
+                ToastKind::Error { retry: false },
+                t("Не удалось загрузить снимок").to_string(),
+                e,
+                Box::new(|action, _| {
+                    if action == ToastAction::Log {
+                        open_path(&app_dir("LOCALAPPDATA").join("snapling.log"));
+                    }
+                }),
+            );
+        }
+    }
 }
 
 /// Path to the clipboard, said by a pill.
@@ -1020,7 +1111,9 @@ pub fn settings_hooks() -> crate::settings::Hooks {
         get_proxies: proxies,
         set_proxies,
         get_key: |s| snapling_win::secret::get(s.name()),
-        set_key,
+        set_key: |s, k| set_secret(s.name(), k),
+        get_secret: snapling_win::secret::get,
+        set_secret,
         reserved: hotkey::reserved_on_windows,
         open: open_path,
         log: app_dir("LOCALAPPDATA").join("snapling.log"),
@@ -2111,6 +2204,7 @@ fn apply_config(cfg: &Config) {
     apply_ocr(&cfg.ocr.language);
     OCR_PADDLE.set(cfg.ocr.engine == Engine::Paddle);
     OCR_PANEL.set(cfg.ocr.panel);
+    UPLOAD_ON.set(cfg.upload.host != UploadHost::Off);
     SHOT_CURSOR.set(cfg.capture.cursor);
     let hide = cfg.privacy.hide_from_capture;
     match snapling_win::overlay::set_hidden_from_capture(hide) {
@@ -2475,6 +2569,7 @@ pub fn run() {
                 finish_jobs();
                 poll_replay();
                 poll_exports();
+                poll_upload();
             }
             WM_HOTKEY if msg.wParam.0 as i32 == RECORD_GO => {
                 if let Some((area, app, _)) = WAITING.with(|w| w.borrow_mut().take()) {

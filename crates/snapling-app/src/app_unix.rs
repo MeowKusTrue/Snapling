@@ -146,7 +146,7 @@ fn save(cfg: &Config, img: &Shot, kind: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn copy_shot(bgra: &[u8], width: u32, height: u32) -> Result<(), String> {
+pub(crate) fn copy_shot(bgra: &[u8], width: u32, height: u32) -> Result<(), String> {
     unix::copy_png(&storage::encode_png(bgra, width, height)?)
 }
 
@@ -820,6 +820,8 @@ pub fn settings_hooks() -> crate::settings::Hooks {
         set_proxies,
         get_key: |s| unix::secret_get(s.name()),
         set_key: |s, k| unix::secret_set(s.name(), k),
+        get_secret: unix::secret_get,
+        set_secret: unix::secret_set,
         reserved: |_| None,
         open: unix::open,
         pick_toml: || unix::pick_file("toml"),

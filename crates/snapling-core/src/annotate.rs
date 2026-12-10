@@ -6,6 +6,7 @@ use crate::i18n::tf;
 pub use ab_glyph::FontRef;
 use ab_glyph::{Font, OutlineCurve, ScaleFont};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use tiny_skia::{FillRule, LineCap, LineJoin, Mask, Paint, PathBuilder, Rect, Stroke, Transform};
 pub use tiny_skia::{Pixmap, PixmapMut};
 
@@ -46,6 +47,8 @@ pub enum Kind {
     /// Text laid over the picture in place of what was there: a box of the element's color with
     /// the text fitted inside in its own color. Like Redact, the pixels under it are discarded.
     Patch(Pt, Pt, String, [u8; 3]),
+    /// Everything outside all spotlights is darkened, once, under the other elements.
+    Spotlight(Pt, Pt),
 }
 
 /// Arrow end, «Наконечник» in the editor.
@@ -206,6 +209,208 @@ pub struct Doc {
     /// «Оформить»: background, padding and frame around the exported shot.
     #[serde(default)]
     pub style: Option<crate::beautify::Style>,
+    /// Picture after rotate, resize and the like; `None`: the shot as taken. Kept here so
+    /// that undo carries it along.
+    #[serde(skip)]
+    pub base: Base,
+}
+
+impl Doc {
+    /// The picture the elements lie on.
+    pub fn image<'a>(&'a self, original: &'a Pixmap) -> &'a Pixmap {
+        self.base.0.as_deref().unwrap_or(original)
+    }
+}
+
+/// Compared by identity: pixels are never edited in place.
+#[derive(Debug, Clone, Default)]
+pub struct Base(pub Option<Arc<Pixmap>>);
+
+impl PartialEq for Base {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ImageOp {
+    RotateRight,
+    RotateLeft,
+    FlipH,
+    FlipV,
+    Resize(u32, u32),
+    /// Clockwise degrees.
+    Straighten(f32),
+}
+
+pub const MAX_SIDE: u32 = 10_000;
+const MAX_PIXELS: u64 = 100_000_000;
+const MAX_UNDO_BYTES: usize = 600 << 20;
+
+fn fits(w: u32, h: u32) -> bool {
+    (1..=MAX_SIDE).contains(&w)
+        && (1..=MAX_SIDE).contains(&h)
+        && u64::from(w) * u64::from(h) <= MAX_PIXELS
+}
+
+/// The doc after `op`: a new picture, elements and crop moved to match.
+pub fn image_op(original: &Pixmap, doc: &Doc, op: ImageOp) -> Option<Doc> {
+    use image::imageops;
+    let src = doc.image(original);
+    let (w, h) = (src.width(), src.height());
+    if let ImageOp::Straighten(deg) = op {
+        let mut flat = compose(original, doc);
+        if let Some(crop) = doc.crop {
+            let (x0, y0, x1, y1) = crop_px(Some(crop), w, h);
+            let mut cut = Pixmap::new(x1 - x0, y1 - y0)?;
+            let t = Transform::from_translate(-(x0 as f32), -(y0 as f32));
+            cut.draw_pixmap(0, 0, flat.as_ref(), &Default::default(), t, None);
+            flat = cut;
+        }
+        return Some(Doc {
+            base: Base(Some(Arc::new(rotated(&flat, deg)?))),
+            style: doc.style,
+            ..Doc::default()
+        });
+    }
+    let rgba = image::RgbaImage::from_raw(w, h, src.data().to_vec())?;
+    let out = match op {
+        ImageOp::RotateRight => imageops::rotate90(&rgba),
+        ImageOp::RotateLeft => imageops::rotate270(&rgba),
+        ImageOp::FlipH => imageops::flip_horizontal(&rgba),
+        ImageOp::FlipV => imageops::flip_vertical(&rgba),
+        ImageOp::Resize(nw, nh) => {
+            if (nw, nh) == (w, h) || !fits(nw, nh) {
+                return None;
+            }
+            let mut out = imageops::resize(&rgba, nw, nh, imageops::FilterType::Lanczos3);
+            // Ringing may push a color above its alpha; Pixmap is premultiplied.
+            for p in out.pixels_mut() {
+                let a = p[3];
+                p.0.iter_mut().for_each(|c| *c = (*c).min(a));
+            }
+            out
+        }
+        ImageOp::Straighten(_) => return None,
+    };
+    let size = tiny_skia::IntSize::from_wh(out.width(), out.height())?;
+    let (fw, fh) = (w as f32, h as f32);
+    let (sx, sy) = (size.width() as f32 / fw, size.height() as f32 / fh);
+    let map = |p: Pt| {
+        let (x, y) = match op {
+            ImageOp::RotateRight => (fh - p.y, p.x),
+            ImageOp::RotateLeft => (p.y, fw - p.x),
+            ImageOp::FlipH => (fw - p.x, p.y),
+            ImageOp::FlipV => (p.x, fh - p.y),
+            _ => (p.x * sx, p.y * sy),
+        };
+        Pt { x, y }
+    };
+    let resize = matches!(op, ImageOp::Resize(..));
+    let mut next = doc.clone();
+    for e in &mut next.elements {
+        // A label stays upright: its anchor moves so that the box keeps its place.
+        let half = match e.kind {
+            Kind::Text(..) if !resize => {
+                let (a, b) = bounds(e);
+                Pt {
+                    x: (b.x - a.x) / 2.0 - 2.0,
+                    y: (b.y - a.y) / 2.0 - 2.0,
+                }
+            }
+            _ => Pt::default(),
+        };
+        match &mut e.kind {
+            Kind::Arrow(a, b, _)
+            | Kind::Line(a, b)
+            | Kind::Rect(a, b)
+            | Kind::Ellipse(a, b)
+            | Kind::Pixelate(a, b)
+            | Kind::Redact(a, b)
+            | Kind::Spotlight(a, b)
+            | Kind::Patch(a, b, ..) => (*a, *b) = (map(*a), map(*b)),
+            Kind::Pen(p) | Kind::Marker(p) | Kind::Blur(p, _) | Kind::Curve(p, _) => {
+                p.iter_mut().for_each(|p| *p = map(*p))
+            }
+            Kind::Step(a, ..) => *a = map(*a),
+            Kind::Text(a, _, _, frame) => {
+                let c = map(Pt {
+                    x: a.x + half.x,
+                    y: a.y + half.y,
+                });
+                *a = Pt {
+                    x: c.x - half.x,
+                    y: c.y - half.y,
+                };
+                if resize && let Some(f) = frame {
+                    *f = (f.0 * sx, f.1 * sy);
+                }
+            }
+        }
+        if resize {
+            e.size *= (sx * sy).sqrt();
+        }
+    }
+    next.crop = next.crop.map(|(a, b)| (map(a), map(b)));
+    next.base = Base(Some(Arc::new(Pixmap::from_vec(out.into_raw(), size)?)));
+    Some(next)
+}
+
+/// Turned by any angle on a canvas grown to fit, white where there is no picture.
+fn rotated(src: &Pixmap, deg: f32) -> Option<Pixmap> {
+    let (w, h) = (src.width() as f32, src.height() as f32);
+    let (sin, cos) = deg.to_radians().sin_cos();
+    let nw = (w * cos.abs() + h * sin.abs()).ceil();
+    let nh = (w * sin.abs() + h * cos.abs()).ceil();
+    if !fits(nw as u32, nh as u32) {
+        return None;
+    }
+    let mut out = Pixmap::new(nw as u32, nh as u32)?;
+    out.fill(tiny_skia::Color::WHITE);
+    let t = Transform::from_translate(nw / 2.0, nh / 2.0)
+        .pre_concat(Transform::from_rotate(deg))
+        .pre_translate(-w / 2.0, -h / 2.0);
+    let paint = tiny_skia::PixmapPaint {
+        quality: tiny_skia::FilterQuality::Bilinear,
+        ..Default::default()
+    };
+    out.draw_pixmap(0, 0, src.as_ref(), &paint, t, None);
+    Some(out)
+}
+
+/// The crop in whole pixels, (x0, y0, x1, y1); the whole picture when empty.
+fn crop_px(crop: Option<(Pt, Pt)>, w: u32, h: u32) -> (u32, u32, u32, u32) {
+    if let Some((a, b)) = crop {
+        let c = |v: f32, max: u32| (v.max(0.0).round() as u32).min(max);
+        let (x0, x1) = (c(a.x.min(b.x), w), c(a.x.max(b.x), w));
+        let (y0, y1) = (c(a.y.min(b.y), h), c(a.y.max(b.y), h));
+        if x1 > x0 && y1 > y0 {
+            return (x0, y0, x1, y1);
+        }
+    }
+    (0, 0, w, h)
+}
+
+/// A copy of element `i` on top, shifted by `by`; returns its index.
+pub fn duplicate(doc: &mut Doc, i: usize, by: f32) -> usize {
+    let mut e = doc.elements[i].clone();
+    translate(&mut e.kind, by, by);
+    doc.elements.push(e);
+    doc.elements.len() - 1
+}
+
+/// Moves element `i` one layer up or down; returns its new index.
+pub fn restack(doc: &mut Doc, i: usize, up: bool) -> usize {
+    let j = if up {
+        (i + 1).min(doc.elements.len() - 1)
+    } else {
+        i.saturating_sub(1)
+    };
+    doc.elements.swap(i, j);
+    j
 }
 
 /// Snapshot undo like EiSen's store: a doc is a few KB, so cloning is cheap.
@@ -230,6 +435,7 @@ impl History {
         if self.doc != before {
             self.undo.push(before);
             self.redo.clear();
+            self.trim();
         }
     }
 
@@ -237,6 +443,23 @@ impl History {
     pub fn snapshot(&mut self) {
         self.undo.push(self.doc.clone());
         self.redo.clear();
+        self.trim();
+    }
+
+    /// Drops the oldest undo steps while their pictures take too much memory.
+    fn trim(&mut self) {
+        while self.undo.len() > 1 {
+            let mut seen: Vec<&Arc<Pixmap>> = Vec::new();
+            for base in self.undo.iter().filter_map(|d| d.base.0.as_ref()) {
+                if !seen.iter().any(|s| Arc::ptr_eq(s, base)) {
+                    seen.push(base);
+                }
+            }
+            if seen.iter().map(|p| p.data().len()).sum::<usize>() <= MAX_UNDO_BYTES {
+                break;
+            }
+            self.undo.remove(0);
+        }
     }
 
     pub fn push(&mut self, el: Element) {
@@ -301,6 +524,7 @@ fn tiny(e: &Element) -> bool {
         | Kind::Ellipse(a, b)
         | Kind::Pixelate(a, b)
         | Kind::Redact(a, b)
+        | Kind::Spotlight(a, b)
         | Kind::Patch(a, b, ..) => (a.x - b.x).abs() < 3.0 || (a.y - b.y).abs() < 3.0,
         Kind::Pen(p) | Kind::Marker(p) | Kind::Blur(p, _) => p.is_empty(),
         Kind::Curve(p, _) => p.iter().all(|q| short(p[0], *q)),
@@ -318,6 +542,7 @@ pub fn drag_to(kind: &mut Kind, p: Pt, shift: bool, min_step: f32) {
         | Kind::Ellipse(a, b)
         | Kind::Pixelate(a, b)
         | Kind::Redact(a, b)
+        | Kind::Spotlight(a, b)
         | Kind::Patch(a, b, ..) => *b = if shift { square(*a, p) } else { p },
         Kind::Pen(pts) | Kind::Marker(pts) | Kind::Blur(pts, _) | Kind::Curve(pts, _)
             if pts
@@ -358,6 +583,7 @@ pub fn bounds(e: &Element) -> (Pt, Pt) {
         | Kind::Ellipse(a, b)
         | Kind::Pixelate(a, b)
         | Kind::Redact(a, b)
+        | Kind::Spotlight(a, b)
         | Kind::Patch(a, b, ..) => (vec![*a, *b], e.size),
         Kind::Curve(p, _) => (p.clone(), arrow_head_len(e.size)),
         Kind::Pen(p) => (p.clone(), e.size),
@@ -402,10 +628,14 @@ pub fn bounds(e: &Element) -> (Pt, Pt) {
 
 /// The element under `p`, topmost first; a few pixels of slack.
 pub fn pick(doc: &Doc, p: Pt) -> Option<usize> {
-    doc.elements.iter().rposition(|e| {
+    let hit = |e: &Element| {
         let (a, b) = bounds(e);
         p.x >= a.x - 4.0 && p.x <= b.x + 4.0 && p.y >= a.y - 4.0 && p.y <= b.y + 4.0
-    })
+    };
+    doc.elements
+        .iter()
+        .rposition(|e| !matches!(e.kind, Kind::Spotlight(..)) && hit(e))
+        .or_else(|| doc.elements.iter().rposition(hit))
 }
 
 pub fn translate(kind: &mut Kind, dx: f32, dy: f32) {
@@ -420,6 +650,7 @@ pub fn translate(kind: &mut Kind, dx: f32, dy: f32) {
         | Kind::Ellipse(a, b)
         | Kind::Pixelate(a, b)
         | Kind::Redact(a, b)
+        | Kind::Spotlight(a, b)
         | Kind::Patch(a, b, ..) => {
             mv(a);
             mv(b);
@@ -1234,6 +1465,36 @@ pub fn draw(pm: &mut PixmapMut<'_>, e: &Element) {
             patch_text(pm, *a, *b, text, *ink);
         }
         Kind::Blur(pts, style) => blur_brush(pm, pts, blur_width(e.size), *style),
+        Kind::Spotlight(..) => {}
+    }
+}
+
+/// 55% black outside the union of all spotlights.
+fn spotlight(pm: &mut Pixmap, elements: &[Element]) {
+    let lit: Vec<Rect> = elements
+        .iter()
+        .filter_map(|e| match e.kind {
+            Kind::Spotlight(a, b) => rect(a, b),
+            _ => None,
+        })
+        .collect();
+    if lit.is_empty() {
+        return;
+    }
+    let w = pm.width() as usize;
+    for (y, row) in pm.data_mut().chunks_exact_mut(w * 4).enumerate() {
+        let y = y as f32 + 0.5;
+        for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let x = x as f32 + 0.5;
+            if !lit
+                .iter()
+                .any(|r| x >= r.left() && x < r.right() && y >= r.top() && y < r.bottom())
+            {
+                px[..3]
+                    .iter_mut()
+                    .for_each(|c| *c = (u16::from(*c) * 45 / 100) as u8);
+            }
+        }
     }
 }
 
@@ -1248,7 +1509,8 @@ pub fn pixmap_from_bgra(bgra: &[u8], w: u32, h: u32) -> Option<Pixmap> {
 
 /// Base + all elements, uncropped (the editor shows the crop as a dimmed frame).
 pub fn compose(base: &Pixmap, doc: &Doc) -> Pixmap {
-    let mut pm = base.clone();
+    let mut pm = doc.image(base).clone();
+    spotlight(&mut pm, &doc.elements);
     for e in &doc.elements {
         draw(&mut pm.as_mut(), e);
     }
@@ -1259,19 +1521,7 @@ pub fn compose(base: &Pixmap, doc: &Doc) -> Pixmap {
 pub fn export(base: &Pixmap, doc: &Doc) -> (Vec<u8>, u32, u32) {
     let pm = compose(base, doc);
     let (w, h) = (pm.width(), pm.height());
-    let (x0, y0, x1, y1) = match doc.crop {
-        Some((a, b)) => {
-            let c = |v: f32, max: u32| (v.max(0.0).round() as u32).min(max);
-            let (x0, x1) = (c(a.x.min(b.x), w), c(a.x.max(b.x), w));
-            let (y0, y1) = (c(a.y.min(b.y), h), c(a.y.max(b.y), h));
-            if x1 > x0 && y1 > y0 {
-                (x0, y0, x1, y1)
-            } else {
-                (0, 0, w, h)
-            }
-        }
-        None => (0, 0, w, h),
-    };
+    let (x0, y0, x1, y1) = crop_px(doc.crop, w, h);
     let styled = doc.style.and_then(|st| {
         let mut cut = Pixmap::new(x1 - x0, y1 - y0)?;
         let t = Transform::from_translate(-(x0 as f32), -(y0 as f32));
@@ -1419,6 +1669,7 @@ mod tests {
             }],
             crop: None,
             style: None,
+            base: Default::default(),
         };
         let (out, w, h) = export(&a, &doc);
         assert_eq!((w, h), (20, 20));
@@ -1491,6 +1742,45 @@ mod tests {
 
     fn p(x: f32, y: f32) -> Pt {
         Pt { x, y }
+    }
+
+    #[test]
+    fn spotlight_darkens_outside_once_and_under_shapes() {
+        let mut white = Pixmap::new(40, 20).unwrap();
+        white.fill(tiny_skia::Color::WHITE);
+        let doc = Doc {
+            elements: vec![
+                el(Kind::Redact(p(30.0, 0.0), p(40.0, 10.0))),
+                el(Kind::Spotlight(p(2.0, 2.0), p(12.0, 12.0))),
+                el(Kind::Spotlight(p(8.0, 2.0), p(20.0, 12.0))),
+            ],
+            ..Doc::default()
+        };
+        let out = compose(&white, &doc);
+        assert_eq!(px(&out, 5, 5), [255; 4]);
+        assert_eq!(px(&out, 10, 5), [255; 4]);
+        assert_eq!(px(&out, 25, 15), [114, 114, 114, 255]);
+        assert_eq!(px(&out, 35, 5), [255, 59, 48, 255]);
+        assert_eq!(pick(&doc, p(26.0, 5.0)), Some(0));
+    }
+
+    #[test]
+    fn duplicate_and_restack() {
+        let a = el(Kind::Line(p(0.0, 0.0), p(5.0, 5.0)));
+        let b = el(Kind::Rect(p(0.0, 0.0), p(5.0, 5.0)));
+        let mut doc = Doc {
+            elements: vec![a.clone(), b.clone()],
+            ..Doc::default()
+        };
+        assert_eq!(duplicate(&mut doc, 0, 12.0), 2);
+        assert_eq!(
+            doc.elements[2].kind,
+            Kind::Line(p(12.0, 12.0), p(17.0, 17.0))
+        );
+        assert_eq!(restack(&mut doc, 0, false), 0);
+        assert_eq!(restack(&mut doc, 0, true), 1);
+        assert_eq!(doc.elements[..2], [b, a]);
+        assert_eq!(restack(&mut doc, 2, true), 2);
     }
 
     #[test]
@@ -1729,5 +2019,58 @@ mod tests {
         std::fs::write(&path, b"SNAPRAW1\xff\xff\xff\xff\xff\xff\xff\xff\0\0").unwrap();
         assert!(read_raw(&path).is_err());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn image_ops_move_elements_and_undo() {
+        let mut base = Pixmap::new(40, 20).unwrap();
+        base.fill(tiny_skia::Color::WHITE);
+        base.data_mut()[0] = 0;
+        let pt = |x, y| Pt { x, y };
+        let el = |kind| Element {
+            kind,
+            color: [0; 3],
+            size: 2.0,
+        };
+        let doc = Doc {
+            elements: vec![
+                el(Kind::Rect(pt(2.0, 3.0), pt(10.0, 8.0))),
+                el(Kind::Text(pt(5.0, 4.0), "a".into(), "", Some((20.0, 40.0)))),
+            ],
+            ..Doc::default()
+        };
+        let op = |d: &Doc, o| image_op(&base, d, o).unwrap();
+
+        let right = op(&doc, ImageOp::RotateRight);
+        assert_eq!(
+            (right.image(&base).width(), right.image(&base).height()),
+            (20, 40)
+        );
+        assert_eq!(
+            right.elements[0].kind,
+            Kind::Rect(pt(17.0, 2.0), pt(12.0, 10.0))
+        );
+        let mut four = right;
+        for _ in 0..3 {
+            four = op(&four, ImageOp::RotateRight);
+        }
+        assert_eq!(four.image(&base).data(), base.data());
+        assert_eq!(four.elements, doc.elements);
+        for flip in [ImageOp::FlipH, ImageOp::FlipV] {
+            let twice = op(&op(&doc, flip), flip);
+            assert_eq!(twice.image(&base).data(), base.data());
+            assert_eq!(twice.elements, doc.elements);
+        }
+
+        let mut h = History::new(doc.clone());
+        let next = op(&h.doc, ImageOp::Resize(80, 40));
+        h.change(|d| *d = next);
+        assert_eq!(h.doc.image(&base).width(), 80);
+        assert!(h.undo());
+        assert_eq!(h.doc.image(&base).width(), 40);
+        assert_eq!(h.doc, doc);
+
+        let turned = op(&doc, ImageOp::Straighten(10.0));
+        assert!(turned.elements.is_empty() && turned.image(&base).width() > 40);
     }
 }

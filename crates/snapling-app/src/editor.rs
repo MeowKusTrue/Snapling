@@ -11,7 +11,7 @@ use eframe::egui::{
 use egui_phosphor::regular as icon;
 use snapling_core::annotate::Pixmap;
 use snapling_core::annotate::{
-    self, ArrowStyle, BlurStyle, DrawStyle, Element, Head, History, Kind, Pt, StepStyle,
+    self, ArrowStyle, BlurStyle, DrawStyle, Element, Head, History, ImageOp, Kind, Pt, StepStyle,
 };
 use snapling_core::config::{Config, DrawCfg};
 use snapling_core::i18n::{n, t, tf};
@@ -194,10 +194,11 @@ enum Tool {
     Step,
     Pixelate,
     Redact,
+    Spotlight,
     Crop,
 }
 
-const TOOLS: [(Tool, &str, &str, Key); 12] = [
+const TOOLS: [(Tool, &str, &str, Key); 13] = [
     (Tool::Select, icon::CURSOR, n("Выбор"), Key::V),
     (Tool::Arrow, icon::ARROW_UP_RIGHT, n("Стрелка"), Key::A),
     (Tool::Line, icon::LINE_SEGMENT, n("Линия"), Key::L),
@@ -209,6 +210,7 @@ const TOOLS: [(Tool, &str, &str, Key); 12] = [
     (Tool::Step, icon::NUMBER_CIRCLE_ONE, n("Нумерация"), Key::N),
     (Tool::Pixelate, icon::CHECKERBOARD, n("Размытие"), Key::B),
     (Tool::Redact, icon::EYE_SLASH, n("Скрыть данные"), Key::H),
+    (Tool::Spotlight, icon::FLASHLIGHT, n("Прожектор"), Key::S),
     (Tool::Crop, icon::CROP, n("Обрезка"), Key::C),
 ];
 
@@ -285,6 +287,12 @@ struct Editor {
     dirty: bool,
     tool: Tool,
     color: [u8; 3],
+    /// Last colour taken from the picker or the eyedropper.
+    custom: Option<[u8; 3]>,
+    /// The picker already took an undo point for the picked element.
+    mixing: bool,
+    /// The next click on the picture takes its colour.
+    eyedrop: bool,
     size: f32,
     style: DrawStyle,
     /// `[draw]` as last written, so only changes go to the file.
@@ -305,6 +313,12 @@ struct Editor {
     /// Display points per image pixel; `None` = fit the window.
     zoom: Option<f32>,
     pan: Vec2,
+    /// Right panel shows «Картинка» instead of «Инструмент».
+    picture_tab: bool,
+    straighten: f32,
+    /// Width and height typed into «Размер», and the picture size they started from.
+    resize: [(u32, u32); 2],
+    keep_aspect: bool,
     /// Unspent part of a wheel notch.
     wheel: f32,
     /// Picked element and time of the last wheel resize: one undo step per gesture.
@@ -350,6 +364,9 @@ impl Editor {
             dirty: true,
             tool: Tool::Arrow,
             color: COLORS[0],
+            custom: None,
+            mixing: false,
+            eyedrop: false,
             size: 5.0,
             style: cfg.draw.style(),
             blur: BlurStyle {
@@ -365,6 +382,10 @@ impl Editor {
             moving: None,
             zoom: None,
             pan: Vec2::ZERO,
+            picture_tab: false,
+            straighten: 0.0,
+            resize: [(0, 0); 2],
+            keep_aspect: true,
             wheel: 0.0,
             wheel_at: None,
             status: String::new(),
@@ -440,12 +461,58 @@ impl Editor {
         }
         self.picked = None;
         self.wheel_at = None;
+        let base = self.history.doc.base.clone();
         self.dirty |= self.history.undo();
+        if base != self.history.doc.base {
+            self.image_changed();
+        }
     }
 
     fn redo(&mut self) {
         self.picked = None;
+        let base = self.history.doc.base.clone();
         self.dirty |= self.history.redo();
+        if base != self.history.doc.base {
+            self.image_changed();
+        }
+    }
+
+    fn size_px(&self) -> (u32, u32) {
+        let pm = self.history.doc.image(&self.base);
+        (pm.width(), pm.height())
+    }
+
+    /// Drops whatever was made from the previous picture.
+    fn image_changed(&mut self) {
+        self.dirty = true;
+        self.picked = None;
+        self.eyedrop = false;
+        self.drag = None;
+        self.moving = None;
+        self.resizing = false;
+        self.wheel_at = None;
+        self.zoom = None;
+        self.pan = Vec2::ZERO;
+        if self.hiding.take().is_some() | self.placing.take().is_some() {
+            self.status.clear();
+        }
+    }
+
+    fn image_op(&mut self, op: ImageOp) {
+        self.commit_text();
+        if let Some(next) = annotate::image_op(&self.base, &self.history.doc, op) {
+            self.history.change(|d| *d = next);
+            self.image_changed();
+        }
+    }
+
+    /// The picture without annotations, for recognition.
+    fn bare(&self) -> (Vec<u8>, u32, u32) {
+        let doc = annotate::Doc {
+            base: self.history.doc.base.clone(),
+            ..Default::default()
+        };
+        annotate::export(&self.base, &doc)
     }
 
     fn export(&mut self) -> (Vec<u8>, u32, u32) {
@@ -510,7 +577,7 @@ impl Editor {
         if self.hiding.is_some() {
             return;
         }
-        let (bgra, w, h) = annotate::export(&self.base, &annotate::Doc::default());
+        let (bgra, w, h) = self.bare();
         let (lines, ctx) = (self.hooks.lines, self.ctx.clone());
         self.hiding = Some(std::thread::spawn(move || {
             let found = lines(&bgra, w, h).map(|l| snapling_core::private::find(&l));
@@ -521,7 +588,7 @@ impl Editor {
     }
 
     fn translate_in_place(&mut self) {
-        let (bgra, w, h) = annotate::export(&self.base, &annotate::Doc::default());
+        let (bgra, w, h) = self.bare();
         let (lines, translate, ctx) = (self.hooks.lines, self.hooks.translate, self.ctx.clone());
         self.placing = Some(std::thread::spawn(move || {
             let found = place_lines(&bgra, w, h, lines, translate);
@@ -684,8 +751,37 @@ impl Editor {
 
     fn set_tool(&mut self, tool: Tool) {
         self.commit_text();
+        self.picture_tab = false;
         self.tool = tool;
         self.picked = None;
+        self.eyedrop = false;
+    }
+
+    fn set_color(&mut self, c: [u8; 3]) {
+        self.color = c;
+        if let Some(i) = self.picked {
+            self.history.change(|d| d.elements[i].color = c);
+            self.dirty = true;
+        }
+    }
+
+    fn duplicate_picked(&mut self) {
+        if let Some(i) = self.picked {
+            let mut at = i;
+            self.history
+                .change(|d| at = annotate::duplicate(d, i, 12.0));
+            self.picked = Some(at);
+            self.dirty = true;
+        }
+    }
+
+    fn restack_picked(&mut self, up: bool) {
+        if let Some(i) = self.picked {
+            let mut at = i;
+            self.history.change(|d| at = annotate::restack(d, i, up));
+            self.picked = Some(at);
+            self.dirty = true;
+        }
     }
 
     /// The element shown in the inspector, if «Выбор» holds one.
@@ -711,6 +807,19 @@ impl Editor {
                 i.consume_shortcut(&cmd(Key::S)),
             )
         });
+        // Shift first: a shortcut without it matches with it too.
+        let (left, right) = ctx.input_mut(|i| {
+            (
+                !typing && i.consume_shortcut(&cmd_shift(Key::R)),
+                !typing && i.consume_shortcut(&cmd(Key::R)),
+            )
+        });
+        if left {
+            self.image_op(ImageOp::RotateLeft);
+        }
+        if right {
+            self.image_op(ImageOp::RotateRight);
+        }
         if undo {
             self.undo();
         }
@@ -732,6 +841,36 @@ impl Editor {
             let del = ctx.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace));
             if del {
                 self.delete_picked();
+            }
+            if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::D))) {
+                self.duplicate_picked();
+            }
+            if self.eyedrop && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                self.eyedrop = false;
+            }
+            if let Some(i) = self.picked {
+                for (key, x, y) in [
+                    (Key::ArrowLeft, -1.0, 0.0),
+                    (Key::ArrowRight, 1.0, 0.0),
+                    (Key::ArrowUp, 0.0, -1.0),
+                    (Key::ArrowDown, 0.0, 1.0),
+                ] {
+                    let step = ctx.input_mut(|i| {
+                        if i.consume_key(Modifiers::SHIFT, key) {
+                            10.0
+                        } else if i.consume_key(Modifiers::NONE, key) {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    });
+                    if step != 0.0 {
+                        self.history.change(|d| {
+                            annotate::translate(&mut d.elements[i].kind, x * step, y * step)
+                        });
+                        self.dirty = true;
+                    }
+                }
             }
         }
     }
@@ -757,13 +896,10 @@ impl Editor {
         let ctx = &ctx;
         let p = ui::pal(ctx);
         let compact = ctx.content_rect().width() < 1320.0;
-        // Below this the tools and the full right group would overlap.
-        let narrow = ctx.content_rect().width() < 1100.0;
         let (mut copy, mut save_as, mut text, mut original) = (false, false, false, false);
         let mut hide = false;
         let mut place = false;
         let mut style = false;
-        let mut pick = None;
         let (mut undo, mut redo) = (false, false);
         let idle = self.hiding.is_none();
         egui::Panel::top("top")
@@ -785,20 +921,9 @@ impl Editor {
                 );
                 let row = egui::Layout::left_to_right(egui::Align::Center);
                 ui.allocate_ui_with_layout(vec2(rect.width(), 52.0), row, |ui| {
-                    ui.spacing_mut().item_spacing.x = if narrow { 0.0 } else { 2.0 };
-                    if !narrow {
-                        ui::draw_logo(ui, 16.0);
-                        ui.add_space(10.0);
-                    }
-                    for (tool, glyph, tip, _) in TOOLS {
-                        let name = format!("{} ({})", t(tip), key_name(tool));
-                        if ui::rail_button(ui, glyph, self.tool == tool, true, &name).clicked() {
-                            pick = Some(tool);
-                        }
-                    }
-                    let (d, _) = ui.allocate_exact_size(vec2(17.0, 20.0), Sense::hover());
-                    ui.painter()
-                        .vline(d.center().x, d.y_range(), Stroke::new(1.0, p.line));
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui::draw_logo(ui, 16.0);
+                    ui.add_space(10.0);
                     undo = ui::rail_button(
                         ui,
                         icon::ARROW_COUNTER_CLOCKWISE,
@@ -820,27 +945,9 @@ impl Editor {
                         ui::window_buttons(ui, 36.0);
                         ui.add_space(6.0);
                         let tip = t("Копировать и закрыть");
-                        copy = if ctx.content_rect().width() < 940.0 {
-                            ui::rail_button(ui, icon::COPY, true, true, tip).clicked()
-                        } else {
-                            ui::primary(ui, tip, None, 36.0).clicked()
-                        };
+                        copy = ui::primary(ui, tip, None, 36.0).clicked();
                         ui.add_space(4.0);
                         let busy = !idle || self.placing.is_some();
-                        if !narrow {
-                            let tip = t("Сохранить как…");
-                            save_as = if compact {
-                                ui::ghost_icon(ui, icon::FLOPPY_DISK, 36.0, tip).clicked()
-                            } else {
-                                ui::ghost_text(ui, tip, 36.0).clicked()
-                            };
-                            let tip = t("Перевести на картинке");
-                            place = ui
-                                .add_enabled_ui(!busy, |ui| {
-                                    ui::ghost_icon(ui, icon::TRANSLATE, 36.0, tip).clicked()
-                                })
-                                .inner;
-                        }
                         let more = ui::ghost_icon(ui, icon::DOTS_THREE, 36.0, t("Ещё"));
                         egui::Popup::menu(&more).show(|ui| {
                             ui.set_min_width(220.0);
@@ -852,27 +959,34 @@ impl Editor {
                             text = item(ui, icon::TEXT_AA, t("Текст и перевод"), true);
                             hide = item(ui, icon::EYE_SLASH, t("Скрыть личное"), !busy);
                             original = item(ui, icon::IMAGE, t("Сохранить оригинал…"), true);
-                            if narrow {
-                                save_as = item(ui, icon::FLOPPY_DISK, t("Сохранить как…"), true);
-                                place =
-                                    item(ui, icon::TRANSLATE, t("Перевести на картинке"), !busy);
-                                style = item(ui, icon::SPARKLE, t("Оформить"), true);
-                            }
                         });
-                        if !narrow {
-                            let tip = t("Оформить");
-                            style = if self.styling {
-                                ui::rail_button(ui, icon::SPARKLE, true, true, tip).clicked()
-                            } else {
-                                ui::ghost_icon(ui, icon::SPARKLE, 36.0, tip).clicked()
-                            };
-                        }
+                        let tip = t("Сохранить как…");
+                        save_as |= if compact {
+                            ui::ghost_icon(ui, icon::FLOPPY_DISK, 36.0, tip).clicked()
+                        } else {
+                            ui::ghost_text(ui, tip, 36.0).clicked()
+                        };
+                        let tip = t("Оформить");
+                        style = if self.styling {
+                            ui::rail_button(ui, icon::SPARKLE, true, true, tip).clicked()
+                        } else if compact {
+                            ui::ghost_icon(ui, icon::SPARKLE, 36.0, tip).clicked()
+                        } else {
+                            ui::ghost_text(ui, tip, 36.0).clicked()
+                        };
+                        place = ui
+                            .add_enabled_ui(!busy, |ui| {
+                                if compact {
+                                    let tip = t("Перевести на картинке");
+                                    ui::ghost_icon(ui, icon::TRANSLATE, 36.0, tip).clicked()
+                                } else {
+                                    ui::ghost_text(ui, t("Перевести"), 36.0).clicked()
+                                }
+                            })
+                            .inner;
                     });
                 });
             });
-        if let Some(t) = pick {
-            self.set_tool(t);
-        }
         if undo {
             self.undo();
         }
@@ -916,6 +1030,38 @@ impl Editor {
         }
     }
 
+    fn rail(&mut self, ui: &mut egui::Ui) {
+        let p = ui::pal(ui.ctx());
+        let mut pick = None;
+        egui::Panel::left("tools")
+            .exact_size(52.0)
+            .resizable(false)
+            .frame(
+                Frame::new()
+                    .fill(p.bg)
+                    .inner_margin(Margin::symmetric(8, 4)),
+            )
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for (tool, glyph, tip, _) in TOOLS {
+                            let name = format!("{} ({})", t(tip), key_name(tool));
+                            if ui::rail_button(ui, glyph, self.tool == tool, true, &name).clicked()
+                            {
+                                pick = Some(tool);
+                            }
+                        }
+                    });
+            });
+        if let Some(tool) = pick {
+            self.styling = false;
+            self.set_tool(tool);
+        }
+    }
+
     fn inspector_title(&self) -> &'static str {
         if let Some(e) = self.picked.and_then(|i| self.history.doc.elements.get(i)) {
             return match e.kind {
@@ -930,6 +1076,7 @@ impl Editor {
                 Kind::Pixelate(..) | Kind::Blur(..) => t("Размытие"),
                 Kind::Redact(..) => t("Скрыть данные"),
                 Kind::Patch(..) => t("Перевод на месте"),
+                Kind::Spotlight(..) => t("Прожектор"),
             };
         }
         TOOLS
@@ -954,6 +1101,12 @@ impl Editor {
         let blur = picked.map_or(self.tool == Tool::Pixelate, |e| {
             matches!(e.kind, Kind::Blur(..))
         });
+        let spot = picked.map_or(self.tool == Tool::Spotlight, |e| {
+            matches!(e.kind, Kind::Spotlight(..))
+        });
+        let selected = picked.is_some();
+        let custom = self.custom;
+        let eyedrop = self.eyedrop;
         let bare = picked.is_none() && matches!(self.tool, Tool::Select | Tool::Crop);
         let color = picked.map_or(self.color, |e| e.color);
         let mut size = picked.map_or(self.size, |e| e.size);
@@ -974,10 +1127,21 @@ impl Editor {
         let mut new_step = None;
         let mut new_font = None;
         let mut new_color = None;
+        let mut mixed = None;
+        let mut mixer_open = false;
+        let mut toggle_eyedrop = false;
+        let mut duplicate = false;
+        let mut restack = None;
         let mut size_step = None;
         let mut new_arrow = None;
         let mut new_blur = None;
         let title = self.inspector_title();
+        let current = self.size_px();
+        if self.resize[1] != current {
+            self.resize = [current; 2];
+        }
+        let (mut deg, mut sized, mut aspect) = (self.straighten, self.resize[0], self.keep_aspect);
+        let mut op = None;
         let hints = [
             (
                 t(TOOLS.iter().find(|x| x.0 == self.tool).map_or("", |x| x.2)),
@@ -990,6 +1154,7 @@ impl Editor {
             .exact_size(248.0)
             .frame(Frame::new().fill(p.bg).inner_margin(Margin::symmetric(16, 20)))
             .show(ui, |ui| {
+                    if ui.available_height() > 560.0 {
                     egui::Panel::bottom("hints")
                         .show_separator_line(false)
                         .frame(Frame::NONE)
@@ -1004,10 +1169,40 @@ impl Editor {
                                 });
                             }
                         });
+                    }
+                    let tabs = [t("Инструмент"), t("Картинка")];
+                    let now = usize::from(self.picture_tab);
+                    if let Some(i) = ui::segmented_w(ui, &tabs, now, 30.0, Some(216.0)) {
+                        self.picture_tab = i == 1;
+                    }
+                    ui.add_space(8.0);
                     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     ui.set_width(216.0);
                     ui.spacing_mut().item_spacing.y = 8.0;
+                    if self.picture_tab {
+                        op = picture_ui(ui, current, &mut deg, &mut sized, &mut aspect);
+                        return;
+                    }
                     ui.label(RichText::new(title).font(ui::semi(ui::TEXT_M)));
+                    if selected {
+                        ui.horizontal(|ui| {
+                            let tip = t("Дублировать (Ctrl+D)");
+                            duplicate = ui::ghost_icon(ui, icon::COPY, 36.0, tip).clicked();
+                            let tip = t("Слой выше");
+                            if ui::ghost_icon(ui, icon::ARROW_LINE_UP, 36.0, tip).clicked() {
+                                restack = Some(true);
+                            }
+                            let tip = t("Слой ниже");
+                            if ui::ghost_icon(ui, icon::ARROW_LINE_DOWN, 36.0, tip).clicked() {
+                                restack = Some(false);
+                            }
+                        });
+                    }
+                    if spot {
+                        let hint = t("Всё вне рамок затемняется.");
+                        ui.label(RichText::new(hint).size(ui::TEXT_XS).color(p.muted));
+                        return;
+                    }
                     if self.tool == Tool::Redact || picked.is_some_and(|e| matches!(e.kind, Kind::Redact(..))) {
                         ui.label(t("Сплошная заливка удаляет пиксели под рамкой из сохранённого изображения. При сохранении проекта все пометки закрепляются: скрытый оригинал в проект не попадёт."));
                     }
@@ -1031,6 +1226,32 @@ impl Editor {
                                 }
                             }
                         });
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 40.0 / 7.0;
+                            if let Some(c) = custom
+                                && swatch(ui, c, c == color).clicked()
+                            {
+                                new_color = Some(c);
+                            }
+                            let plus = ui::ghost_icon(ui, icon::PLUS, 22.0, t("Свой цвет"));
+                            let shown = egui::Popup::menu(&plus)
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                .show(|ui| {
+                                    let mut c = rgb(color);
+                                    let alpha = egui::color_picker::Alpha::Opaque;
+                                    if egui::color_picker::color_picker_color32(ui, &mut c, alpha) {
+                                        mixed = Some([c.r(), c.g(), c.b()]);
+                                    }
+                                });
+                            mixer_open = shown.is_some();
+                            let tip = t("Пипетка");
+                            toggle_eyedrop =
+                                ui::rail_button(ui, icon::EYEDROPPER, eyedrop, true, tip).clicked();
+                        });
+                        if eyedrop {
+                            let hint = t("Кликни по картинке, чтобы взять цвет. Esc — отмена.");
+                            ui.label(RichText::new(hint).size(ui::TEXT_XS).color(p.muted));
+                        }
                     } else {
                         ui.add_space(16.0);
                         ui.label(RichText::new(t("Вид")).size(ui::TEXT_XS).color(p.muted));
@@ -1137,12 +1358,32 @@ impl Editor {
                     }
                     });
                 });
+        (self.straighten, self.resize[0], self.keep_aspect) = (deg, sized, aspect);
+        if let Some(op) = op {
+            self.straighten = 0.0;
+            self.image_op(op);
+        }
         if let Some(c) = new_color {
-            self.color = c;
-            if let Some(i) = self.picked {
-                self.history.change(|d| d.elements[i].color = c);
+            self.set_color(c);
+        }
+        if let Some(c) = mixed {
+            (self.color, self.custom) = (c, Some(c));
+            if self.picked.is_some() && !self.mixing {
+                self.history.snapshot();
+                self.mixing = true;
+            }
+            if let Some(e) = self.picked_mut() {
+                e.color = c;
                 self.dirty = true;
             }
+        }
+        self.mixing &= mixer_open;
+        self.eyedrop ^= toggle_eyedrop;
+        if duplicate {
+            self.duplicate_picked();
+        }
+        if let Some(up) = restack {
+            self.restack_picked(up);
         }
         if let Some((v, first)) = size_step {
             self.size = v;
@@ -1215,10 +1456,10 @@ impl Editor {
     fn zoom_pill(&mut self, ctx: &egui::Context, k: f32) {
         let p = ui::pal(ctx);
         let percent = (k * ctx.pixels_per_point() * 100.0).round();
-        let (mut out, mut fit, mut into) = (false, false, false);
-        let (w, h) = (self.base.width(), self.base.height());
+        let (mut out, mut fit, mut into, mut actual) = (false, false, false, false);
+        let (w, h) = self.size_px();
         egui::Area::new(egui::Id::new("zoom"))
-            .anchor(Align2::LEFT_BOTTOM, vec2(8.0, -8.0))
+            .anchor(Align2::LEFT_BOTTOM, vec2(60.0, -8.0))
             .order(egui::Order::Middle)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -1230,13 +1471,26 @@ impl Editor {
                     let b = egui::Button::new(label)
                         .frame(false)
                         .min_size(vec2(0.0, 28.0));
-                    fit = ui.add(b).on_hover_text(t("По размеру окна")).clicked();
+                    fit = ui.add(b).on_hover_text(t("Вписать в окно")).clicked();
                     into = ui::ghost_icon(ui, icon::PLUS, 28.0, t("Увеличить")).clicked();
+                    let tip = t("Вписать в окно");
+                    fit |= ui::ghost_icon(ui, icon::CORNERS_OUT, 28.0, tip).clicked();
+                    let label = RichText::new("100%")
+                        .font(ui::mono(ui::TEXT_XS))
+                        .color(p.muted);
+                    let b = egui::Button::new(label)
+                        .frame(false)
+                        .min_size(vec2(0.0, 28.0));
+                    actual = ui.add(b).on_hover_text(t("Масштаб 100%")).clicked();
                 });
             });
         if out || into {
             let step = if into { ZOOM_STEP } else { 1.0 / ZOOM_STEP };
             self.zoom = Some((k * step).clamp(ZOOM_RANGE.0, ZOOM_RANGE.1));
+        }
+        if actual {
+            self.zoom = Some(1.0 / ctx.pixels_per_point());
+            self.pan = Vec2::ZERO;
         }
         if fit {
             self.zoom = None;
@@ -1258,7 +1512,8 @@ impl Editor {
 
     /// Fit-to-window scale, never above one image pixel per physical pixel.
     fn fit(&self, view: Rect, ppp: f32) -> f32 {
-        let (iw, ih) = (self.base.width() as f32, self.base.height() as f32);
+        let (w, h) = self.size_px();
+        let (iw, ih) = (w as f32, h as f32);
         (view.width() / iw).min(view.height() / ih).min(1.0 / ppp)
     }
 
@@ -1438,7 +1693,8 @@ impl Editor {
     }
 
     fn canvas(&mut self, ui: &mut egui::Ui) -> f32 {
-        let (iw, ih) = (self.base.width() as f32, self.base.height() as f32);
+        let (w, h) = self.size_px();
+        let (iw, ih) = (w as f32, h as f32);
         if self.dirty || self.tex.is_none() {
             let pm = annotate::compose(&self.base, &self.history.doc);
             let img = texture_image(
@@ -1542,13 +1798,35 @@ impl Editor {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
         } else if resp.hovered() && !panning {
             ui.ctx().set_cursor_icon(match self.tool {
+                _ if self.eyedrop => egui::CursorIcon::Crosshair,
                 Tool::Text => egui::CursorIcon::Text,
                 Tool::Select => egui::CursorIcon::Default,
                 _ => egui::CursorIcon::Crosshair,
             });
         }
 
-        if resp.drag_started_by(egui::PointerButton::Primary) && !panning {
+        let took = self.eyedrop
+            && (resp.clicked() || resp.drag_stopped_by(egui::PointerButton::Primary))
+            && !panning;
+        if took
+            && let Some(at) = resp
+                .interact_pointer_pos()
+                .filter(|p| rect.contains(*p))
+                .map(to_img)
+        {
+            let pm = self.history.doc.image(&self.base);
+            let x = (at.x as u32).min(pm.width() - 1);
+            let y = (at.y as u32).min(pm.height() - 1);
+            if let Some(c) = pm.pixel(x, y) {
+                let c = c.demultiply();
+                let c = [c.red(), c.green(), c.blue()];
+                self.custom = Some(c);
+                self.set_color(c);
+            }
+            self.eyedrop = false;
+        }
+        if resp.drag_started_by(egui::PointerButton::Primary) && !panning && !self.eyedrop && !took
+        {
             self.commit_text();
             if let Some(start) = ui.input(|i| i.pointer.press_origin()).map(to_img) {
                 if self.tool == Tool::Select && near_handle(start) {
@@ -1571,6 +1849,7 @@ impl Editor {
                     Tool::Pixelate => Some(Kind::Blur(vec![start], self.blur)),
                     Tool::Crop => Some(Kind::Pixelate(start, start)),
                     Tool::Redact => Some(Kind::Redact(start, start)),
+                    Tool::Spotlight => Some(Kind::Spotlight(start, start)),
                     // A frame for text: its width wraps the lines.
                     Tool::Text => Some(Kind::Rect(start, start)),
                     Tool::Step | Tool::Select => None,
@@ -1625,6 +1904,8 @@ impl Editor {
             }
         }
         if resp.clicked()
+            && !took
+            && !self.eyedrop
             && let Some(p) = resp.interact_pointer_pos().map(to_img)
         {
             // Before any pick: committing a re-typed label shifts indices.
@@ -1805,7 +2086,96 @@ fn key_name(tool: Tool) -> char {
         Tool::Pixelate => 'B',
         Tool::Crop => 'C',
         Tool::Redact => 'H',
+        Tool::Spotlight => 'S',
     }
+}
+
+/// «Картинка»: the operation asked for, if any.
+fn picture_ui(
+    ui: &mut egui::Ui,
+    (w, h): (u32, u32),
+    deg: &mut f32,
+    size: &mut (u32, u32),
+    aspect: &mut bool,
+) -> Option<ImageOp> {
+    let p = ui::pal(ui.ctx());
+    let label = |ui: &mut egui::Ui, s: &str| {
+        ui.add_space(10.0);
+        ui.label(RichText::new(s).size(ui::TEXT_XS).color(p.muted));
+    };
+    let mut op = None;
+    ui.label(RichText::new(format!("{w} × {h}")).font(ui::mono(ui::TEXT_S)));
+    label(ui, t("Поворот и отражение"));
+    ui.horizontal(|ui| {
+        for (glyph, tip, what) in [
+            (
+                icon::ARROW_BEND_UP_LEFT,
+                t("Повернуть на 90° влево (Ctrl+Shift+R)"),
+                ImageOp::RotateLeft,
+            ),
+            (
+                icon::ARROW_BEND_UP_RIGHT,
+                t("Повернуть на 90° вправо (Ctrl+R)"),
+                ImageOp::RotateRight,
+            ),
+            (
+                icon::FLIP_HORIZONTAL,
+                t("Отразить по горизонтали"),
+                ImageOp::FlipH,
+            ),
+            (
+                icon::FLIP_VERTICAL,
+                t("Отразить по вертикали"),
+                ImageOp::FlipV,
+            ),
+        ] {
+            if ui::ghost_icon(ui, glyph, 36.0, tip).clicked() {
+                op = Some(what);
+            }
+        }
+    });
+    label(ui, &format!("{} · {deg:.1}°", t("Выровнять горизонт")));
+    ui.spacing_mut().slider_width = 216.0;
+    ui.add(
+        egui::Slider::new(deg, -45.0..=45.0)
+            .step_by(0.1)
+            .show_value(false),
+    );
+    ui.label(
+        RichText::new(t("Пометки станут частью картинки."))
+            .size(ui::TEXT_XS)
+            .color(p.muted),
+    );
+    ui.add_enabled_ui(*deg != 0.0, |ui| {
+        if ui::tone(ui, t("Применить"), Some(216.0), 30.0).clicked() {
+            op = Some(ImageOp::Straighten(*deg));
+        }
+    });
+    label(ui, t("Размер"));
+    ui.horizontal(|ui| {
+        fn side(v: &mut u32) -> egui::DragValue<'_> {
+            egui::DragValue::new(v).range(1..=annotate::MAX_SIDE)
+        }
+        let wide = ui.add(side(&mut size.0)).changed();
+        ui.label("×");
+        let tall = ui.add(side(&mut size.1)).changed();
+        let scale = |v: u32, to: u32, from: u32| {
+            ((f64::from(v) * f64::from(to) / f64::from(from)).round() as u32)
+                .clamp(1, annotate::MAX_SIDE)
+        };
+        if *aspect && wide {
+            size.1 = scale(size.0, h, w);
+        } else if *aspect && tall {
+            size.0 = scale(size.1, w, h);
+        }
+    });
+    ui.checkbox(aspect, t("Сохранять пропорции"));
+    ui.add_enabled_ui(*size != (w, h), |ui| {
+        if ui::tone(ui, t("Применить"), Some(216.0), 30.0).clicked() {
+            op = Some(ImageOp::Resize(size.0, size.1));
+        }
+    });
+    op
 }
 
 /// Use the export rasterizer in the style picker too, so its preview is accurate.
@@ -1965,6 +2335,7 @@ impl eframe::App for Editor {
         };
         let mut k = 1.0;
         self.top_bar(ui);
+        self.rail(ui);
         if self.styling {
             self.style_panel(ui);
             egui::CentralPanel::default()
@@ -2084,6 +2455,11 @@ fn preview(
         }
         Kind::Redact(a, b) => {
             painter.rect_filled(Rect::from_two_pos(to_scr(*a), to_scr(*b)), 0.0, color);
+        }
+        Kind::Spotlight(a, b) => {
+            let r = Rect::from_two_pos(to_scr(*a), to_scr(*b));
+            let s = Stroke::new(1.5, Color32::WHITE);
+            painter.rect_stroke(r, 0.0, s, StrokeKind::Outside);
         }
         Kind::Pixelate(a, b) => {
             let r = Rect::from_two_pos(to_scr(*a), to_scr(*b));

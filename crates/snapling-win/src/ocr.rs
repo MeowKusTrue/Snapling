@@ -120,6 +120,7 @@ mod tests {
             }],
             crop: None,
             style: None,
+            base: Default::default(),
         };
         annotate::export(&base, &doc)
     }

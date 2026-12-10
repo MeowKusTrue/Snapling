@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub const EXT: &str = ".snapling.json";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize)]
 struct File {
@@ -96,13 +96,23 @@ pub fn save(image: &Path, base: &Pixmap, app: &str, doc: &Doc) -> Result<PathBuf
     } else {
         (base, doc)
     };
+    let base = doc.image(base);
     let (w, h) = (base.width(), base.height());
     let mut png = Vec::new();
     image::codecs::png::PngEncoder::new(&mut png)
         .write_image(base.data(), w, h, image::ExtendedColorType::Rgba8)
         .map_err(|e| e.to_string())?;
     let file = File {
-        snapling_project: VERSION,
+        // Only Spotlight needs the new format; the rest stays readable by older versions.
+        snapling_project: if doc
+            .elements
+            .iter()
+            .any(|e| matches!(e.kind, crate::annotate::Kind::Spotlight(..)))
+        {
+            VERSION
+        } else {
+            1
+        },
         app: app.into(),
         image: image
             .file_name()
@@ -218,6 +228,7 @@ mod tests {
             }],
             crop: None,
             style: None,
+            base: Default::default(),
         };
         let path = save(&image, &base, "app", &doc).unwrap();
         let loaded = load(&path).unwrap();
@@ -271,6 +282,7 @@ mod tests {
             ],
             crop: Some((pt(0.0, 0.0), pt(2.0, 2.0))),
             style: Some(crate::beautify::Style::default()),
+            base: Default::default(),
         };
         let path = save(&image, &base, "app", &doc).unwrap();
         assert_eq!(path, dir.join("shot.png.snapling.json"));

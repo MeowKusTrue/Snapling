@@ -403,13 +403,26 @@ fn menu_rows(cfg: &Config, recording: bool, open: bool) -> Vec<MenuRow> {
             opt(5, &format!("{}: {quality}", t("Качество")), false),
             opt(8, t("Системный звук"), r.system_audio),
             opt(9, t("Микрофон"), r.mic),
+            opt(13, t("Моно-микрофон"), cfg.audio.mic_mono),
             opt(10, t("Все настройки записи…"), false),
         ]);
         return rows;
     }
     let replay = replay_running();
+    let (paused, status) = MARKS_REC.with_borrow(|m| {
+        let secs = m.began.map_or(0, |b| {
+            let end = m.paused_at.unwrap_or_else(Instant::now);
+            end.saturating_duration_since(b)
+                .saturating_sub(m.paused)
+                .as_secs()
+        });
+        (
+            m.paused_at.is_some(),
+            format!("{} {}:{:02}", t("Идёт запись"), secs / 60, secs % 60),
+        )
+    });
     let status = if recording {
-        t("Идёт запись")
+        status.as_str()
     } else if replay && GAME_ON.get() {
         t("Игровой режим")
     } else if replay {
@@ -421,16 +434,39 @@ fn menu_rows(cfg: &Config, recording: bool, open: bool) -> Vec<MenuRow> {
         let keys = cfg.hotkeys.combo(a).trim().replace("PrintScreen", "PrtScn");
         MenuRow::Tile(i, title.to_string(), keys)
     };
+    let rec = |i, title: &str, a: Action| {
+        let keys = cfg.hotkeys.combo(a).trim().replace("PrintScreen", "PrtScn");
+        MenuRow::Item(i, title.to_string(), keys)
+    };
     let mut rows = vec![
         MenuRow::Head(status.to_string()),
         tile(MenuIcon::Region, t("Область"), Action::CaptureRegion),
         tile(MenuIcon::Window, t("Окно"), Action::CaptureWindow),
         tile(MenuIcon::Screen, t("Экран"), Action::CaptureScreen),
         MenuRow::Line,
-        act(MenuIcon::Record, Action::Record),
     ];
     if recording {
+        rows.push(item(
+            MenuIcon::Opt(14),
+            if paused {
+                t("Продолжить")
+            } else {
+                t("Пауза")
+            },
+        ));
+        rows.push(rec(
+            MenuIcon::Record,
+            t("Остановить и сохранить"),
+            Action::Record,
+        ));
         rows.push(item(MenuIcon::CancelRecord, t("Отменить запись")));
+    } else {
+        rows.push(rec(MenuIcon::Record, t("Запись области"), Action::Record));
+        rows.push(rec(
+            MenuIcon::RecordScreen,
+            t("Запись экрана"),
+            Action::RecordScreen,
+        ));
     }
     rows.push(MenuRow::Item(
         MenuIcon::RecordOpts,
@@ -479,6 +515,7 @@ fn set_record_option(cfg: &mut Config, code: u8) {
         ),
         8 => Config::update(&path, "record", "system_audio", !r.system_audio),
         9 => Config::update(&path, "record", "mic", !r.mic),
+        13 => Config::update(&path, "audio", "mic_mono", !cfg.audio.mic_mono),
         20..=23 => Config::update_many(
             &path,
             "record",
@@ -490,6 +527,8 @@ fn set_record_option(cfg: &mut Config, code: u8) {
         Ok(()) => {
             if let Ok(new) = Config::load_or_create(&path) {
                 cfg.record = new.record;
+                cfg.audio = new.audio;
+                snapling_win::audio::set_mic_mono(cfg.audio.mic_mono);
                 RECORD.set(cfg.record);
             }
         }
@@ -1585,6 +1624,7 @@ fn restart_replay(cfg: &Config) {
     }
     snapling_win::audio::set_app_exe(&cfg.app_audio.exe);
     snapling_win::audio::set_devices(&cfg.audio.output, &cfg.audio.input);
+    snapling_win::audio::set_mic_mono(cfg.audio.mic_mono);
     snapling_win::webcam::set_device(&cfg.webcam.device);
     snapling_win::hide::set_apps(&cfg.privacy.hide_apps);
     let key = (cfg.replay.enabled || GAME_ON.get()).then_some((
@@ -2777,6 +2817,20 @@ pub fn run() {
                 );
             }
             Some(MenuIcon::Opt(12)) => run_action(Action::SaveReplay),
+            Some(MenuIcon::Opt(14)) => {
+                RECORDING.with(|r| {
+                    if let Some((run, _)) = r.borrow().as_ref() {
+                        let on = run.toggle_pause();
+                        MARKS_REC.with_borrow_mut(|m| m.pause(on));
+                        snapling_win::rec_ui::set_paused(on);
+                    }
+                });
+                snapling_win::menu::reshow(
+                    menu_rows(&cfg, is_recording(), menu_open),
+                    menu_light(&cfg),
+                );
+            }
+            Some(MenuIcon::RecordScreen) => run_action(Action::RecordScreen),
             Some(MenuIcon::Opt(code)) => {
                 set_record_option(&mut cfg, code);
                 snapling_win::menu::reshow(

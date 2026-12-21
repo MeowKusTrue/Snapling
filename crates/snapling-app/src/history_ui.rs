@@ -56,7 +56,44 @@ const THUMB_SIDE: u32 = 480;
 /// Previews kept in the GPU, about 200 MB; the ones on screen come back on the next frame.
 const MAX_PICTURES: usize = 400;
 
-type Picture = (String, Option<ColorImage>);
+type Picture = (String, Option<ColorImage>, Option<f64>);
+
+fn is_mp4(path: &str) -> bool {
+    path.to_lowercase().ends_with(".mp4")
+}
+
+fn clock(secs: f64) -> String {
+    let s = secs.round() as u64;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// First frame of a recording as a cached preview, and its length in seconds.
+type VideoThumb = ((Vec<u8>, u32, u32), Option<f64>);
+
+#[cfg(windows)]
+fn video_thumb(dir: &Path, path: &Path, side: u32) -> Result<VideoThumb, String> {
+    let file = storage::thumb_cache_file(dir, path);
+    let sec = file.as_ref().map(|f| f.with_extension("sec"));
+    if let Some(hit) = file.as_deref().and_then(storage::thumb_read) {
+        let secs = sec
+            .and_then(|s| std::fs::read_to_string(s).ok())
+            .and_then(|s| s.trim().parse().ok());
+        return Ok((hit, secs));
+    }
+    let (w, h, px, secs) = snapling_win::export::first_frame(path, side)?;
+    if let Some(f) = file {
+        storage::thumb_save(&f, &px, w, h);
+        if let (Some(s), Some(secs)) = (sec, secs) {
+            let _ = std::fs::write(s, secs.to_string());
+        }
+    }
+    Ok(((px, w, h), secs))
+}
+
+#[cfg(not(windows))]
+fn video_thumb(_: &Path, _: &Path, _: u32) -> Result<VideoThumb, String> {
+    Err(String::new())
+}
 
 /// Decodes pictures one by one, the latest request first; requests in `cancel` are dropped.
 /// `side` limits the longer side of a preview; `None` keeps the shot as it is, for the big view.
@@ -68,6 +105,9 @@ fn pictures(
     cancel: Cancel,
 ) {
     let dir = thumbs_dir();
+    if side.is_some() {
+        storage::thumbs_sweep(&dir);
+    }
     let mut stack: Vec<String> = Vec::new();
     loop {
         if stack.is_empty() {
@@ -82,7 +122,12 @@ fn pictures(
             continue;
         }
         let path_ref = Path::new(&path);
+        let mut secs = None;
         let px = match side {
+            Some(side) if is_mp4(&path) => video_thumb(&dir, path_ref, side).map(|(px, s)| {
+                secs = s;
+                px
+            }),
             Some(side) => storage::thumbnail_cached(&dir, path_ref, side),
             None => storage::load_bgra(path_ref).map(|(mut px, w, h)| {
                 for p in px.as_chunks_mut::<4>().0 {
@@ -94,7 +139,7 @@ fn pictures(
         let img = px
             .ok()
             .map(|(px, w, h)| ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px));
-        if tx.send((path, img)).is_err() {
+        if tx.send((path, img, secs)).is_err() {
             return;
         }
         ctx.request_repaint();
@@ -126,6 +171,8 @@ pub struct History {
     tex: HashMap<String, Option<TextureHandle>>,
     /// Files that gave no picture: they get a mark, not a skeleton.
     broken: HashSet<String>,
+    secs: HashMap<String, f64>,
+    studio: HashMap<String, bool>,
     ask: Sender<String>,
     got: Receiver<Picture>,
     cancel: Cancel,
@@ -154,6 +201,7 @@ enum Act {
     Edit(usize),
     Reveal(usize),
     Pin(usize),
+    Cut(usize),
     Read(usize),
     Remove(usize),
 }
@@ -180,6 +228,8 @@ impl History {
             status: String::new(),
             tex: HashMap::new(),
             broken: HashSet::new(),
+            secs: HashMap::new(),
+            studio: HashMap::new(),
             ask,
             got,
             cancel,
@@ -249,8 +299,11 @@ impl History {
                 c.extend(stale);
             }
         }
-        while let Ok((path, img)) = self.got.try_recv() {
+        while let Ok((path, img, secs)) = self.got.try_recv() {
             self.pending.remove(&path);
+            if let Some(s) = secs {
+                self.secs.insert(path.clone(), s);
+            }
             if self.tex.len() >= MAX_PICTURES {
                 let seen = &self.seen;
                 self.tex.retain(|k, v| v.is_none() || seen.contains(k));
@@ -262,7 +315,7 @@ impl History {
             self.tex.insert(path, tex);
         }
         self.seen.clear();
-        while let Ok((path, img)) = self.got_full.try_recv() {
+        while let Ok((path, img, _)) = self.got_full.try_recv() {
             if let Some(f) = self.full.as_mut().filter(|f| f.0 == path) {
                 if img.is_none() {
                     self.broken.insert(path.clone());
@@ -325,6 +378,15 @@ impl History {
             Act::Pin(i) => {
                 (self.hooks.pin)(Path::new(&self.entries[i].path)).map(|()| String::new())
             }
+            Act::Cut(i) => std::env::current_exe()
+                .and_then(|exe| {
+                    std::process::Command::new(exe)
+                        .arg("--cut")
+                        .arg(&self.entries[i].path)
+                        .spawn()
+                })
+                .map(|_| String::new())
+                .map_err(|e| e.to_string()),
             Act::Read(i) => {
                 let entry = self.entries[i].clone();
                 let run = self.hooks.recognize;
@@ -340,6 +402,7 @@ impl History {
                 if let Some(f) =
                     storage::thumb_cache_file(&thumbs_dir(), Path::new(&self.entries[i].path))
                 {
+                    let _ = std::fs::remove_file(f.with_extension("sec"));
                     let _ = std::fs::remove_file(f);
                 }
                 self.entries.remove(i);
@@ -420,7 +483,9 @@ impl History {
     /// A skeleton while the picture loads; a recording or a lost file shows what it is.
     fn placeholder(&self, ui: &egui::Ui, rect: Rect, e: &Entry) {
         let p = ui::pal(ui.ctx());
-        let known = !Self::is_recording(e) || e.path.ends_with(".gif");
+        let known = !Self::is_recording(e)
+            || e.path.ends_with(".gif")
+            || (cfg!(windows) && is_mp4(&e.path));
         if known && !self.broken.contains(&e.path) {
             return ui::skeleton(ui, rect, 9.0);
         }
@@ -436,6 +501,58 @@ impl History {
             ui::icon_font(ui::TEXT_XL),
             p.muted,
         );
+    }
+
+    fn is_studio(&mut self, e: &Entry) -> bool {
+        if !is_mp4(&e.path) {
+            return false;
+        }
+        *self.studio.entry(e.path.clone()).or_insert_with(|| {
+            Path::new(&e.path).exists()
+                && snapling_core::studio::sidecar(Path::new(&e.path)).exists()
+        })
+    }
+
+    /// Play mark, length and studio tag over the picture of a recording.
+    fn video_marks(&mut self, ui: &egui::Ui, shot: Rect, e: &Entry) {
+        if !Self::is_recording(e) {
+            return;
+        }
+        let shade = egui::Color32::from_black_alpha(150);
+        let badge = |at: egui::Align2, text: String, pos: egui::Pos2, font: egui::FontId| {
+            let g = ui
+                .painter()
+                .layout_no_wrap(text, font, egui::Color32::WHITE);
+            let r = at.anchor_size(pos, g.size() + vec2(10.0, 4.0));
+            ui.painter().rect_filled(r, 5.0, shade);
+            ui.painter()
+                .galley(r.min + vec2(5.0, 2.0), g, egui::Color32::WHITE);
+        };
+        if self.tex.get(&e.path).is_some_and(Option::is_some) {
+            ui.painter().text(
+                shot.center(),
+                egui::Align2::CENTER_CENTER,
+                icon::PLAY_CIRCLE,
+                ui::icon_font(ui::TEXT_XL),
+                egui::Color32::from_white_alpha(220),
+            );
+        }
+        if let Some(s) = self.secs.get(&e.path) {
+            badge(
+                egui::Align2::RIGHT_BOTTOM,
+                clock(*s),
+                shot.right_bottom() - vec2(6.0, 6.0),
+                ui::mono(ui::TEXT_XS),
+            );
+        }
+        if self.is_studio(e) {
+            badge(
+                egui::Align2::LEFT_TOP,
+                t("Студия").into(),
+                shot.left_top() + vec2(6.0, 6.0),
+                ui::mono(ui::TEXT_XS),
+            );
+        }
     }
 
     fn card(&mut self, ui: &mut egui::Ui, rect: Rect, index: usize) -> Option<Act> {
@@ -466,6 +583,7 @@ impl History {
             }
             None => self.placeholder(ui, shot, &e),
         }
+        self.video_marks(ui, shot, &e);
         let text = Rect::from_min_max(
             pos2(rect.left() + 10.0, shot.bottom() + 4.0),
             pos2(rect.right() - 10.0, rect.bottom() - 4.0),
@@ -517,6 +635,11 @@ impl History {
         }
         let half = (w - 8.0) / 2.0;
         if Self::is_recording(e) {
+            if self.studio.get(&e.path) == Some(&true)
+                && ui::tone(ui, t("Открыть в Обрезать"), Some(w), 38.0).clicked()
+            {
+                *act = Some(Act::Cut(index));
+            }
             if ui::tone(ui, t("В папке"), Some(w), 38.0).clicked() {
                 *act = Some(Act::Reveal(index));
             }
@@ -568,6 +691,7 @@ impl History {
             None if e.path.is_empty() => {}
             None => self.placeholder(ui, area, &e),
         }
+        self.video_marks(ui, area, &e);
         if r.double_clicked() {
             *act = Some(Act::Big(index));
         }
@@ -590,7 +714,7 @@ impl History {
         let rows = if e.path.is_empty() {
             1.0
         } else if Self::is_recording(&e) {
-            2.0
+            if self.is_studio(&e) { 3.0 } else { 2.0 }
         } else {
             3.0
         };

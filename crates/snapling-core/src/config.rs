@@ -194,6 +194,8 @@ exe = ""
 # Устройства звука: id из настроек. Пусто — по умолчанию в Windows. Звук отдельной программы от выбора не зависит.
 output = ""
 input = ""
+# Микрофон в один канал: одинаково в обоих ушах.
+mic_mono = false
 
 [webcam]
 # Камера для [record] webcam: ссылка устройства, выбирается в настройках. Пусто — первая найденная.
@@ -509,6 +511,7 @@ impl Corner {
 pub struct AudioCfg {
     pub output: String,
     pub input: String,
+    pub mic_mono: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]

@@ -298,28 +298,73 @@ pub fn thumb_cache_file(dir: &Path, path: &Path) -> Option<std::path::PathBuf> {
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_nanos();
+    let mut p = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut p);
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (path, t, m.len()).hash(&mut h);
-    Some(dir.join(format!("{:016x}.png", h.finish())))
+    (t, m.len()).hash(&mut h);
+    Some(dir.join(format!("{:016x}-{:016x}.png", p.finish(), h.finish())))
+}
+
+/// Writes a preview into the cache and drops the older ones of the same source.
+pub fn thumb_save(file: &Path, px: &[u8], w: u32, h: u32) {
+    let Some(img) = image::RgbaImage::from_raw(w, h, px.to_vec()) else {
+        return;
+    };
+    let Some(dir) = file.parent() else { return };
+    let _ = std::fs::create_dir_all(dir);
+    if let Some(prefix) = file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.split('-').next())
+        && let Ok(rd) = std::fs::read_dir(dir)
+    {
+        for old in rd.flatten() {
+            let n = old.file_name();
+            if n.to_string_lossy().starts_with(&format!("{prefix}-")) {
+                let _ = std::fs::remove_file(old.path());
+            }
+        }
+    }
+    let _ = img.save(file);
+}
+
+/// A preview from the cache folder.
+pub fn thumb_read(file: &Path) -> Option<(Vec<u8>, u32, u32)> {
+    let img = image::open(file).ok()?.into_rgba8();
+    let (w, h) = img.dimensions();
+    Some((img.into_raw(), w, h))
+}
+
+/// Removes previews of the old naming that are older than 30 days.
+pub fn thumbs_sweep(dir: &Path) {
+    let limit = std::time::Duration::from_secs(30 * 86400);
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for f in rd.flatten() {
+        let old = f
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > limit);
+        if old && !f.file_name().to_string_lossy().contains('-') {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
 }
 
 /// `thumbnail` that reads and fills the cache folder; the full file is decoded only on a miss.
 pub fn thumbnail_cached(dir: &Path, path: &Path, max: u32) -> Result<(Vec<u8>, u32, u32), String> {
     let file = thumb_cache_file(dir, path);
-    if let Some(img) = file.as_deref().and_then(|f| image::open(f).ok()) {
-        let img = img.into_rgba8();
-        let (w, h) = img.dimensions();
-        return Ok((img.into_raw(), w, h));
+    if let Some(hit) = file.as_deref().and_then(thumb_read) {
+        return Ok(hit);
     }
     let (px, w, h) = thumbnail(path, max)?;
-    let Some(img) = image::RgbaImage::from_raw(w, h, px) else {
-        return Err(path.display().to_string());
-    };
     if let Some(f) = file {
-        let _ = std::fs::create_dir_all(dir);
-        let _ = img.save(f);
+        thumb_save(&f, &px, w, h);
     }
-    Ok((img.into_raw(), w, h))
+    Ok((px, w, h))
 }
 
 /// The freeform selection left fully transparent pixels.

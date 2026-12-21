@@ -9,6 +9,7 @@ pub enum MenuIcon {
     Delay,
     Window,
     Record,
+    RecordScreen,
     RecordOpts,
     CancelRecord,
     Scroll,
@@ -53,7 +54,7 @@ pub const MENU_SHADOW: f32 = 32.0;
 pub(crate) fn menu_icon(i: MenuIcon) -> &'static [&'static str] {
     match i {
         MenuIcon::Region => &SELECT,
-        MenuIcon::Screen => &[
+        MenuIcon::Screen | MenuIcon::RecordScreen => &[
             "M 5 4 H 19 Q 21 4 21 6 V 15 Q 21 17 19 17 H 5 Q 3 17 3 15 V 6 Q 3 4 5 4 Z",
             "M 8 21 H 16",
             "M 12 17 V 21",

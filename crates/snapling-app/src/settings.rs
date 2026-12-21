@@ -1884,6 +1884,15 @@ impl Settings {
                     "input",
                 );
                 device_row(ui, store, names, ins, &mut audio.input);
+                divider(ui);
+                Self::flag(
+                    ui,
+                    store,
+                    t("Моно-микрофон"),
+                    t("Микрофон пишется в один канал и звучит одинаково в обоих ушах"),
+                    &mut audio.mic_mono,
+                    ("audio", "mic_mono"),
+                );
             });
         }
         #[cfg(windows)]

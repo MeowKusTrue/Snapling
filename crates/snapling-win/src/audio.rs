@@ -87,6 +87,20 @@ pub fn set_devices(output: &str, input: &str) {
     }
 }
 
+static MIC_MONO: AtomicBool = AtomicBool::new(false);
+
+pub fn set_mic_mono(on: bool) {
+    MIC_MONO.store(on, Ordering::Relaxed);
+}
+
+fn downmix(s: &mut [f32]) {
+    for [l, r] in s.as_chunks_mut::<2>().0 {
+        let m = (*l + *r) / 2.0;
+        *l = m;
+        *r = m;
+    }
+}
+
 /// Active endpoints as (name, id).
 pub fn audio_devices(output: bool) -> Vec<(String, String)> {
     unsafe { list_devices(output) }.unwrap_or_default()
@@ -760,7 +774,13 @@ fn pump(device: &Device, kind: &Kind, queue: &Queue, stop: &AtomicBool) -> bool 
                     q.extend(std::iter::repeat_n(0.0, len));
                 } else {
                     let s = unsafe { std::slice::from_raw_parts(data as *const f32, len) };
-                    q.extend(s);
+                    if matches!(kind, Kind::Mic) && MIC_MONO.load(Ordering::Relaxed) {
+                        let mut m = s.to_vec();
+                        downmix(&mut m);
+                        q.extend(m);
+                    } else {
+                        q.extend(s);
+                    }
                 }
                 let over = q.len().saturating_sub(BACKLOG);
                 q.drain(..over);
@@ -799,6 +819,13 @@ mod tests {
         assert_eq!(roots(&nested, "a.exe"), vec![1]);
         let cycle = [p(1, 2, "a.exe"), p(2, 1, "b.exe")];
         assert!(roots(&cycle, "a.exe").is_empty() || roots(&cycle, "a.exe") == vec![1]);
+    }
+
+    #[test]
+    fn mono_downmix() {
+        let mut s = [1.0, 0.0, -0.5, 0.5, 0.25, 0.5];
+        downmix(&mut s);
+        assert_eq!(s, [0.5, 0.5, 0.0, 0.0, 0.375, 0.375]);
     }
 
     #[test]

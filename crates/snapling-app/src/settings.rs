@@ -1807,14 +1807,17 @@ impl Settings {
                     );
                 }
                 divider(ui);
-                Self::flag(
-                    ui,
-                    store,
-                    t("Курсор мыши в видео"),
-                    "",
-                    &mut rec.cursor,
-                    ("record", "cursor"),
-                );
+                let studio = rec.studio;
+                ui.add_enabled_ui(!studio, |ui| {
+                    Self::flag(
+                        ui,
+                        store,
+                        t("Курсор мыши в видео"),
+                        "",
+                        &mut rec.cursor,
+                        ("record", "cursor"),
+                    );
+                });
                 divider(ui);
                 Self::flag(
                     ui,
@@ -1994,71 +1997,77 @@ impl Settings {
                         store,
                         t("Студийная запись: курсор и зум потом в редакторе"),
                         t(
-                            "Без курсора в кадре; курсор, зум и фон делаются в окне «Обрезать». Автозум, кольца, веб-камера и клавиши при записи выключаются.",
+                            "Файл пишется без курсора. Курсор, зум и фон добавляются при сохранении в окне «Обрезать», оно откроется после записи.",
                         ),
                         &mut rec.studio,
                         ("record", "studio"),
                     );
                     divider(ui);
                 }
-                Self::flag(
-                    ui,
-                    store,
-                    t("Подсветка кликов"),
-                    t("Кольцо вокруг курсора при нажатии кнопки мыши."),
-                    &mut rec.clicks,
-                    ("record", "clicks"),
-                );
-                divider(ui);
-                let hint = if rec.keys == KeysMode::All {
-                    t("Видно всё, что печатаете, включая пароли.")
-                } else {
-                    t("Нажатые клавиши внизу кадра.")
-                };
-                row(ui, t("Клавиши на записи"), hint, |ui| {
-                    let all = [KeysMode::Off, KeysMode::Shortcuts, KeysMode::All];
-                    let now = all.iter().position(|k| *k == rec.keys).unwrap_or(0);
-                    let items = [t("Выкл"), t("Сочетания"), t("Все")];
-                    if let Some(i) = segmented(ui, &items, now, 30.0) {
-                        rec.keys = all[i];
-                        store.set("record", "keys", all[i].key());
-                    }
-                });
-                divider(ui);
-                Self::flag(
-                    ui,
-                    store,
-                    t("Авто-зум к кликам"),
-                    t("Кадр плавно приближается к клику и следует за курсором."),
-                    &mut rec.zoom,
-                    ("record", "zoom"),
-                );
-                if rec.zoom {
+                let studio = rec.studio;
+                ui.add_enabled_ui(!studio, |ui| {
+                    Self::flag(
+                        ui,
+                        store,
+                        t("Подсветка кликов"),
+                        t("Кольцо вокруг курсора при нажатии кнопки мыши."),
+                        &mut rec.clicks,
+                        ("record", "clicks"),
+                    );
                     divider(ui);
-                    row(ui, t("Увеличение"), "", |ui| {
-                        let r = ui.add(
-                            egui::Slider::new(&mut rec.zoom_level, 1.25..=4.0)
-                                .step_by(0.25)
-                                .suffix("×"),
-                        );
-                        if r.drag_stopped() || (r.changed() && !r.dragged()) {
-                            store.set("record", "zoom_level", f64::from(rec.zoom_level));
+                    let hint = if rec.keys == KeysMode::All {
+                        t("Видно всё, что печатаете, включая пароли.")
+                    } else {
+                        t("Нажатые клавиши внизу кадра.")
+                    };
+                    row(ui, t("Клавиши на записи"), hint, |ui| {
+                        let all = [KeysMode::Off, KeysMode::Shortcuts, KeysMode::All];
+                        let now = all.iter().position(|k| *k == rec.keys).unwrap_or(0);
+                        let items = [t("Выкл"), t("Сочетания"), t("Все")];
+                        if let Some(i) = segmented(ui, &items, now, 30.0) {
+                            rec.keys = all[i];
+                            store.set("record", "keys", all[i].key());
                         }
                     });
-                }
+                    divider(ui);
+                    Self::flag(
+                        ui,
+                        store,
+                        t("Авто-зум к кликам"),
+                        t("Кадр плавно приближается к клику и следует за курсором."),
+                        &mut rec.zoom,
+                        ("record", "zoom"),
+                    );
+                    if rec.zoom {
+                        divider(ui);
+                        row(ui, t("Увеличение"), "", |ui| {
+                            let r = ui.add(
+                                egui::Slider::new(&mut rec.zoom_level, 1.25..=4.0)
+                                    .step_by(0.25)
+                                    .suffix("×"),
+                            );
+                            if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                                store.set("record", "zoom_level", f64::from(rec.zoom_level));
+                            }
+                        });
+                    }
+                });
             });
         }
         if tab == Tab::Audio && cfg!(windows) && rec.format == RecordFormat::Mp4 {
             caption(ui, t("Веб-камера"));
             card(ui, |ui| {
-                Self::flag(
-                    ui,
-                    store,
-                    t("Веб-камера"),
-                    t("Картинка с камеры в углу кадра. Камера включается только на время записи."),
-                    &mut rec.webcam,
-                    ("record", "webcam"),
-                );
+                let studio = rec.studio;
+                ui.add_enabled_ui(!studio, |ui| {
+                    Self::flag(
+                        ui,
+                        store,
+                        t("Веб-камера"),
+                        t("Картинка с камеры в углу кадра. Камера включается только на время записи."),
+                        &mut rec.webcam,
+                        ("record", "webcam"),
+                    );
+                });
                 divider(ui);
                 Self::flag(
                     ui,

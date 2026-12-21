@@ -367,6 +367,9 @@ impl Mp4 {
         active: Duration,
         lag: Duration,
     ) -> Result<(), String> {
+        if self.sound.is_none() {
+            return Ok(());
+        }
         let want = (active.saturating_sub(lag).as_secs_f64() * f64::from(audio::RATE)) as u64;
         let frames = want.saturating_sub(self.heard) as usize;
         let n = frames * audio::CHANNELS as usize;
@@ -437,6 +440,19 @@ pub(crate) struct Flags {
     done: AtomicBool,
 }
 
+static FIRST_FRAME: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+pub(crate) fn mark_first_frame() {
+    if let Ok(mut f) = FIRST_FRAME.lock() {
+        f.get_or_insert_with(Instant::now);
+    }
+}
+
+/// When the first frame of the running recording was written, once.
+pub fn take_first_frame() -> Option<Instant> {
+    FIRST_FRAME.lock().ok()?.take()
+}
+
 pub struct Recording {
     flags: Arc<Flags>,
     /// Stopped to throw the file away.
@@ -451,11 +467,13 @@ impl Recording {
     pub fn start(area: Rect, rec: Record, path: PathBuf, notify: u32) -> Self {
         let flags = Arc::new(Flags::default());
         let shared = flags.clone();
+        let _ = take_first_frame();
         let thread = std::thread::spawn(move || {
             let file = path.clone();
             let res = record(area, rec, path, &shared);
             if res.is_err() {
                 let _ = std::fs::remove_file(snapling_core::studio::sidecar(&file));
+                let _ = std::fs::remove_file(file.with_extension("webcam.mp4"));
                 let _ = std::fs::remove_file(file);
             }
             shared.done.store(true, Ordering::Release);
@@ -545,7 +563,7 @@ fn record(area: Rect, rec: Record, path: PathBuf, flags: &Flags) -> Result<Finis
                     sound_errors.push("webcam: not recorded on the legacy path".into());
                 }
                 if rec.studio {
-                    sound_errors.push("studio: not available on the legacy path".into());
+                    sound_errors.push(t("Студийная запись недоступна, курсор вшит в видео").into());
                 }
                 fallback = e;
             }

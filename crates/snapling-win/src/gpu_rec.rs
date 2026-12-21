@@ -231,11 +231,9 @@ impl Gpu {
             .map_err(err("CreateCaptureSession"))?;
         let _ = session.SetIsBorderRequired(false);
         let _ = session.SetIsCursorCaptureEnabled(cursor);
-        if fps > 60 {
-            let _ = session.SetMinUpdateInterval(TimeSpan {
-                Duration: 10_000_000 / i64::from(fps),
-            });
-        }
+        let _ = session.SetMinUpdateInterval(TimeSpan {
+            Duration: 9_000_000 / i64::from(fps.max(1)),
+        });
 
         let video = device
             .cast::<ID3D11VideoDevice>()
@@ -788,6 +786,9 @@ pub(crate) fn record(
                     fault = true;
                     break;
                 }
+                if stats.written == 0 && matches!(dest, Dest::File(_)) {
+                    crate::record::mark_first_frame();
+                }
                 stats.written += 1;
                 stats.duplicated += u64::from(!fresh);
                 spent += started.elapsed();
@@ -828,7 +829,9 @@ pub(crate) fn record(
     }
     let studio_note = log.and_then(|l| {
         let Dest::File(video) = dest else { return None };
-        l.finish(video, w, h).err().map(|e| format!("studio: {e}"))
+        l.finish(video, w, h)
+            .err()
+            .map(|e| format!("{}: {e}", t("Курсор не записан")))
     });
     if let Some((_, f)) = side
         && let Err(e) = f.finish()

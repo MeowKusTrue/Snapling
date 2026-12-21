@@ -66,12 +66,14 @@ struct State {
     saved: Option<Instant>,
     /// Cursor and window corner when the button went down, and whether it moved since.
     drag: Option<(POINT, POINT, bool)>,
+    drawn: Option<(u64, bool, Option<BadgeSpot>, u32, RECT, String)>,
 }
 
 thread_local! {
     static HWND_BADGE: Cell<HWND> = Cell::new(HWND::default());
     static STATE: RefCell<State> = RefCell::new(State::default());
     static ASKED: Cell<Option<BadgeAsk>> = const { Cell::new(None) };
+    static GAME_HIDDEN: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn init() -> Result<(), String> {
@@ -248,6 +250,11 @@ fn render() {
         let (short, long) = since(have);
         let span = format!("{} · {}", tf("с {время}", &[("время", &long)]), clock(have));
         let saved = st.saved.is_some();
+        let key = (have, saved, st.over, st.open.to_bits(), r, long.clone());
+        if st.drawn.as_ref() == Some(&key) {
+            return;
+        }
+        st.drawn = Some(key);
         let badge = Badge {
             since: &short,
             span: &span,
@@ -307,6 +314,7 @@ pub fn show(seconds: u32, keys: &str, pos: Option<[i32; 2]>, size: u32) {
         };
     });
     render();
+    GAME_HIDDEN.set(false);
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetTimer(Some(hwnd), TICK_TIMER, 500, None);
@@ -328,8 +336,10 @@ pub fn hide() {
 /// The replay was saved: a tick on the badge for a moment.
 pub fn saved() {
     STATE.with_borrow_mut(|st| st.saved = Some(Instant::now()));
-    if !HWND_BADGE.get().is_invalid() {
+    let hwnd = HWND_BADGE.get();
+    if !hwnd.is_invalid() {
         render();
+        unsafe { SetTimer(Some(hwnd), TICK_TIMER, 500, None) };
     }
 }
 
@@ -449,9 +459,28 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             render();
         }
         WM_TIMER => {
+            let game = crate::game_in_front();
+            if game != GAME_HIDDEN.replace(game) {
+                unsafe {
+                    let _ = ShowWindow(hwnd, if game { SW_HIDE } else { SW_SHOWNOACTIVATE });
+                }
+            }
+            if game {
+                return LRESULT(0);
+            }
             fold_if_away(hwnd);
             animate(hwnd);
             render();
+            let idle = STATE.with_borrow(|st| {
+                st.anim.is_none()
+                    && st.saved.is_none()
+                    && st
+                        .begin
+                        .is_some_and(|b| b.elapsed().as_secs() >= u64::from(st.seconds))
+            });
+            if idle {
+                unsafe { SetTimer(Some(hwnd), TICK_TIMER, 2000, None) };
+            }
         }
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }

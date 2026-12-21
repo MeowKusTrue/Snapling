@@ -14,6 +14,18 @@ use std::collections::{HashMap, HashSet};
 use std::f32::consts::FRAC_PI_2;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+
+type Cancel = Arc<Mutex<HashSet<String>>>;
+
+fn thumbs_dir() -> PathBuf {
+    let env = if cfg!(windows) {
+        "LOCALAPPDATA"
+    } else {
+        "CACHE"
+    };
+    crate::app_dir(env).join("thumbs")
+}
 
 pub struct Hooks {
     pub file: PathBuf,
@@ -46,13 +58,32 @@ const MAX_PICTURES: usize = 400;
 
 type Picture = (String, Option<ColorImage>);
 
-/// Decodes pictures one by one, in the order they were asked for. `side` limits the longer
-/// side of a preview; `None` keeps the shot as it is, for the big view.
-fn pictures(rx: Receiver<String>, tx: Sender<Picture>, side: Option<u32>, ctx: egui::Context) {
-    for path in rx {
+/// Decodes pictures one by one, the latest request first; requests in `cancel` are dropped.
+/// `side` limits the longer side of a preview; `None` keeps the shot as it is, for the big view.
+fn pictures(
+    rx: Receiver<String>,
+    tx: Sender<Picture>,
+    side: Option<u32>,
+    ctx: egui::Context,
+    cancel: Cancel,
+) {
+    let dir = thumbs_dir();
+    let mut stack: Vec<String> = Vec::new();
+    loop {
+        if stack.is_empty() {
+            match rx.recv() {
+                Ok(p) => stack.push(p),
+                Err(_) => return,
+            }
+        }
+        stack.extend(rx.try_iter());
+        let Some(path) = stack.pop() else { continue };
+        if cancel.lock().is_ok_and(|mut c| c.remove(&path)) {
+            continue;
+        }
         let path_ref = Path::new(&path);
         let px = match side {
-            Some(side) => storage::thumbnail(path_ref, side),
+            Some(side) => storage::thumbnail_cached(&dir, path_ref, side),
             None => storage::load_bgra(path_ref).map(|(mut px, w, h)| {
                 for p in px.as_chunks_mut::<4>().0 {
                     p.swap(0, 2);
@@ -97,6 +128,9 @@ pub struct History {
     broken: HashSet<String>,
     ask: Sender<String>,
     got: Receiver<Picture>,
+    cancel: Cancel,
+    pending: HashSet<String>,
+    seen: HashSet<String>,
     /// Index into `entries`.
     selected: Option<usize>,
     /// The big view is open.
@@ -129,10 +163,12 @@ impl History {
         let (ask, wrx) = channel();
         let (wtx, got) = channel();
         let worker = ctx.clone();
-        std::thread::spawn(move || pictures(wrx, wtx, Some(THUMB_SIDE), worker));
+        let cancel = Cancel::default();
+        let worker_cancel = cancel.clone();
+        std::thread::spawn(move || pictures(wrx, wtx, Some(THUMB_SIDE), worker, worker_cancel));
         let (ask_full, wrx) = channel();
         let (wtx, got_full) = channel();
-        std::thread::spawn(move || pictures(wrx, wtx, None, ctx));
+        std::thread::spawn(move || pictures(wrx, wtx, None, ctx, Cancel::default()));
         let mut entries = history::load(&hooks.file);
         entries.reverse();
         Self {
@@ -146,6 +182,9 @@ impl History {
             broken: HashSet::new(),
             ask,
             got,
+            cancel,
+            pending: HashSet::new(),
+            seen: HashSet::new(),
             selected: None,
             // `SNAP_BIG=1` opens the big view in debug builds, for `ui::preview`.
             big: cfg!(debug_assertions) && std::env::var_os("SNAP_BIG").is_some(),
@@ -178,7 +217,12 @@ impl History {
         if path.is_empty() {
             return None;
         }
+        self.seen.insert(path.to_string());
         if !self.tex.contains_key(path) {
+            if let Ok(mut c) = self.cancel.lock() {
+                c.remove(path);
+            }
+            self.pending.insert(path.to_string());
             self.tex.insert(path.to_string(), None);
             let _ = self.ask.send(path.to_string());
         }
@@ -195,9 +239,21 @@ impl History {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        let stale: Vec<String> = self.pending.difference(&self.seen).cloned().collect();
+        if !stale.is_empty() {
+            for p in &stale {
+                self.pending.remove(p);
+                self.tex.remove(p);
+            }
+            if let Ok(mut c) = self.cancel.lock() {
+                c.extend(stale);
+            }
+        }
         while let Ok((path, img)) = self.got.try_recv() {
+            self.pending.remove(&path);
             if self.tex.len() >= MAX_PICTURES {
-                self.tex.clear();
+                let seen = &self.seen;
+                self.tex.retain(|k, v| v.is_none() || seen.contains(k));
             }
             if img.is_none() {
                 self.broken.insert(path.clone());
@@ -205,6 +261,7 @@ impl History {
             let tex = img.map(|i| ctx.load_texture(&path, i, TextureOptions::LINEAR));
             self.tex.insert(path, tex);
         }
+        self.seen.clear();
         while let Ok((path, img)) = self.got_full.try_recv() {
             if let Some(f) = self.full.as_mut().filter(|f| f.0 == path) {
                 if img.is_none() {
@@ -280,6 +337,11 @@ impl History {
                 Ok(t("Распознаю…").to_string())
             }
             Act::Remove(i) => history::remove(&self.hooks.file, &self.entries[i]).map(|()| {
+                if let Some(f) =
+                    storage::thumb_cache_file(&thumbs_dir(), Path::new(&self.entries[i].path))
+                {
+                    let _ = std::fs::remove_file(f);
+                }
                 self.entries.remove(i);
                 self.big = false;
                 t("Убрано из галереи, файл на месте").to_string()

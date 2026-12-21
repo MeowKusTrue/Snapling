@@ -65,6 +65,17 @@ pub fn start(seconds: u32, id: i32) -> bool {
     true
 }
 
+pub fn cancel() {
+    let hwnd = HWND_COUNT.get();
+    LEFT.set(0);
+    if !hwnd.is_invalid() {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), 1);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
 thread_local! {
     static HWND_PILL: Cell<HWND> = Cell::new(HWND::default());
     static PILL: Cell<Option<(u8, u8, i32, f32)>> = const { Cell::new(None) };

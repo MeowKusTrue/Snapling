@@ -697,6 +697,15 @@ pub fn ui_language() -> &'static str {
 
 /// Taskbar and tray use the light theme.
 pub fn taskbar_is_light() -> bool {
+    match TASKBAR_LIGHT.load(Ordering::Relaxed) {
+        0 => refresh_taskbar_light(),
+        v => v == 2,
+    }
+}
+
+static TASKBAR_LIGHT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn refresh_taskbar_light() -> bool {
     use windows::Win32::System::Registry::RRF_RT_REG_DWORD;
     let mut value = 0u32;
     let mut size = 4u32;
@@ -711,7 +720,9 @@ pub fn taskbar_is_light() -> bool {
             Some(&mut size),
         )
     };
-    res.is_ok() && value == 1
+    let light = res.is_ok() && value == 1;
+    TASKBAR_LIGHT.store(if light { 2 } else { 1 }, Ordering::Relaxed);
+    light
 }
 
 /// Native «Сохранить как»; the file type comes from the extension the user picks.
@@ -809,6 +820,7 @@ static MOUSE_BINDS: Mutex<Vec<(i32, u8, u32)>> = Mutex::new(Vec::new());
 /// Thread that gets `WM_HOTKEY` for a bound side button: the one that registered it (the tray).
 static MOUSE_TARGET: AtomicU32 = AtomicU32::new(0);
 static MOUSE_HOOKED: AtomicBool = AtomicBool::new(false);
+static MOUSE_HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
 
 /// A bound side button posts `WM_HOTKEY` to the tray thread and is kept from other programs;
 /// unbound ones pass.
@@ -853,11 +865,16 @@ fn register_mouse(id: i32, hk: &Hotkey) -> Result<(), String> {
     if !MOUSE_HOOKED.swap(true, Ordering::Relaxed) {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || unsafe {
-            use windows::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG};
+            use windows::Win32::System::Threading::GetCurrentThreadId;
+            use windows::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, UnhookWindowsHookEx};
             let hooked = SetWindowsHookExW(WH_MOUSE_LL, Some(bound_mouse_proc), None, 0);
+            MOUSE_HOOK_THREAD.store(GetCurrentThreadId(), Ordering::Relaxed);
             let _ = tx.send(hooked.as_ref().map(|_| ()).map_err(ToString::to_string));
             let mut msg = MSG::default();
             while hooked.is_ok() && GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+            if let Ok(h) = hooked {
+                let _ = UnhookWindowsHookEx(h);
+            }
         });
         if let Ok(Err(e)) = rx.recv() {
             MOUSE_HOOKED.store(false, Ordering::Relaxed);
@@ -902,6 +919,11 @@ pub fn register_hotkey(id: i32, hk: &Hotkey) -> Result<(), String> {
 pub fn unregister_hotkey(id: i32) {
     if let Ok(mut binds) = MOUSE_BINDS.lock() {
         binds.retain(|b| b.0 != id);
+        if binds.is_empty() && MOUSE_HOOKED.swap(false, Ordering::Relaxed) {
+            use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+            let thread = MOUSE_HOOK_THREAD.load(Ordering::Relaxed);
+            let _ = unsafe { PostThreadMessageW(thread, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        }
     }
     let _ = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey(None, id) };
 }

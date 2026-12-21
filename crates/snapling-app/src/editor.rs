@@ -285,6 +285,7 @@ struct Editor {
     /// Styled result shown while styling, and the doc it was made from.
     styled: Option<(TextureHandle, annotate::Doc, [usize; 2])>,
     dirty: bool,
+    composed_at: std::time::Instant,
     tool: Tool,
     color: [u8; 3],
     /// Last colour taken from the picker or the eyedropper.
@@ -362,6 +363,7 @@ impl Editor {
             styling: cfg!(debug_assertions) && std::env::var_os("SNAP_STYLE").is_some(),
             styled: None,
             dirty: true,
+            composed_at: std::time::Instant::now(),
             tool: Tool::Arrow,
             color: COLORS[0],
             custom: None,
@@ -1695,7 +1697,12 @@ impl Editor {
     fn canvas(&mut self, ui: &mut egui::Ui) -> f32 {
         let (w, h) = self.size_px();
         let (iw, ih) = (w as f32, h as f32);
-        if self.dirty || self.tex.is_none() {
+        let dragging = self.moving.is_some() || self.resizing;
+        let wait = std::time::Duration::from_millis(33).saturating_sub(self.composed_at.elapsed());
+        if self.dirty && dragging && !wait.is_zero() && self.tex.is_some() {
+            ui.ctx().request_repaint_after(wait);
+        } else if self.dirty || self.tex.is_none() {
+            self.composed_at = std::time::Instant::now();
             let pm = annotate::compose(&self.base, &self.history.doc);
             let img = texture_image(
                 ui.ctx(),

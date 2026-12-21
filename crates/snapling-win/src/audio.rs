@@ -767,7 +767,7 @@ fn pump(device: &Device, kind: &Kind, queue: &Queue, stop: &AtomicBool) -> bool 
             }
             let _ = unsafe { capture.ReleaseBuffer(frames) };
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(20));
     }
     true
 }

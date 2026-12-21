@@ -224,7 +224,14 @@ type ReplayKey = (
     String,
     Scale,
     u32,
-    (u32, u32, snapling_core::config::Encoder, String, String),
+    (
+        u32,
+        u32,
+        snapling_core::config::Encoder,
+        String,
+        String,
+        bool,
+    ),
     ReplayCfg,
     bool,
 );
@@ -1594,6 +1601,7 @@ fn restart_replay(cfg: &Config) {
             r.encoder,
             cfg.audio.output.clone(),
             cfg.audio.input.clone(),
+            r.hdr_tonemap,
         ),
         ReplayCfg {
             badge: false,
@@ -1952,15 +1960,25 @@ fn poll_replay() {
     }
 }
 
-fn recording_busy() -> bool {
+fn waiting_fresh() -> bool {
     let limit = std::time::Duration::from_secs(u64::from(RECORD.get().countdown) + 5);
+    WAITING.with(|w| {
+        w.borrow()
+            .as_ref()
+            .is_some_and(|(_, _, at)| at.elapsed() < limit)
+    })
+}
+
+fn waiting_active() -> bool {
+    let fresh = waiting_fresh();
+    WAITING.with(|w| w.borrow_mut().take());
+    fresh
+}
+
+fn recording_busy() -> bool {
     LONG_RUNNING.load(std::sync::atomic::Ordering::Relaxed)
         || RECORDING.with(|r| r.borrow().is_some())
-        || WAITING.with(|w| {
-            w.borrow()
-                .as_ref()
-                .is_some_and(|(_, _, at)| at.elapsed() < limit)
-        })
+        || waiting_fresh()
 }
 
 fn begin_recording(area: Rect, app: String) {
@@ -2020,6 +2038,7 @@ fn finish_jobs() {
             Ok(done) if discard => {
                 info!("recording cancelled");
                 let _ = std::fs::remove_file(snapling_core::studio::sidecar(&done.path));
+                let _ = std::fs::remove_file(done.path.with_extension("webcam.mp4"));
                 let _ = std::fs::remove_file(&done.path);
                 play(Sound::Error);
             }
@@ -2054,22 +2073,30 @@ fn finish_jobs() {
                 if let Err(e) = history::append(&history_file(), &entry) {
                     warn!("history: {e}");
                 }
-                let copied = COPY_ON_CAPTURE.get()
-                    && snapling_win::copy_file(&done.path)
-                        .inspect_err(|e| error!("clipboard: {e}"))
-                        .is_ok();
-                play(Sound::Copy);
-                let note = done.sound_errors.join("; ");
-                if TOAST.get() || !note.is_empty() {
-                    let saved = Saved::new(std::sync::Mutex::new(Some(done.path.clone())));
-                    notify(
-                        &done.last,
-                        &app,
-                        copied,
-                        Some(saved),
-                        &note,
-                        is_mp4(&done.path).then_some(done.seconds),
-                    );
+                if snapling_core::studio::sidecar(&done.path).is_file() {
+                    play(Sound::Copy);
+                    if !done.sound_errors.is_empty() {
+                        notify_message(t("Запись"), &done.sound_errors.join("; "), true);
+                    }
+                    cut_video(Some(done.path.clone()));
+                } else {
+                    let copied = COPY_ON_CAPTURE.get()
+                        && snapling_win::copy_file(&done.path)
+                            .inspect_err(|e| error!("clipboard: {e}"))
+                            .is_ok();
+                    play(Sound::Copy);
+                    let note = done.sound_errors.join("; ");
+                    if TOAST.get() || !note.is_empty() {
+                        let saved = Saved::new(std::sync::Mutex::new(Some(done.path.clone())));
+                        notify(
+                            &done.last,
+                            &app,
+                            copied,
+                            Some(saved),
+                            &note,
+                            is_mp4(&done.path).then_some(done.seconds),
+                        );
+                    }
                 }
             }
             Err(_) if discard => {
@@ -2100,6 +2127,9 @@ fn run_action(a: Action) {
     info!("action {a:?}");
     match a {
         Action::Record => {
+            if waiting_active() {
+                return snapling_win::countdown::cancel();
+            }
             let running =
                 RECORDING.with(|r| r.borrow().as_ref().map(|(run, _)| run.stop()).is_some());
             if !running {
@@ -2107,6 +2137,9 @@ fn run_action(a: Action) {
             }
         }
         Action::RecordScreen => {
+            if waiting_active() {
+                return snapling_win::countdown::cancel();
+            }
             let running =
                 RECORDING.with(|r| r.borrow().as_ref().map(|(run, _)| run.stop()).is_some());
             if !running {
@@ -2354,7 +2387,9 @@ const UPDATE_EVERY: std::time::Duration = std::time::Duration::from_secs(6 * 360
 /// A version the user said no to is not offered again until the tray restarts.
 static DECLINED: Mutex<String> = Mutex::new(String::new());
 
-fn offer_update() {
+static PENDING_UPDATE: Mutex<Option<snapling_translate::Release>> = Mutex::new(None);
+
+fn find_update() {
     let proxy = proxies();
     let release = match snapling_translate::latest_release_with_proxy(&proxy) {
         Ok(Some(release)) => release,
@@ -2367,6 +2402,24 @@ fn offer_update() {
     if !snapling_translate::is_newer(&release.tag, snapling_core::VERSION) {
         return;
     }
+    *PENDING_UPDATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(release);
+}
+
+fn offer_update() {
+    if is_recording() || snapling_win::fullscreen_game() {
+        return;
+    }
+    let Some(release) = PENDING_UPDATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    else {
+        return;
+    };
+    std::thread::spawn(move || ask_update(release));
+}
+
+fn ask_update(release: snapling_translate::Release) {
     let mut declined = DECLINED.lock().unwrap_or_else(|e| e.into_inner());
     if *declined == release.tag {
         return;
@@ -2547,18 +2600,14 @@ pub fn run() {
     }
 
     snapling_win::watch_show();
-    if cfg.ui.check_updates {
-        std::thread::spawn(|| {
-            loop {
-                if Config::load_or_create(&crate::ui::config_path())
-                    .is_ok_and(|c| c.ui.check_updates)
-                {
-                    offer_update();
-                }
-                std::thread::sleep(UPDATE_EVERY);
+    std::thread::spawn(|| {
+        loop {
+            if Config::load_or_create(&crate::ui::config_path()).is_ok_and(|c| c.ui.check_updates) {
+                find_update();
             }
-        });
-    }
+            std::thread::sleep(UPDATE_EVERY);
+        }
+    });
     let mut menu_open = false;
     let mut ticks = 0u32;
     let mut msg = MSG::default();
@@ -2587,10 +2636,22 @@ pub fn run() {
             // Live reload: a saved config.toml applies without restart.
             WM_TIMER if msg.hwnd.is_invalid() => {
                 ticks += 1;
+                offer_update();
+                if is_recording()
+                    && let Some(at) = snapling_win::record::take_first_frame()
+                {
+                    snapling_win::rec_ui::began(at);
+                    MARKS_REC.with_borrow_mut(|m| m.began = Some(at));
+                }
                 if ticks.is_multiple_of(5) {
                     poll_game(&cfg);
+                    snapling_win::refresh_taskbar_light();
                 }
-                let now = modified(&cfg_path);
+                let now = if ticks.is_multiple_of(3) {
+                    modified(&cfg_path)
+                } else {
+                    cfg_mtime
+                };
                 if now != cfg_mtime {
                     cfg_mtime = now;
                     match Config::load_or_create(&cfg_path) {

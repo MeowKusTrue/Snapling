@@ -1230,6 +1230,38 @@ impl Config {
         section: &str,
         pairs: &[(&str, toml::Value)],
     ) -> Result<(), String> {
+        let lock = path.with_extension("toml.lock");
+        let stale = |l: &Path| {
+            std::fs::metadata(l)
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() > 10))
+        };
+        let mut tries = 0;
+        while std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock)
+            .is_err()
+        {
+            tries += 1;
+            if stale(&lock) {
+                let _ = std::fs::remove_file(&lock);
+            } else if tries > 40 {
+                return Err(format!("{}: config busy", path.display()));
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        let res = Self::update_locked(path, section, pairs);
+        let _ = std::fs::remove_file(&lock);
+        res
+    }
+
+    fn update_locked(
+        path: &Path,
+        section: &str,
+        pairs: &[(&str, toml::Value)],
+    ) -> Result<(), String> {
         let mut text =
             std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         for (key, value) in pairs {

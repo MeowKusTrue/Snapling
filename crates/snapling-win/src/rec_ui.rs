@@ -99,6 +99,12 @@ pub fn set_paused(on: bool) {
     render_pill();
 }
 
+pub fn began(at: Instant) {
+    if PAUSED.get().is_none() {
+        BEGIN.set(Some(at));
+    }
+}
+
 /// Marks `area` (desktop pixels). `scrolling`: a long shot, nothing to click.
 pub fn show(area: Rect, scrolling: bool) {
     let (frame, pill) = (FRAME.get(), PILL.get());
@@ -121,7 +127,9 @@ pub fn show(area: Rect, scrolling: bool) {
     BEGIN.set(Some(Instant::now()));
     PAUSED.set(None);
     let (pw, ph) = ((PILL_SIZE.0 * s) as i32, (PILL_SIZE.1 * s) as i32);
-    let px = (area.left + (area.width - pw) / 2).max(work.left);
+    let px = (area.left + (area.width - pw) / 2)
+        .min(work.right - pw)
+        .max(work.left);
     let above = area.top - ph - EDGE * 3;
     let py = if above >= work.top {
         above

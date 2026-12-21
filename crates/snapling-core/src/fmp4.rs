@@ -509,7 +509,6 @@ impl Ring {
 
     fn drain(&mut self, now: Instant) {
         while let Some(b) = boxes(&self.buf, 0, self.buf.len()).first().copied() {
-            let d: Vec<u8> = self.buf.drain(..b.end).collect();
             let at = self.base;
             self.base += b.end as u64;
             match (&b.kind, self.live) {
@@ -518,14 +517,19 @@ impl Ring {
                         self.live = true;
                         self.tracks = parse_init(&self.init);
                     }
-                    self.pending = Some(normalize(&d, &self.tracks, &mut self.time, at));
+                    self.pending = Some(normalize(
+                        &self.buf[..b.end],
+                        &self.tracks,
+                        &mut self.time,
+                        at,
+                    ));
                 }
                 (b"mdat", true) => {
                     if let Some(moof) = self.pending.take() {
                         let f = Fragment {
                             video_key: video_key(&moof, &self.tracks),
                             moof,
-                            mdat: Arc::from(d),
+                            mdat: Arc::from(&self.buf[..b.end]),
                             at: now,
                         };
                         self.bytes += f.len();
@@ -533,9 +537,10 @@ impl Ring {
                         self.evict(now);
                     }
                 }
-                (_, false) => self.init.extend_from_slice(&d),
+                (_, false) => self.init.extend_from_slice(&self.buf[..b.end]),
                 _ => {}
             }
+            self.buf.drain(..b.end);
         }
     }
 
@@ -600,6 +605,19 @@ impl Ring {
 }
 
 pub fn out_size(w: u32, h: u32, s: Scale) -> (u32, u32) {
+    let (w, h) = scaled(w, h, s);
+    let (long, short) = (w.max(h), w.min(h));
+    if long <= 4096 && short <= 2304 {
+        return (w, h);
+    }
+    let k = (4096.0 / f64::from(long)).min(2304.0 / f64::from(short));
+    (
+        ((f64::from(w) * k) as u32) & !1,
+        ((f64::from(h) * k) as u32) & !1,
+    )
+}
+
+fn scaled(w: u32, h: u32, s: Scale) -> (u32, u32) {
     let target = match s {
         Scale::Source => return (w & !1, h & !1),
         Scale::Half => return ((w / 2) & !1, (h / 2) & !1),
@@ -961,6 +979,7 @@ mod tests {
     #[test]
     fn scale_sizes() {
         assert_eq!(out_size(2560, 1440, Scale::Source), (2560, 1440));
+        assert_eq!(out_size(1440, 2560, Scale::Source), (1440, 2560));
         assert_eq!(out_size(2561, 1441, Scale::Source), (2560, 1440));
         assert_eq!(out_size(2560, 1440, Scale::P1080), (1920, 1080));
         assert_eq!(out_size(1920, 1080, Scale::P1440), (1920, 1080));

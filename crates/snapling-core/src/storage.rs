@@ -288,6 +288,40 @@ pub fn thumbnail(path: &Path, max: u32) -> Result<(Vec<u8>, u32, u32), String> {
     Ok((img.into_raw(), w, h))
 }
 
+/// Cache file of a preview, keyed by path, mtime and size.
+pub fn thumb_cache_file(dir: &Path, path: &Path) -> Option<std::path::PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let m = std::fs::metadata(path).ok()?;
+    let t = m
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (path, t, m.len()).hash(&mut h);
+    Some(dir.join(format!("{:016x}.png", h.finish())))
+}
+
+/// `thumbnail` that reads and fills the cache folder; the full file is decoded only on a miss.
+pub fn thumbnail_cached(dir: &Path, path: &Path, max: u32) -> Result<(Vec<u8>, u32, u32), String> {
+    let file = thumb_cache_file(dir, path);
+    if let Some(img) = file.as_deref().and_then(|f| image::open(f).ok()) {
+        let img = img.into_rgba8();
+        let (w, h) = img.dimensions();
+        return Ok((img.into_raw(), w, h));
+    }
+    let (px, w, h) = thumbnail(path, max)?;
+    let Some(img) = image::RgbaImage::from_raw(w, h, px) else {
+        return Err(path.display().to_string());
+    };
+    if let Some(f) = file {
+        let _ = std::fs::create_dir_all(dir);
+        let _ = img.save(f);
+    }
+    Ok((img.into_raw(), w, h))
+}
+
 /// The freeform selection left fully transparent pixels.
 pub fn has_cutout(bgra: &[u8]) -> bool {
     bgra.as_chunks::<4>().0.iter().any(|p| p[3] == 0)

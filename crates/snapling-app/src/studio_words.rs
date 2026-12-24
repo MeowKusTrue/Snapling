@@ -5,6 +5,7 @@ use crate::studio_timeline::{Pick, clock};
 use crate::studio_ui::{StudioUi, ease};
 use crate::ui::{self, ACCENT};
 use eframe::egui::{self, Align2, Id, Key, Modifiers, RichText, Sense, TextEdit, pos2, vec2};
+use egui_phosphor::regular as icon;
 use snapling_core::captions;
 use snapling_core::i18n::{t, tf};
 use snapling_core::look::Word;
@@ -288,6 +289,7 @@ impl Speech {
         let mut seek = None;
         let mut done = None;
         let mut seen = false;
+        let mut back = None;
         if self
             .typing
             .as_ref()
@@ -321,6 +323,22 @@ impl Speech {
                 .right();
             let mut room = rect.shrink2(vec2(8.0, 4.0));
             room.min.x = wide + 10.0;
+            if s.pinned(g) {
+                let side = vec2(24.0, ROW);
+                let pin = egui::Rect::from_min_size(pos2(rect.right() - side.x, rect.top()), side);
+                room.max.x = pin.left();
+                let tip = t("Вернуть на общее место");
+                let r = ui.interact(pin, r.id.with("pin"), Sense::click());
+                let font = ui::icon_font(14.0);
+                let mid = pin.center();
+                ui.painter()
+                    .text(mid, Align2::CENTER_CENTER, icon::PUSH_PIN, font, ACCENT);
+                ui::focus_ring(ui, &r, pin, 8.0);
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
+                if r.on_hover_text(tip).clicked() {
+                    back = Some(g.clone());
+                }
+            }
             let text = || {
                 let said: Vec<&str> = s.words[g.clone()].iter().map(|w| w.text.as_str()).collect();
                 said.join(" ")
@@ -372,6 +390,9 @@ impl Speech {
                 self.shown = Some(g.start);
                 seek = Some(from);
             }
+        }
+        if let Some(line) = back {
+            s.unpin(line);
         }
         if let Some(change) = done {
             let mut keep = false;

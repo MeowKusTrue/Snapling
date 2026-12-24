@@ -2,14 +2,15 @@
 //! Everything follows from the time given, so frames can be drawn in any order and in parallel.
 
 use crate::annotate::{FontRef, Pt, text_path_in, text_size_in};
-use crate::look::{CapMotion, CapStyle, Caps, Word};
+use crate::look::{CapMotion, CapStyle, Caps, PlateFx, PlateShape, Word, WordFx};
 use ab_glyph::Font;
 use std::collections::HashMap;
+use std::f32::consts::PI;
 use std::ops::Range;
 use std::sync::{Arc, LazyLock, Mutex};
 use tiny_skia::{
-    Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint, Path, PathBuilder,
-    PixmapMut, Point, Rect, SpreadMode, Stroke, Transform,
+    Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Paint, Path,
+    PathBuilder, Pixmap, PixmapMut, PixmapPaint, Point, Rect, SpreadMode, Stroke, Transform,
 };
 
 /// A silence longer than this starts a new group.
@@ -17,7 +18,11 @@ const PAUSE: f64 = 0.6;
 /// How long a group stays after its last word.
 const HOLD: f64 = 0.8;
 const IN: f64 = 0.2;
-const OUT: f64 = 0.15;
+const OUT: f64 = 0.12;
+/// Between letters of `CapMotion::Letters`, for one letter to come in and for all of them.
+const LETTER: f64 = 0.018;
+const LETTER_IN: f64 = 0.14;
+const LETTERS: f64 = 0.35;
 const GLIDE: f64 = 0.12;
 const DARK: [u8; 3] = [0x11, 0x11, 0x11];
 const WHITE: [u8; 3] = [255; 3];
@@ -25,17 +30,31 @@ const WHITE: [u8; 3] = [255; 3];
 const UNIT: f32 = 100.0;
 
 /// The words said inside `ranges` (seconds, end not included), cut short where a range ends.
+/// The place of a line goes to its first word that is left.
+// ponytail: a line is taken to end with its sentence, at a pause or at the next placed word;
+// pass the words per line in if a whole cut line must not hand its place on.
 pub fn kept(words: &[Word], ranges: &[(f64, f64)]) -> Vec<Word> {
-    words
-        .iter()
-        .filter_map(|w| {
-            let (_, end) = ranges.iter().find(|r| (r.0..r.1).contains(&w.start))?;
-            Some(Word {
+    let mut out = Vec::new();
+    let mut place = None;
+    for (i, w) in words.iter().enumerate() {
+        if i > 0 && parted(&words[i - 1], w) {
+            place = None;
+        }
+        place = w.at.or(place);
+        if let Some((_, end)) = ranges.iter().find(|r| (r.0..r.1).contains(&w.start)) {
+            out.push(Word {
                 end: w.end.min(*end),
+                at: place.take(),
                 ..w.clone()
-            })
-        })
-        .collect()
+            });
+        }
+    }
+    out
+}
+
+/// A pause, the end of a sentence or a line with its own place lies between two words.
+fn parted(a: &Word, b: &Word) -> bool {
+    b.at.is_some() || b.start - a.end > PAUSE || ends_sentence(&a.text)
 }
 
 /// Words at once in this style.
@@ -46,17 +65,14 @@ pub fn per(caps: &Caps) -> u32 {
     }
 }
 
-/// Words shown together: at most `per`, split at pauses and after a sentence.
+/// Words shown together: at most `per`, split at pauses, after a sentence and
+/// before a word with its own place.
 pub fn groups(words: &[Word], per: u32) -> Vec<Range<usize>> {
     let per = per.max(1) as usize;
     let mut out = Vec::new();
     let mut from = 0;
     for i in 1..=words.len() {
-        if i == words.len()
-            || i - from == per
-            || words[i].start - words[i - 1].end > PAUSE
-            || ends_sentence(&words[i - 1].text)
-        {
+        if i == words.len() || i - from == per || parted(&words[i - 1], &words[i]) {
             out.push(from..i);
             from = i;
         }
@@ -113,6 +129,7 @@ fn spread(texts: &[String], a: f64, b: f64, out: &mut Vec<Word>) {
             start,
             end: at(done),
             text: text.clone(),
+            at: None,
         });
     }
 }
@@ -125,6 +142,7 @@ pub fn set_text(words: &mut Vec<Word>, range: Range<usize>, text: &str) {
         return;
     }
     let old = words[range.clone()].to_vec();
+    let place = old[0].at;
     let new: Vec<String> = text.split_whitespace().map(str::to_string).collect();
     let (n, m) = (old.len(), new.len());
     let mut common = vec![vec![0usize; m + 1]; n + 1];
@@ -180,6 +198,8 @@ pub fn set_text(words: &mut Vec<Word>, range: Range<usize>, text: &str) {
         out.extend(keep);
         (i, j) = (ki + 1, kj + 1);
     }
+    let len = out.len();
+    place_line(&mut out, 0..len, place);
     words.splice(range, out);
 }
 
@@ -273,24 +293,18 @@ fn spring(p: f32) -> f32 {
     1.0 + 2.7 * q * q * q + 1.7 * q * q
 }
 
-/// Scale of a pop: 0.8, `peak`, 1.
-fn pop(p: f32, peak: f32) -> f32 {
+/// From `a` over `peak` to `b`.
+fn settle(p: f32, a: f32, peak: f32, b: f32) -> f32 {
     if p < 0.5 {
-        0.8 + (peak - 0.8) * out_cubic(p * 2.0)
+        a + (peak - a) * out_cubic(p * 2.0)
     } else {
         let q = (p - 0.5) * 2.0;
-        peak + (1.0 - peak) * q * q * (3.0 - 2.0 * q)
+        peak + (b - peak) * q * q * (3.0 - 2.0 * q)
     }
 }
 
 fn part(t: f64, from: f64, len: f64) -> f32 {
     ((t - from) / len.max(0.001)).clamp(0.0, 1.0) as f32
-}
-
-fn mix(a: [u8; 3], b: [u8; 3], p: f32) -> [u8; 3] {
-    std::array::from_fn(|i| {
-        (f32::from(a[i]) + (f32::from(b[i]) - f32::from(a[i])) * p.clamp(0.0, 1.0)) as u8
-    })
 }
 
 /// Text colour that reads on `c`.
@@ -318,11 +332,15 @@ fn fill_lines(widths: &[f32], gap: f32, room: f32) -> Vec<Range<usize>> {
 
 /// The same number of lines, as even as they get.
 fn even_lines(widths: &[f32], gap: f32, room: f32) -> Vec<Range<usize>> {
-    let best = fill_lines(widths, gap, room);
+    balance(widths, gap, room, fill_lines(widths, gap, room).len())
+}
+
+/// At most `n` lines, as narrow as they get.
+fn balance(widths: &[f32], gap: f32, room: f32, n: usize) -> Vec<Range<usize>> {
     let (mut lo, mut hi) = (widths.iter().copied().fold(0.0, f32::max), room);
     for _ in 0..12 {
         let mid = (lo + hi) / 2.0;
-        if fill_lines(widths, gap, mid).len() <= best.len() {
+        if fill_lines(widths, gap, mid).len() <= n {
             hi = mid;
         } else {
             lo = mid;
@@ -346,95 +364,216 @@ fn rounded(b: &mut PathBuilder, x: f32, y: f32, w: f32, h: f32, r: f32) {
     b.close();
 }
 
-struct Pen<'a, 'b> {
-    px: &'a mut PixmapMut<'b>,
-    bgr: bool,
-    alpha: f32,
-    /// Moves the whole group while it comes and goes.
-    group: Transform,
+/// Moves by itself: offset in pixels, turn in degrees, scale.
+#[derive(Debug, Clone, Copy)]
+struct Pose {
+    dx: f32,
+    dy: f32,
+    rot: f32,
+    s: f32,
 }
 
-impl Pen<'_, '_> {
-    fn color(&self, c: [u8; 3], a: f32) -> Color {
-        let [r, g, b] = if self.bgr { [c[2], c[1], c[0]] } else { c };
-        let a = (self.alpha * a).clamp(0.0, 1.0);
-        Color::from_rgba8(r, g, b, (a * 255.0).round() as u8)
+const REST: Pose = Pose {
+    dx: 0.0,
+    dy: 0.0,
+    rot: 0.0,
+    s: 1.0,
+};
+
+impl Pose {
+    fn and(self, o: Pose) -> Pose {
+        Pose {
+            dx: self.dx + o.dx,
+            dy: self.dy + o.dy,
+            rot: self.rot + o.rot,
+            s: self.s * o.s,
+        }
     }
 
-    fn fill(&mut self, path: &Path, c: [u8; 3], a: f32, at: Transform) {
-        let mut paint = Paint::default();
-        paint.set_color(self.color(c, a));
-        let tr = self.group.pre_concat(at);
-        self.px.fill_path(path, &paint, FillRule::Winding, tr, None);
+    fn weak(self, k: f32) -> Pose {
+        Pose {
+            dx: self.dx * k,
+            dy: self.dy * k,
+            rot: self.rot * k,
+            s: 1.0 + (self.s - 1.0) * k,
+        }
     }
 
-    fn shadow(&mut self, s: &Shape, a: f32, at: Transform) {
-        if a <= 0.0 {
+    fn about(self, x: f32, y: f32) -> Transform {
+        Transform::from_translate(x + self.dx, y + self.dy)
+            .pre_rotate(self.rot)
+            .pre_scale(self.s, self.s)
+            .pre_translate(-x, -y)
+    }
+}
+
+/// A plate before it gets its shape: left, right, middle and height.
+#[derive(Debug, Clone, Copy)]
+struct Bar {
+    l: f32,
+    r: f32,
+    y: f32,
+    h: f32,
+}
+
+fn lerp(a: f32, b: f32, p: f32) -> f32 {
+    a + (b - a) * p
+}
+
+impl Bar {
+    fn toward(self, o: Bar, p: f32) -> Bar {
+        Bar {
+            l: lerp(self.l, o.l, p),
+            r: lerp(self.r, o.r, p),
+            y: lerp(self.y, o.y, p),
+            h: lerp(self.h, o.h, p),
+        }
+    }
+
+    fn scaled(self, x: f32, y: f32) -> Bar {
+        let (mid, half) = ((self.l + self.r) / 2.0, (self.r - self.l) / 2.0 * x);
+        Bar {
+            l: mid - half,
+            r: mid + half,
+            h: self.h * y,
+            ..self
+        }
+    }
+
+    /// The first share `p` of it.
+    fn head(self, p: f32) -> Bar {
+        Bar {
+            r: lerp(self.l, self.r, p),
+            ..self
+        }
+    }
+
+    /// Without the first share `p`.
+    fn tail(self, p: f32) -> Bar {
+        Bar {
+            l: lerp(self.l, self.r, p),
+            ..self
+        }
+    }
+
+    fn put(self, b: &mut PathBuilder, shape: PlateShape, em: f32) {
+        let (w, h) = (self.r - self.l, self.h);
+        if w < 0.5 || h < 0.5 {
             return;
         }
-        let at = at.pre_translate(0.0, 0.05 * UNIT);
-        for (path, k) in s.halo.iter().zip([0.1, 0.16, 0.24]) {
-            if let Some(p) = path {
-                self.fill(p, [0; 3], k * a, at);
+        let (top, bottom) = (self.y - h / 2.0, self.y + h / 2.0);
+        let r = match shape {
+            PlateShape::Round => 0.3 * em,
+            PlateShape::Pill => h / 2.0,
+            PlateShape::Square => 0.0,
+            PlateShape::Slant => {
+                let lean = (SLANT * h / 2.0).min(w / 2.0);
+                b.move_to(self.l + lean, top);
+                b.line_to(self.r + lean, top);
+                b.line_to(self.r - lean, bottom);
+                b.line_to(self.l - lean, bottom);
+                b.close();
+                return;
             }
-        }
+        };
+        rounded(b, self.l, top, w, h, r);
     }
 
-    fn text(&mut self, s: &Shape, c: [u8; 3], a: f32, at: Transform) {
-        if let Some(p) = &s.fill {
-            self.fill(p, c, a, at);
-        }
+    fn path(self, shape: PlateShape, em: f32) -> Option<Path> {
+        let mut b = PathBuilder::new();
+        self.put(&mut b, shape, em);
+        b.finish()
     }
 
-    /// Coloured up to share `p` of the width, half white after it.
-    fn sung(&mut self, s: &Shape, c: [u8; 3], p: f32, at: Transform) {
-        let edge = p * 1.12;
-        let stops = vec![
-            GradientStop::new((edge - 0.12).max(0.0), self.color(c, 1.0)),
-            GradientStop::new(edge.min(1.0), self.color(WHITE, UNSUNG)),
-        ];
-        let (a, b) = (Point::from_xy(0.0, 0.0), Point::from_xy(s.w * UNIT, 0.0));
-        let id = Transform::identity();
-        if let Some(path) = &s.fill
-            && let Some(shader) = LinearGradient::new(a, b, stops, SpreadMode::Pad, id)
+    /// A felt-tip stroke over the bar, from share `a` of its length to share `b`.
+    fn marker(self, a: f32, b: f32, seed: f32, em: f32) -> Option<Path> {
+        if b - a < 0.01 {
+            return None;
+        }
+        const N: usize = 14;
+        let (l, r) = (self.l - 0.08 * em, self.r + 0.16 * em);
+        let mid = (l + r) / 2.0;
+        let rough = |u: f32, s: f32| {
+            ((u * 9.0 + s).sin() * 0.035 + (u * 23.0 + s * 1.7).sin() * 0.018) * em
+        };
+        let edge = |i: usize, side: f32| {
+            let u = lerp(a, b, i as f32 / N as f32);
+            let x = lerp(l, r, u);
+            let y = self.y + side * self.h * 0.46 + rough(u, seed + side) - (x - mid) * 0.052;
+            (x, y)
+        };
+        let nib = |u: f32, out: f32| {
+            let x = lerp(l, r, u);
+            (x + out * em, self.y - (x - mid) * 0.052)
+        };
+        let mut p = PathBuilder::new();
+        let start = nib(a, -0.07);
+        p.move_to(start.0, start.1);
+        for (x, y) in (0..=N)
+            .map(|i| edge(i, -1.0))
+            .chain([nib(b, 0.07)])
+            .chain((0..=N).rev().map(|i| edge(i, 1.0)))
         {
-            let paint = Paint {
-                shader,
-                ..Paint::default()
-            };
-            let tr = self.group.pre_concat(at);
-            self.px.fill_path(path, &paint, FillRule::Winding, tr, None);
+            p.line_to(x, y);
         }
+        p.close();
+        p.finish()
     }
 }
 
+/// Lean of a slanted plate, about 10 degrees.
+const SLANT: f32 = 0.176;
+/// Space between a word and the ends of its plate, em.
+const PAD: f32 = 0.22;
 const UNSUNG: f32 = 0.75;
 
 /// A word of the group on the picture: left edge and middle of its line, width, in pixels.
+#[derive(Clone)]
 struct Spot {
     x: f32,
     y: f32,
     w: f32,
+    row: usize,
     shape: Arc<Shape>,
 }
 
-/// Subtitles of moment `t` over the picture. Words cut out of the video must be gone already,
-/// see [`kept`]: then nothing said before a cut stays up after it for longer than its hold.
-pub fn draw(px: &mut PixmapMut<'_>, words: &[Word], caps: &Caps, t: f64, bgr: bool) {
-    if !caps.on {
-        return;
-    }
-    let style = caps.style;
-    let list = groups(words, per(caps));
-    let Some(i) = list.iter().rposition(|g| words[g.start].start <= t) else {
-        return;
-    };
-    let (from, to) = span(words, &list, i);
-    if t >= to {
-        return;
-    }
-    let said = &words[list[i].clone()];
+/// A group laid out, not turned and not moving.
+struct Block {
+    face: Face,
+    /// Pixels in an em.
+    size: f32,
+    /// Between words, pixels.
+    gap: f32,
+    spots: Vec<Spot>,
+    /// Left edge, middle and width of every line.
+    rows: Vec<(f32, f32, f32)>,
+    /// Centre x and y, width and height with the plates.
+    frame: [f32; 4],
+}
 
+/// The group on screen at `t`: its words, when it comes and goes.
+fn shown<'a>(words: &'a [Word], caps: &Caps, t: f64) -> Option<(&'a [Word], f64, f64)> {
+    if !caps.on {
+        return None;
+    }
+    let list = groups(words, per(caps));
+    let i = list.iter().rposition(|g| words[g.start].start <= t)?;
+    let (from, to) = span(words, &list, i);
+    (t < to).then(|| (&words[list[i].clone()], from, to))
+}
+
+/// Centre of a block of `size` held inside 0..`full` with a margin.
+fn inside(c: f32, size: f32, margin: f32, full: f32) -> f32 {
+    let half = size / 2.0 + margin;
+    if half * 2.0 > full {
+        full / 2.0
+    } else {
+        c.clamp(half, full - half)
+    }
+}
+
+fn arrange(said: &[Word], caps: &Caps, (w, h): (f32, f32)) -> Block {
+    let style = caps.style;
     // Font, size as a share of the shorter side, line height and word gap in em.
     let (face, share, line, gap) = match style {
         CapStyle::Box => (Face::Extra, 0.052, 1.32, 0.46),
@@ -444,42 +583,68 @@ pub fn draw(px: &mut PixmapMut<'_>, words: &[Word], caps: &Caps, t: f64, bgr: bo
         CapStyle::Typed => (Face::Mono, 0.042, 1.45, 0.6),
         CapStyle::Quiet => (Face::Semi, 0.034, 1.4, 0.27),
     };
-    let (w, h) = (px.width() as f32, px.height() as f32);
+    // What the plates add to the text on each side and to its height.
+    let (side, extra) = match style {
+        CapStyle::Plate => (0.5, ROW - line),
+        _ => (PAD, 0.0),
+    };
+    let (x, y) = said[0].at.unwrap_or((caps.x, caps.y));
     let tall = h > w * 1.3;
     let y = if style == CapStyle::Quiet && !tall {
-        (caps.y + 0.18).min(0.93)
+        (y + 0.18).min(0.93)
     } else {
-        caps.y
+        y
     };
     // The buttons of TikTok take the right edge of the lower half.
     let right = if tall && y > 0.5 { 0.82 } else { 0.92 };
-    let (mid, room) = ((0.08 + right) / 2.0 * w, (right - 0.08) * w);
+    let mid = ((0.08 + right) / 2.0 + x - 0.5) * w;
+    let room = (right - 0.08) * w;
     let shapes: Vec<_> = said.iter().map(|w| shape(face, &w.text)).collect();
     let widths: Vec<f32> = shapes.iter().map(|s| s.w).collect();
     let widest = widths.iter().copied().fold(0.0, f32::max);
+    let long = |l: &Range<usize>| {
+        widths[l.clone()].iter().sum::<f32>() + l.len().saturating_sub(1) as f32 * gap
+    };
+    let (sin, cos) = caps.angle.to_radians().sin_cos();
+    let (sin, cos) = (sin.abs(), cos.abs());
+    let outer = |lines: &[Range<usize>], size: f32| {
+        let wide = lines.iter().map(long).fold(0.0, f32::max) + side * 2.0;
+        let high = lines.len() as f32 * line + extra;
+        (wide * size, high * size)
+    };
+    let turned = |(bw, bh): (f32, f32)| (bw * cos + bh * sin, bw * sin + bh * cos);
+
     let most = if tall { 3 } else { 2 };
     let phone = if tall { 1.3 } else { 1.0 };
     let mut size = w.min(h) * share * phone * caps.size;
-    let mut em = room / size;
+    let mut lines = even_lines(&widths, gap, room / size);
     for _ in 0..60 {
-        if widest <= em && fill_lines(&widths, gap, em).len() <= most {
+        let (tw, th) = turned(outer(&lines, size));
+        if widest <= room / size && lines.len() <= most && tw <= w * 0.96 && th <= h * 0.96 {
             break;
         }
         size *= 0.94;
-        em = room / size;
+        lines = even_lines(&widths, gap, room / size);
     }
-    let lines = even_lines(&widths, gap, em);
+    // Close to a side more, shorter lines keep it where it was put.
+    let margin = 0.02 * w;
+    let free = 2.0 * (mid - margin).min(w - margin - mid);
+    let mut n = lines.len();
+    while n < said.len().min(4) && turned(outer(&lines, size)).0 > free {
+        n += 1;
+        lines = balance(&widths, gap, room / size, n);
+    }
 
-    let tall_text = lines.len() as f32 * line * size;
-    let half = tall_text / 2.0;
-    let center = (y * h).min(h * 0.97 - half).max(h * 0.03 + half);
+    let (bw, bh) = outer(&lines, size);
+    let (tw, th) = turned((bw, bh));
+    let cx = inside(mid, tw, margin, w);
+    let cy = inside(y * h, th, (0.03 * h - extra * size / 2.0).max(0.02 * h), h);
     let mut spots = Vec::with_capacity(said.len());
     let mut rows = Vec::with_capacity(lines.len());
-    for (n, l) in lines.iter().enumerate() {
-        let gaps = (l.len() - 1) as f32 * gap;
-        let wide = (widths[l.clone()].iter().sum::<f32>() + gaps) * size;
-        let y = center - half + (n as f32 + 0.5) * line * size;
-        let mut x = mid - wide / 2.0;
+    for (row, l) in lines.iter().enumerate() {
+        let wide = long(l) * size;
+        let y = cy + (row as f32 + 0.5 - lines.len() as f32 / 2.0) * line * size;
+        let mut x = cx - wide / 2.0;
         rows.push((x, y, wide));
         for shape in &shapes[l.clone()] {
             let w = shape.w * size;
@@ -487,165 +652,700 @@ pub fn draw(px: &mut PixmapMut<'_>, words: &[Word], caps: &Caps, t: f64, bgr: bo
                 x,
                 y,
                 w,
+                row,
                 shape: shape.clone(),
             });
             x += w + gap * size;
         }
     }
+    Block {
+        face,
+        size,
+        gap: gap * size,
+        spots,
+        rows,
+        frame: [cx, cy, bw, bh],
+    }
+}
 
+/// Height of a line of `CapStyle::Plate`, em.
+const ROW: f32 = 1.8;
+
+/// Centre x, centre y, width and height in pixels of the block up at `t` in a picture of `size`,
+/// before it is turned by `Caps::angle` about its centre.
+pub fn frame_of(size: (f32, f32), words: &[Word], caps: &Caps, t: f64) -> Option<[f32; 4]> {
+    let (said, ..) = shown(words, caps, t)?;
+    Some(arrange(said, caps, size).frame)
+}
+
+/// Puts the line of words `range` at `at`, or back where all lines are.
+pub fn place_line(words: &mut [Word], range: Range<usize>, at: Option<(f32, f32)>) {
+    let range = range.start.min(words.len())..range.end.min(words.len());
+    if range.start >= range.end {
+        return;
+    }
+    let line = &mut words[range];
+    line.iter_mut().for_each(|w| w.at = None);
+    line[0].at = at;
+}
+
+/// How the whole group moves, before the turn, and how solid it is.
+fn entrance(caps: &Caps, b: &Block, t: f64, from: f64, to: f64, end: f64) -> (Transform, f32) {
     let p = part(t, from, IN);
     // Leaves only in the time after its last word.
-    let out = OUT.min(to - said[said.len() - 1].end);
+    let out = OUT.min(to - end);
     let left = if out > 0.02 { part(to, t, out) } else { 1.0 };
-    let (scale, shift, alpha) = match caps.motion {
+    let (gone, e, quick) = (1.0 - left, out_cubic(p), (p * 3.0).min(1.0));
+    let [cx, cy, _, high] = b.frame;
+    let (mut pose, mut pivot) = (REST, cy);
+    let alpha = match caps.motion {
         CapMotion::Pop => {
-            let peak = if style == CapStyle::Single {
+            let peak = if caps.style == CapStyle::Single {
                 1.06
             } else {
                 1.03
             };
-            let s = pop(p, peak) * (0.9 + 0.1 * left);
-            (s, 0.0, (p * 3.0).min(1.0) * left)
+            pose.s = settle(p, 0.8, peak, 1.0) * (1.0 - 0.1 * gone);
+            quick
         }
         CapMotion::Rise => {
-            let dy = (1.0 - out_cubic(p)) * 0.7 - (1.0 - left) * 0.35;
-            (1.0, dy * size, out_cubic(p) * left)
+            pose.dy = ((1.0 - e) * 0.7 - gone * 0.35) * b.size;
+            e
         }
-        CapMotion::Fade => (1.0, 0.0, out_cubic(p) * left),
-        CapMotion::Still => (1.0, 0.0, 1.0),
+        CapMotion::Drop => {
+            let p = part(t, from, 0.26);
+            pose.dy = -((1.0 - spring(p)) * 1.5 + gone * 0.6) * b.size;
+            quick
+        }
+        CapMotion::Slide => {
+            let p = part(t, from, 0.24);
+            pose.dx = ((out_cubic(p) - 1.0) * 2.4 + gone * 1.2) * b.size;
+            e
+        }
+        CapMotion::Zoom => {
+            pose.s = 1.6 - 0.6 * e + 0.3 * gone;
+            p
+        }
+        CapMotion::Swing => {
+            let p = part(t, from, 0.7);
+            pivot = cy - high / 2.0;
+            pose.rot = -13.0 * (p * 3.0 * PI).cos() * (1.0 - p).powi(2) + 7.0 * gone;
+            quick
+        }
+        CapMotion::Fade => e,
+        CapMotion::Words | CapMotion::Letters if caps.style == CapStyle::Typed => e,
+        CapMotion::Words | CapMotion::Letters => 1.0,
+        CapMotion::Still => return (Transform::identity(), 1.0),
     };
-    let mut pen = Pen {
-        px,
-        bgr,
-        alpha,
-        group: Transform::from_translate(mid, center + shift)
-            .pre_scale(scale, scale)
-            .pre_translate(-mid, -center),
-    };
-    let k = size / UNIT;
-    // The middle of the letters sits on the middle of the line.
-    let place = |x: f32, y: f32| Transform::from_row(k, 0.0, 0.0, k, x, y + 0.34 * size);
-    let id = Transform::identity();
-    let now = said.iter().rposition(|w| w.start <= t).unwrap_or(0);
+    (pose.about(cx, pivot), alpha * left)
+}
 
-    match style {
-        CapStyle::Box => {
-            let still = caps.motion == CapMotion::Still;
-            let glide = match now {
-                0 => IN,
-                _ => GLIDE.min(said[now].start - said[now - 1].start),
-            };
-            let p = if still {
-                1.0
-            } else {
-                part(t, said[now].start, glide)
-            };
-            for s in &spots {
-                let at = place(s.x, s.y);
-                pen.shadow(&s.shape, 1.0, at);
-                if let Some(p) = &s.shape.edge {
-                    pen.fill(p, DARK, 0.6, at);
-                }
-            }
-            let cur = &spots[now];
-            let prev = &spots[now.saturating_sub(1)];
-            let e = spring(p);
-            let lerp = |a: f32, b: f32| a + (b - a) * e;
-            let pad = 0.22 * size;
-            let (x, y) = (lerp(prev.x, cur.x), lerp(prev.y, cur.y));
-            let (wide, high) = (lerp(prev.w, cur.w).max(1.0) + pad * 2.0, 1.22 * size);
-            let grow = if now == 0 { 0.6 + 0.4 * e } else { 1.0 };
-            let (gw, gh) = (wide * grow, high * grow);
-            let mut b = PathBuilder::new();
-            let left = x - pad + (wide - gw) / 2.0;
-            rounded(&mut b, left, y - gh / 2.0, gw, gh, 0.3 * size);
-            if let Some(path) = b.finish() {
-                pen.fill(&path, caps.tint, 1.0, id);
-            }
-            let ink = ink(caps.tint);
-            for (i, s) in spots.iter().enumerate() {
-                let c = if i == now {
-                    mix(WHITE, ink, p * 1.6)
-                } else if i + 1 == now {
-                    mix(ink, WHITE, p * 1.6)
-                } else {
-                    WHITE
+/// What `Caps::word` makes of word `i` while word `now` is said; the one before settles back.
+fn word_pose(caps: &Caps, said: &[Word], i: usize, now: usize, em: f32, t: f64) -> Pose {
+    let still = caps.motion == CapMotion::Still || caps.style == CapStyle::Typed;
+    if still || i > now || i + 1 < now {
+        return REST;
+    }
+    let from = said[i].start;
+    let mut pose = REST;
+    match caps.word {
+        WordFx::None => return REST,
+        WordFx::Grow => pose.s = settle(part(t, from, 0.2), 1.0, 1.19, 1.14),
+        WordFx::Hop => pose.dy = -0.22 * em * (PI * part(t, from, 0.24)).sin().max(0.0),
+        WordFx::Tilt => {
+            let p = part(t, from, 0.34);
+            pose.rot = -5.0 * (p * 10.0).min(1.0) * (p * 1.5 * PI).cos() * (1.0 - p);
+        }
+        WordFx::Shake => {
+            let p = part(t, from, 0.36);
+            let (a, fade) = (p * 0.36 * 2.0 * PI, (1.0 - p).powi(2));
+            pose.dx = (a * 9.0).sin() * 0.07 * em * fade;
+            pose.dy = (a * 7.0).sin() * 0.035 * em * fade;
+            pose.rot = (a * 8.0).sin() * 2.0 * fade;
+        }
+    }
+    if i == now {
+        pose
+    } else {
+        pose.weak(1.0 - part(t, said[now].start, 0.1))
+    }
+}
+
+/// Something to draw with letters in it: a word, or one letter of it.
+struct Glyph {
+    shape: Arc<Shape>,
+    at: Transform,
+    alpha: f32,
+    word: usize,
+    /// Where it begins in its word and how wide the word is, em.
+    off: f32,
+    wide: f32,
+}
+
+/// Plates of `CapStyle::Box`: those below the letters with their strength, and the one the
+/// letters change colour on.
+type Plates = (Vec<(Path, f32)>, Vec<Path>);
+
+fn plates(caps: &Caps, said: &[Word], spots: &[Spot], now: usize, em: f32, t: f64) -> Plates {
+    let still = caps.motion == CapMotion::Still;
+    let pad = PAD * em;
+    let home = |i: usize| {
+        let s = &spots[i];
+        Bar {
+            l: s.x - pad,
+            r: s.x + s.w + pad,
+            y: s.y,
+            h: 1.22 * em,
+        }
+    };
+    let pose = |i: usize| word_pose(caps, said, i, now, em, t);
+    // A plate that belongs to a word moves as the word does.
+    let with = |path: Option<Path>, i: usize| {
+        let b = home(i);
+        path?.transform(pose(i).about((b.l + b.r) / 2.0, b.y))
+    };
+    let cur = home(now);
+    let prev = now.checked_sub(1).map(home);
+    let near = prev.filter(|p| p.y == cur.y);
+    let start = said[now].start;
+    let dt = if still { 1e6 } else { t - start };
+    // Every move is over before the next word begins.
+    let limit = said.get(now + 1).map_or(f64::MAX, |n| n.start - start);
+    let go = |delay: f64, len: f64, total: f64| {
+        let k = (limit / total).min(1.0);
+        part(dt, delay * k, len * k)
+    };
+    let (this, last) = (Some(now), now.checked_sub(1));
+    let stretch = |prev: Option<Bar>, near: Option<Bar>, cur: Bar| {
+        let front = out_cubic(go(0.0, 0.14, 0.23));
+        let back = out_cubic(go(0.09, 0.14, 0.23));
+        let thin = 1.0 - 0.16 * (PI * go(0.0, 0.23, 0.23)).sin();
+        match (near, prev) {
+            (Some(a), _) => {
+                let b = Bar {
+                    l: lerp(a.l, cur.l, back),
+                    r: lerp(a.r, cur.r, front),
+                    h: cur.h * thin,
+                    ..cur
                 };
-                pen.text(&s.shape, c, 1.0, place(s.x, s.y));
+                vec![(b, None)]
             }
+            (None, Some(a)) => vec![(a.tail(front), last), (cur.head(back), this)],
+            (None, None) => vec![(cur.head(front), this)],
         }
-        CapStyle::Karaoke => {
-            for (s, w) in spots.iter().zip(said) {
-                let at = place(s.x, s.y);
-                pen.shadow(&s.shape, 1.0, at);
-                if let Some(p) = &s.shape.edge {
-                    pen.fill(p, DARK, 0.85, at);
-                }
-                let p = part(t, w.start, (w.end - w.start).max(0.08));
-                if p <= 0.0 {
-                    pen.text(&s.shape, WHITE, UNSUNG, at);
-                } else if p >= 1.0 {
-                    pen.text(&s.shape, caps.tint, 1.0, at);
-                } else {
-                    pen.sung(&s.shape, caps.tint, p, at);
-                }
-            }
+    };
+    // Between two words the plate still carries what is left of the first one's move.
+    let both = match now {
+        0 => pose(0),
+        _ => pose(now).and(pose(now - 1)),
+    };
+    let carried = |b: Bar, word: Option<usize>, shape: PlateShape| {
+        let path = b.path(shape, em);
+        match word {
+            Some(i) => with(path, i),
+            None => path?.transform(both.about((b.l + b.r) / 2.0, b.y)),
         }
-        CapStyle::Single => {
-            for s in &spots {
-                let at = place(s.x, s.y);
-                pen.shadow(&s.shape, 0.8, at);
-                if let Some(p) = &s.shape.edge {
-                    pen.fill(p, DARK, 1.0, at);
-                }
-                pen.text(&s.shape, WHITE, 1.0, at);
-            }
-        }
-        CapStyle::Plate => {
-            let mut b = PathBuilder::new();
-            for (x, y, wide) in &rows {
-                let (pad, high) = (0.5 * size, 1.8 * size);
-                let (left, top) = (x - pad, y - high / 2.0);
-                rounded(&mut b, left, top, wide + pad * 2.0, high, 0.4 * size);
-            }
-            if let Some(path) = b.finish() {
-                pen.fill(&path, DARK, 1.0, id);
-            }
-            for s in &spots {
-                pen.text(&s.shape, WHITE, 1.0, place(s.x, s.y));
-            }
-        }
-        CapStyle::Typed => {
-            let (mut x, mut y) = (rows[0].0, rows[0].1);
-            for (s, w) in spots[..=now].iter().zip(said) {
-                let n = w.text.chars().count();
-                let p = part(t, w.start, w.end - w.start);
-                let shown = ((p * n as f32).floor() as usize + 1).min(n);
-                (x, y) = (s.x, s.y);
-                for c in w.text.chars().take(shown) {
-                    let letter = shape(face, c.encode_utf8(&mut [0; 4]));
-                    pen.shadow(&letter, 1.0, place(x, y));
-                    pen.text(&letter, WHITE, 1.0, place(x, y));
-                    x += letter.w * size;
+    };
+    let mut under = Vec::new();
+    let bars = match caps.plate {
+        PlateFx::Glide | PlateFx::Frame | PlateFx::Trail => {
+            if caps.plate == PlateFx::Trail {
+                for i in 0..now {
+                    let path = with(home(i).path(caps.shape, em), i);
+                    under.extend(path.map(|p| (p, 0.35)));
                 }
             }
-            let idle = t - said[now].end;
-            if idle < 0.0 || idle.rem_euclid(0.8) < 0.45 {
-                let (high, wide) = (1.2 * size, (0.1 * size).max(1.5));
-                let left = x + 0.12 * size;
-                if let Some(r) = Rect::from_xywh(left, y - high / 2.0, wide, high) {
-                    pen.fill(&PathBuilder::from_rect(r), caps.tint, 1.0, id);
+            match (near, prev) {
+                (Some(a), _) => vec![(a.toward(cur, spring(go(0.0, GLIDE, GLIDE))), None)],
+                (None, Some(a)) => {
+                    let p = go(0.0, 0.2, 0.2);
+                    let away = 1.0 - out_cubic((p * 2.0).min(1.0));
+                    let come = spring((p * 1.5 - 0.5).max(0.0));
+                    vec![(a.scaled(away, away), last), (cur.scaled(come, come), this)]
+                }
+                (None, None) => {
+                    let s = 0.6 + 0.4 * spring(go(0.0, IN, IN));
+                    vec![(cur.scaled(s, s), this)]
                 }
             }
         }
-        CapStyle::Quiet => {
-            for s in &spots {
-                let at = place(s.x, s.y);
-                pen.shadow(&s.shape, 1.3, at);
-                pen.text(&s.shape, WHITE, 1.0, at);
+        PlateFx::Stretch => stretch(prev, near, cur),
+        PlateFx::Under => {
+            let line = |b: Bar| Bar {
+                l: b.l + pad * 0.8,
+                r: b.r - pad * 0.8,
+                y: b.y + 0.57 * em,
+                h: 0.14 * em,
+            };
+            for (b, word) in stretch(prev.map(line), near.map(line), line(cur)) {
+                under.extend(carried(b, word, PlateShape::Pill).map(|p| (p, 1.0)));
+            }
+            Vec::new()
+        }
+        PlateFx::Jump => {
+            let (p, land) = (go(0.0, 0.18, 0.3), go(0.18, 0.12, 0.3));
+            let from = prev.unwrap_or(cur.scaled(0.6, 0.6));
+            let press = 0.2 * (PI * land).sin().max(0.0);
+            let b = from.toward(cur, p * p * (3.0 - 2.0 * p));
+            let arc = 0.5 * em * 4.0 * p * (1.0 - p);
+            let b = Bar {
+                y: b.y - arc + b.h * press / 2.0,
+                ..b.scaled(1.0 + press * 0.35, 1.0 - press)
+            };
+            vec![(b, None)]
+        }
+        PlateFx::Burst => {
+            let away = 1.0 - go(0.0, 0.1, 0.22);
+            let come = settle(go(0.0, 0.22, 0.22), 0.3, 1.12, 1.0);
+            let old = prev.map(|a| (a.scaled(away, away), last));
+            old.into_iter()
+                .chain([(cur.scaled(come, come), this)])
+                .collect()
+        }
+        PlateFx::Fill => {
+            let share = part(dt, 0.0, (said[now].end - start).max(0.08));
+            let old = prev.map(|a| (a.tail(go(0.0, 0.1, 0.1)), last));
+            old.into_iter().chain([(cur.head(share), this)]).collect()
+        }
+        PlateFx::Flip => {
+            let p = go(0.0, 0.2, 0.2);
+            vec![match prev {
+                Some(a) if p < 0.5 => (a.scaled(1.0, (p * PI).cos()), last),
+                Some(_) => (cur.scaled(1.0, ((p - 0.5) * PI).sin()), this),
+                None => (cur.scaled(1.0, (p * PI / 2.0).sin()), this),
+            }]
+        }
+        PlateFx::Marker => {
+            let seed = |i: usize| (said[i].start * 97.0 % 6.0) as f32;
+            let new = cur.marker(0.0, out_cubic(go(0.0, 0.14, 0.14)), seed(now), em);
+            let old = prev
+                .zip(last)
+                .and_then(|(a, i)| with(a.marker(go(0.0, 0.1, 0.14), 1.0, seed(i), em), i));
+            return (under, old.into_iter().chain(with(new, now)).collect());
+        }
+    };
+    let over = bars
+        .into_iter()
+        .filter_map(|(b, word)| carried(b, word, caps.shape))
+        .collect();
+    (under, over)
+}
+
+/// Whole pixels of a `w`×`h` picture that the rectangle covers once moved.
+fn area(tr: Transform, r: Rect, w: u32, h: u32) -> Option<(i32, i32, u32, u32)> {
+    let mut p = [
+        Point::from_xy(r.left(), r.top()),
+        Point::from_xy(r.right(), r.top()),
+        Point::from_xy(r.right(), r.bottom()),
+        Point::from_xy(r.left(), r.bottom()),
+    ];
+    tr.map_points(&mut p);
+    let low = |v: [f32; 4]| v.into_iter().fold(f32::MAX, f32::min).floor() - 1.0;
+    let high = |v: [f32; 4]| v.into_iter().fold(f32::MIN, f32::max).ceil() + 1.0;
+    let (xs, ys) = (p.map(|p| p.x), p.map(|p| p.y));
+    let (x0, y0) = (low(xs).max(0.0) as i32, low(ys).max(0.0) as i32);
+    let (x1, y1) = (high(xs).min(w as f32) as i32, high(ys).min(h as f32) as i32);
+    (x1 > x0 && y1 > y0).then(|| (x0, y0, (x1 - x0) as u32, (y1 - y0) as u32))
+}
+
+struct Pen<'a, 'b> {
+    px: &'a mut PixmapMut<'b>,
+    bgr: bool,
+    /// Moves and turns the whole group.
+    group: Transform,
+}
+
+impl Pen<'_, '_> {
+    fn color(&self, c: [u8; 3], a: f32) -> Color {
+        let [r, g, b] = if self.bgr { [c[2], c[1], c[0]] } else { c };
+        Color::from_rgba8(r, g, b, (a.clamp(0.0, 1.0) * 255.0).round() as u8)
+    }
+
+    fn paint(&self, c: [u8; 3], a: f32) -> Paint<'static> {
+        let mut paint = Paint::default();
+        paint.set_color(self.color(c, a));
+        paint
+    }
+
+    fn fill(&mut self, path: &Path, c: [u8; 3], a: f32, at: Transform) {
+        let paint = self.paint(c, a);
+        let tr = self.group.pre_concat(at);
+        self.px.fill_path(path, &paint, FillRule::Winding, tr, None);
+    }
+
+    fn shadow(&mut self, g: &Glyph, a: f32) {
+        let at = g.at.pre_translate(0.0, 0.05 * UNIT);
+        for (path, k) in g.shape.halo.iter().zip([0.1, 0.16, 0.24]) {
+            if let Some(p) = path {
+                self.fill(p, [0; 3], k * a * g.alpha, at);
             }
         }
     }
+
+    fn text(&mut self, g: &Glyph, c: [u8; 3], a: f32) {
+        if let Some(p) = &g.shape.fill {
+            self.fill(p, c, a * g.alpha, g.at);
+        }
+    }
+
+    /// Letters only where the plates are, or only where they are not, inside `r`.
+    fn clipped(&mut self, r: Rect, on: &[Path], glyphs: &[Glyph], c: [u8; 3], within: bool) {
+        let Some((x, y, w, h)) = area(self.group, r, self.px.width(), self.px.height()) else {
+            return;
+        };
+        let (Some(mut mask), Some(mut layer)) = (Mask::new(w, h), Pixmap::new(w, h)) else {
+            return;
+        };
+        let tr = self.group.post_translate(-x as f32, -y as f32);
+        for p in on {
+            mask.fill_path(p, FillRule::Winding, true, tr);
+        }
+        if !within {
+            mask.invert();
+        }
+        for g in glyphs {
+            if let Some(p) = &g.shape.fill {
+                let (paint, at) = (self.paint(c, g.alpha), tr.pre_concat(g.at));
+                layer.fill_path(p, &paint, FillRule::Winding, at, Some(&mask));
+            }
+        }
+        self.lay(&layer, x, y, 1.0);
+    }
+
+    fn lay(&mut self, layer: &Pixmap, x: i32, y: i32, opacity: f32) {
+        let paint = PixmapPaint {
+            opacity,
+            ..PixmapPaint::default()
+        };
+        let id = Transform::identity();
+        self.px.draw_pixmap(x, y, layer.as_ref(), &paint, id, None);
+    }
+
+    /// Coloured up to share `p` of the width, half white after it.
+    fn sung(&mut self, g: &Glyph, c: [u8; 3], p: f32) {
+        let edge = p * 1.12;
+        let stops = vec![
+            GradientStop::new((edge - 0.12).max(0.0), self.color(c, g.alpha)),
+            GradientStop::new(edge.min(1.0), self.color(WHITE, UNSUNG * g.alpha)),
+        ];
+        let (a, b) = (
+            Point::from_xy(0.0, 0.0),
+            Point::from_xy(g.shape.w * UNIT, 0.0),
+        );
+        let id = Transform::identity();
+        if let Some(path) = &g.shape.fill
+            && let Some(shader) = LinearGradient::new(a, b, stops, SpreadMode::Pad, id)
+        {
+            let paint = Paint {
+                shader,
+                ..Paint::default()
+            };
+            let tr = self.group.pre_concat(g.at);
+            self.px.fill_path(path, &paint, FillRule::Winding, tr, None);
+        }
+    }
+}
+
+/// One moment of a group, ready to be drawn.
+struct Scene<'a> {
+    caps: &'a Caps,
+    said: &'a [Word],
+    block: Block,
+    glyphs: Vec<Glyph>,
+    now: usize,
+    from: f64,
+    t: f64,
+}
+
+impl<'a> Scene<'a> {
+    fn new(caps: &'a Caps, said: &'a [Word], size: (f32, f32), from: f64, t: f64) -> Self {
+        let mut s = Self {
+            caps,
+            said,
+            block: arrange(said, caps, size),
+            glyphs: Vec::new(),
+            now: said.iter().rposition(|w| w.start <= t).unwrap_or(0),
+            from,
+            t,
+        };
+        s.spread();
+        s.glyphs = if caps.style == CapStyle::Typed {
+            s.typed_letters()
+        } else {
+            s.set_words()
+        };
+        s
+    }
+
+    fn place(&self, x: f32, y: f32) -> Transform {
+        let (em, k) = (self.block.size, self.block.size / UNIT);
+        // The middle of the letters sits on the middle of the line.
+        Transform::from_row(k, 0.0, 0.0, k, x, y + 0.34 * em)
+    }
+
+    /// Neighbours make way for a word that has grown.
+    fn spread(&mut self) {
+        let em = self.block.size;
+        for j in self.now.saturating_sub(1)..=self.now {
+            let s = word_pose(self.caps, self.said, j, self.now, em, self.t).s;
+            let (half, row) = (
+                self.block.spots[j].w / 2.0 + PAD * em,
+                self.block.spots[j].row,
+            );
+            let by = (half * (s - 1.0) - 0.3 * self.block.gap).max(0.0);
+            for (i, spot) in self.block.spots.iter_mut().enumerate() {
+                if spot.row == row && i != j {
+                    spot.x += if i < j { -by } else { by };
+                }
+            }
+        }
+    }
+
+    fn set_words(&self) -> Vec<Glyph> {
+        let mut out = Vec::new();
+        let em = self.block.size;
+        let (t, motion) = (self.t, self.caps.motion);
+        let count: usize = self.said.iter().map(|w| w.text.chars().count()).sum();
+        let step = LETTER.min((LETTERS - LETTER_IN) / count.saturating_sub(1).max(1) as f64);
+        let apart = motion == CapMotion::Letters && t < self.from + LETTERS;
+        let mut n = 0;
+        for (i, (s, w)) in self.block.spots.iter().zip(self.said).enumerate() {
+            let mut pose = word_pose(self.caps, self.said, i, self.now, em, t);
+            let mut alpha = 1.0;
+            if motion == CapMotion::Words {
+                let at = if i == 0 { self.from } else { w.start - 0.1 };
+                let p = part(t, at.max(self.from), 0.16);
+                pose.dy += (1.0 - out_cubic(p)) * 0.45 * em;
+                pose.s *= 0.8 + 0.2 * spring(p);
+                alpha = out_cubic(p);
+            }
+            let at = pose.about(s.x + s.w / 2.0, s.y);
+            let wide = s.shape.w;
+            if !apart {
+                out.push(Glyph {
+                    shape: s.shape.clone(),
+                    at: at.pre_concat(self.place(s.x, s.y)),
+                    alpha,
+                    word: i,
+                    off: 0.0,
+                    wide,
+                });
+                continue;
+            }
+            let mut off = 0.0;
+            for c in w.text.chars() {
+                let letter = shape(self.block.face, c.encode_utf8(&mut [0; 4]));
+                let e = out_cubic(part(t, self.from + n as f64 * step, LETTER_IN));
+                let y = s.y + (1.0 - e) * 0.45 * em;
+                let (next, x) = (off + letter.w, s.x + off * em);
+                out.push(Glyph {
+                    shape: letter,
+                    at: at.pre_concat(self.place(x, y)),
+                    alpha: e,
+                    word: i,
+                    off,
+                    wide,
+                });
+                off = next;
+                n += 1;
+            }
+        }
+        out
+    }
+
+    fn typed_letters(&self) -> Vec<Glyph> {
+        let mut out = Vec::new();
+        for (i, w) in self.said[..=self.now].iter().enumerate() {
+            let s = self.block.spots[i].clone();
+            let n = w.text.chars().count();
+            let p = part(self.t, w.start, w.end - w.start);
+            let typed = ((p * n as f32).floor() as usize + 1).min(n);
+            let mut off = 0.0;
+            for c in w.text.chars().take(typed) {
+                let letter = shape(self.block.face, c.encode_utf8(&mut [0; 4]));
+                let next = off + letter.w;
+                out.push(Glyph {
+                    shape: letter,
+                    at: self.place(s.x + off * self.block.size, s.y),
+                    alpha: 1.0,
+                    word: i,
+                    off,
+                    wide: s.shape.w,
+                });
+                off = next;
+            }
+        }
+        out
+    }
+
+    fn paint(&self, mut pen: Pen<'_, '_>) {
+        let (caps, t, em) = (self.caps, self.t, self.block.size);
+        let id = Transform::identity();
+        // Words and letters come in one by one, so the plates have to appear by themselves.
+        let solid = match caps.motion {
+            CapMotion::Words | CapMotion::Letters => part(t, self.from, 0.12),
+            _ => 1.0,
+        };
+        if caps.style == CapStyle::Plate {
+            let mut b = PathBuilder::new();
+            for &(x, y, wide) in &self.block.rows {
+                let row = Bar {
+                    l: x - 0.5 * em,
+                    r: x + wide + 0.5 * em,
+                    y,
+                    h: ROW * em,
+                };
+                row.put(&mut b, caps.shape, em * 1.33);
+            }
+            if let Some(path) = b.finish() {
+                pen.fill(&path, DARK, solid, id);
+            }
+        }
+        let (shadow, edge) = match caps.style {
+            CapStyle::Box => (1.0, 0.6),
+            CapStyle::Karaoke => (1.0, 0.85),
+            CapStyle::Single => (0.8, 1.0),
+            CapStyle::Plate => (0.0, 0.0),
+            CapStyle::Typed => (1.0, 0.0),
+            CapStyle::Quiet => (1.3, 0.0),
+        };
+        for g in &self.glyphs {
+            if shadow > 0.0 {
+                pen.shadow(g, shadow);
+            }
+            if edge > 0.0
+                && let Some(p) = &g.shape.edge
+            {
+                pen.fill(p, DARK, edge * g.alpha, g.at);
+            }
+        }
+        match caps.style {
+            CapStyle::Box => self.paint_plates(&mut pen, solid),
+            CapStyle::Karaoke => {
+                for g in &self.glyphs {
+                    let w = &self.said[g.word];
+                    let len = match caps.motion {
+                        CapMotion::Still => 0.0,
+                        _ => (w.end - w.start).max(0.08),
+                    };
+                    let p = part(t, w.start, len) * g.wide - g.off;
+                    let p = (p / g.shape.w.max(0.01)).clamp(0.0, 1.0);
+                    if p <= 0.0 {
+                        pen.text(g, WHITE, UNSUNG);
+                    } else if p >= 1.0 {
+                        pen.text(g, caps.tint, 1.0);
+                    } else {
+                        pen.sung(g, caps.tint, p);
+                    }
+                }
+            }
+            _ => {
+                for g in &self.glyphs {
+                    pen.text(g, WHITE, 1.0);
+                }
+            }
+        }
+        if caps.style == CapStyle::Typed {
+            self.caret(&mut pen);
+        }
+    }
+
+    fn paint_plates(&self, pen: &mut Pen<'_, '_>, solid: f32) {
+        let (caps, em) = (self.caps, self.block.size);
+        let id = Transform::identity();
+        let spots = &self.block.spots;
+        let (under, over) = plates(caps, self.said, spots, self.now, em, self.t);
+        for (path, a) in &under {
+            pen.fill(path, caps.tint, a * solid, id);
+        }
+        let bounds = over.iter().map(Path::bounds).reduce(|a, b| {
+            let (l, t) = (a.left().min(b.left()), a.top().min(b.top()));
+            let (r, b) = (a.right().max(b.right()), a.bottom().max(b.bottom()));
+            Rect::from_ltrb(l, t, r, b).unwrap_or(a)
+        });
+        if caps.plate == PlateFx::Frame {
+            let line = Stroke {
+                width: (0.075 * em).max(1.0),
+                line_join: LineJoin::Round,
+                ..Stroke::default()
+            };
+            if let Some(all) = self.reach() {
+                pen.clipped(all, &over, &self.glyphs, WHITE, false);
+            }
+            if let Some(r) = bounds {
+                pen.clipped(r, &over, &self.glyphs, caps.tint, true);
+            }
+            let paint = pen.paint(caps.tint, solid);
+            for path in &over {
+                pen.px.stroke_path(path, &paint, &line, pen.group, None);
+            }
+            return;
+        }
+        for g in &self.glyphs {
+            pen.text(g, WHITE, 1.0);
+        }
+        for path in &over {
+            pen.fill(path, caps.tint, solid, id);
+        }
+        if let Some(r) = bounds {
+            pen.clipped(r, &over, &self.glyphs, ink(caps.tint), true);
+        }
+    }
+
+    fn caret(&self, pen: &mut Pen<'_, '_>) {
+        let em = self.block.size;
+        let s = &self.block.spots[self.now];
+        let x = self
+            .glyphs
+            .iter()
+            .rfind(|g| g.word == self.now)
+            .map_or(s.x, |g| s.x + (g.off + g.shape.w) * em);
+        let idle = self.t - self.said[self.now].end;
+        if idle < 0.0 || idle.rem_euclid(0.8) < 0.45 {
+            let (high, wide) = (1.2 * em, (0.1 * em).max(1.5));
+            if let Some(r) = Rect::from_xywh(x + 0.12 * em, s.y - high / 2.0, wide, high) {
+                let path = PathBuilder::from_rect(r);
+                pen.fill(&path, self.caps.tint, 1.0, Transform::identity());
+            }
+        }
+    }
+
+    /// Everything the group may paint on, with room for words that move.
+    fn reach(&self) -> Option<Rect> {
+        let ([cx, cy, w, h], room) = (self.block.frame, 1.2 * self.block.size);
+        let (w, h) = (w / 2.0 + room, h / 2.0 + room);
+        Rect::from_ltrb(cx - w, cy - h, cx + w, cy + h)
+    }
+}
+
+/// Subtitles of moment `t` over the picture. Words cut out of the video must be gone already,
+/// see [`kept`]: then nothing said before a cut stays up after it for longer than its hold.
+pub fn draw(px: &mut PixmapMut<'_>, words: &[Word], caps: &Caps, t: f64, bgr: bool) {
+    let Some((said, from, to)) = shown(words, caps, t) else {
+        return;
+    };
+    let (w, h) = (px.width(), px.height());
+    let scene = Scene::new(caps, said, (w as f32, h as f32), from, t);
+    let [cx, cy, ..] = scene.block.frame;
+    let (motion, alpha) = entrance(caps, &scene.block, t, from, to, said[said.len() - 1].end);
+    let group = Transform::from_rotate_at(caps.angle, cx, cy).pre_concat(motion);
+    if alpha >= 1.0 {
+        scene.paint(Pen { px, bgr, group });
+        return;
+    }
+    // Faded as one picture, so the letters under a plate do not show through.
+    let Some((x, y, w, h)) = scene.reach().and_then(|r| area(group, r, w, h)) else {
+        return;
+    };
+    let Some(mut layer) = Pixmap::new(w, h) else {
+        return;
+    };
+    scene.paint(Pen {
+        px: &mut layer.as_mut(),
+        bgr,
+        group: group.post_translate(-x as f32, -y as f32),
+    });
+    Pen { px, bgr, group }.lay(&layer, x, y, alpha.max(0.0));
 }
 
 #[cfg(test)]
@@ -658,6 +1358,7 @@ mod tests {
             start,
             end,
             text: text.into(),
+            at: None,
         }
     }
 
@@ -790,6 +1491,152 @@ mod tests {
         draw(&mut pm.as_mut(), &odd, &Caps::default(), 0.0, false);
     }
 
+    #[test]
+    fn a_placed_line_keeps_its_place() {
+        let mut w = said();
+        place_line(&mut w, 0..4, Some((0.2, 0.3)));
+        assert_eq!(w[0].at, Some((0.2, 0.3)));
+        assert!(w[1..].iter().all(|w| w.at.is_none()));
+        let cut = kept(&w, &[(0.9, 9.0)]);
+        assert_eq!((cut[0].text.as_str(), cut[0].at), ("сделать", w[0].at));
+        assert!(cut[1..].iter().all(|w| w.at.is_none()));
+        assert!(kept(&w, &[(2.05, 9.0)]).iter().all(|w| w.at.is_none()));
+        set_text(&mut w, 0..4, "вот это можно сделать");
+        assert_eq!((w[0].text.as_str(), w[0].at), ("вот", Some((0.2, 0.3))));
+        assert!(w[1..].iter().all(|w| w.at.is_none()));
+        w[2].at = Some((0.9, 0.9));
+        assert_eq!(groups(&w, 4)[..2], [0..2, 2..4]);
+        place_line(&mut w, 0..4, None);
+        assert!(w.iter().all(|w| w.at.is_none()));
+        place_line(&mut w, 9..12, Some((0.0, 0.0)));
+    }
+
+    #[test]
+    fn the_frame_holds_what_is_painted() {
+        let places = [
+            (0.5, 0.72, 0.0),
+            (0.05, 0.05, 0.0),
+            (0.95, 0.95, 30.0),
+            (0.2, 0.5, -20.0),
+            (0.9, 0.3, 12.0),
+        ];
+        for (pw, ph) in [(270u32, 480u32), (480, 270)] {
+            let (fw, fh) = (pw as f32, ph as f32);
+            for &style in CapStyle::ALL {
+                for (x, y, angle) in places {
+                    let angle: f32 = angle;
+                    let mut w = said();
+                    place_line(&mut w, 0..4, Some((x, y)));
+                    let caps = Caps {
+                        style,
+                        angle,
+                        motion: CapMotion::Still,
+                        ..Caps::default()
+                    };
+                    let info = format!("{style:?} {pw}x{ph} {x} {y} {angle}");
+                    assert!(frame_of((fw, fh), &w, &caps, -1.0).is_none());
+                    let [cx, cy, bw, bh] = frame_of((fw, fh), &w, &caps, 1.9).unwrap();
+                    let (sin, cos) = angle.to_radians().sin_cos();
+                    let tw = (bw * cos + bh * sin.abs()) / 2.0;
+                    let th = (bw * sin.abs() + bh * cos) / 2.0;
+                    let (mx, my) = (fw * 0.019, fh * 0.019);
+                    assert!(cx - tw >= mx && cx + tw <= fw - mx, "{info}");
+                    assert!(cy - th >= my && cy + th <= fh - my, "{info}");
+                    let mut pm = Pixmap::new(pw, ph).unwrap();
+                    draw(&mut pm.as_mut(), &w, &caps, 1.9, false);
+                    let mut far = 0.0f32;
+                    for (i, p) in pm.pixels().iter().enumerate() {
+                        if p.alpha() < 100 {
+                            continue;
+                        }
+                        let dx = (i as u32 % pw) as f32 + 0.5 - cx;
+                        let dy = (i as u32 / pw) as f32 + 0.5 - cy;
+                        let (u, v) = (dx * cos + dy * sin, dy * cos - dx * sin);
+                        assert!(u.abs() <= bw / 2.0 + 3.0, "{info}: {u} of {bw}");
+                        assert!(v.abs() <= bh / 2.0 + 3.0, "{info}: {v} of {bh}");
+                        far = far.max(u.abs());
+                    }
+                    assert!(far >= bw * 0.3, "{info}: {far} of {bw}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_plate_draws_at_any_time() {
+        let w = said();
+        for &plate in PlateFx::ALL {
+            for &shape in PlateShape::ALL {
+                for &word in WordFx::ALL {
+                    let caps = Caps {
+                        plate,
+                        shape,
+                        word,
+                        size: 2.0,
+                        angle: 7.0,
+                        ..Caps::default()
+                    };
+                    for t in [0.0, 0.03, 0.5, 0.55, 1.0, 1.05, 1.12, 1.5, 1.98, 2.05] {
+                        let mut pm = Pixmap::new(108, 192).unwrap();
+                        draw(&mut pm.as_mut(), &w, &caps, t, true);
+                        let seen = pm.data().iter().any(|&b| b != 0);
+                        assert!(seen || t < 0.01, "{plate:?} {shape:?} {word:?} {t}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn letters_are_never_grey_under_a_moving_plate() {
+        let w = said();
+        for &plate in PlateFx::ALL {
+            let caps = Caps {
+                plate,
+                ..Caps::default()
+            };
+            let grey = |t: f64| {
+                let mut pm = Pixmap::new(1080, 600).unwrap();
+                pm.fill(Color::BLACK);
+                draw(&mut pm.as_mut(), &w, &caps, t, false);
+                pm.pixels()
+                    .iter()
+                    .filter(|p| {
+                        let (r, g, b) = (p.red(), p.green(), p.blue());
+                        r.abs_diff(g) < 14 && g.abs_diff(b) < 14 && (90..200).contains(&g)
+                    })
+                    .count()
+            };
+            let calm = grey(0.85);
+            for t in [0.52, 0.55, 0.58] {
+                let n = grey(t);
+                assert!(n <= calm * 3 / 2 + 100, "{plate:?} {t}: {n}, calm {calm}");
+            }
+        }
+    }
+
+    #[test]
+    fn still_means_still() {
+        let w = said();
+        for &plate in PlateFx::ALL {
+            for &word in WordFx::ALL {
+                let caps = Caps {
+                    plate,
+                    word,
+                    motion: CapMotion::Still,
+                    ..Caps::default()
+                };
+                let shot = |t: f64| {
+                    let mut pm = Pixmap::new(192, 108).unwrap();
+                    draw(&mut pm.as_mut(), &w, &caps, t, false);
+                    pm.take()
+                };
+                assert!(shot(0.5) == shot(0.85), "{plate:?} {word:?}");
+                assert!(shot(0.45) != shot(0.5), "{plate:?} {word:?}");
+            }
+        }
+    }
+
     /// `SNAP_PREVIEW=<dir> cargo test -p snapling-core render_captions -- --ignored`
     #[test]
     #[ignore]
@@ -815,5 +1662,72 @@ mod tests {
                 }
             }
         }
+        let mut slowest = (std::time::Duration::ZERO, String::new());
+        let mut shot = |caps: &Caps, (pw, ph): (u32, u32), t: f64, name: &str| {
+            let mut pm = Pixmap::new(pw, ph).unwrap();
+            pm.fill(Color::from_rgba8(0x5B, 0x6B, 0x62, 255));
+            let from = std::time::Instant::now();
+            draw(&mut pm.as_mut(), &w, caps, t, false);
+            let took = from.elapsed();
+            if ph == 1920 && took > slowest.0 {
+                slowest = (took, format!("{name} {t}"));
+            }
+            pm
+        };
+        let big = Caps {
+            size: 3.2,
+            ..Caps::default()
+        };
+        let spots = arrange(&w[..4], &big, (640.0, 240.0)).spots;
+        let next = |same: bool| {
+            let i = (1..4).find(|&i| (spots[i].row == spots[i - 1].row) == same);
+            i.map_or(0.5, |i| w[i].start) - 0.04
+        };
+        let mut strips = Vec::new();
+        for &plate in PlateFx::ALL {
+            let caps = Caps {
+                plate,
+                ..big.clone()
+            };
+            strips.push((format!("plate-{plate:?}-word"), caps.clone(), next(true)));
+            strips.push((format!("plate-{plate:?}-line"), caps, next(false)));
+        }
+        for &shape in PlateShape::ALL {
+            let caps = Caps {
+                shape,
+                ..big.clone()
+            };
+            strips.push((format!("shape-{shape:?}"), caps, next(true)));
+        }
+        for &word in WordFx::ALL {
+            let caps = Caps {
+                word,
+                ..big.clone()
+            };
+            strips.push((format!("word-{word:?}"), caps, next(true)));
+        }
+        for &motion in CapMotion::ALL {
+            let caps = Caps {
+                motion,
+                ..big.clone()
+            };
+            strips.push((format!("motion-{motion:?}"), caps, 0.0));
+        }
+        for (name, caps, from) in &strips {
+            let full = Caps {
+                size: 1.0,
+                ..caps.clone()
+            };
+            let mut data = Vec::new();
+            for i in 0..8 {
+                let t = from + f64::from(i) * 0.04;
+                data.extend_from_slice(shot(caps, (640, 240), t, name).data());
+                shot(&full, (1080, 1920), t, name);
+            }
+            let kind = image::ExtendedColorType::Rgba8;
+            let file = dir.join(format!("{name}.png"));
+            image::save_buffer(file, &data, 640, 240 * 8, kind).unwrap();
+        }
+        println!("slowest 1080x1920: {slowest:?}");
     }
 }

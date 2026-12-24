@@ -282,6 +282,12 @@ fn label(paint: &Painter, rect: Rect, text: &str, color: Color32, glyph: Option<
     paint.galley(at, g, color);
 }
 
+/// The pin of a subtitle block with a place of its own.
+fn pin_at(block: Rect) -> Option<Rect> {
+    let at = block.left_top() + vec2(10.0, 0.0);
+    (block.width() > 44.0).then(|| Rect::from_min_size(at, vec2(18.0, LANE_H)))
+}
+
 fn block(ui: &egui::Ui, paint: &Painter, rect: Rect, on: f32, hover: bool) {
     let p = ui::pal(ui.ctx());
     let quiet = p.text.gamma_multiply(if hover { 0.16 } else { 0.1 });
@@ -387,9 +393,22 @@ impl Timeline {
 
         let mut seek = None;
         let under = mouse.filter(|_| over).map_or((Pick::None, None), hit);
-        if let Some(m) = mouse
-            && over
-            && ctx.input(|i| i.pointer.primary_pressed())
+        let pin = mouse.filter(|_| over).and_then(|m| {
+            let s = studio.as_ref()?;
+            let on = |l: &&(Range<usize>, Seg)| {
+                let part = Rect::from_x_y_ranges(x(l.1.start)..=x(l.1.end), lane(1.0).y_range());
+                pin_at(part).is_some_and(|p| p.contains(m)) && s.pinned(&l.0)
+            };
+            said.iter().find(on).map(|l| l.0.clone())
+        });
+        let pressed = over && ctx.input(|i| i.pointer.primary_pressed());
+        if pressed
+            && let Some(line) = &pin
+            && let Some(s) = studio.as_mut()
+        {
+            s.unpin(line.clone());
+        } else if let Some(m) = mouse
+            && pressed
         {
             if m.y >= strip.top() {
                 self.pick = under.0;
@@ -479,6 +498,7 @@ impl Timeline {
             }
             Some(Drag::Block(..)) => Some(CursorIcon::Grabbing),
             Some(Drag::Head) => None,
+            None if pin.is_some() => Some(CursorIcon::PointingHand),
             None => match under {
                 (Pick::None, _) => None,
                 (_, Some(_)) => Some(CursorIcon::ResizeHorizontal),
@@ -573,8 +593,16 @@ impl Timeline {
                     block(ui, &paint, part, on, under.0 == pick);
                     let gone = s.words[range.clone()].iter().all(|w| s.gone(w));
                     let color = p.text.gamma_multiply(if gone { 0.35 } else { 1.0 });
+                    let mut room = part;
+                    if let Some(pin) = pin_at(part)
+                        && s.pinned(&range)
+                    {
+                        let (mid, font) = (pin.center(), ui::icon_font(14.0));
+                        paint.text(mid, Align2::CENTER_CENTER, icon::PUSH_PIN, font, ACCENT);
+                        room.min.x = pin.right() - 4.0;
+                    }
                     let text: Vec<&str> = s.words[range].iter().map(|w| w.text.as_str()).collect();
-                    label(&paint, part, &text.join(" "), color, None);
+                    label(&paint, room, &text.join(" "), color, None);
                 }
             }
         }
@@ -737,6 +765,7 @@ mod tests {
             start,
             end,
             text: String::new(),
+            at: None,
         };
         let mut v = [word(1.0, 2.0), word(2.0, 3.0)];
         let seg = |start, end| Seg { start, end };

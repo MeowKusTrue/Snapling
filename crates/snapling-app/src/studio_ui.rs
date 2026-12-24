@@ -8,6 +8,7 @@ use snapling_core::cut::Edit;
 use snapling_core::look::{Layout, Look, Word};
 use snapling_core::studio::{self, Click, Motion, Plan, Seg, Track};
 use snapling_core::studio_comp::{CamFrame, Comp, Moment};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -80,6 +81,9 @@ impl Work {
         let mut words: Vec<Word> = serde_json::from_value(v["words"].clone()).ok()?;
         words.retain(|w| w.start >= 0.0 && w.end >= w.start && w.start < duration);
         words.sort_by(|a, b| a.start.total_cmp(&b.start));
+        for at in words.iter_mut().filter_map(|w| w.at.as_mut()) {
+            *at = inside(*at);
+        }
         Some(Self {
             edit,
             join: v["join"]
@@ -125,6 +129,11 @@ impl Work {
     }
 }
 
+/// Shares of the picture where the middle of subtitles may be.
+fn inside(at: (f32, f32)) -> (f32, f32) {
+    (at.0.clamp(0.05, 0.95), at.1.clamp(0.05, 0.95))
+}
+
 fn bytes(file: &Path) -> u64 {
     std::fs::metadata(file).map_or(0, |m| m.len())
 }
@@ -137,6 +146,8 @@ pub struct StudioUi {
     pub duration: f64,
     /// The camera recording beside the video.
     pub cam: Option<PathBuf>,
+    /// Moving the subtitles moves only the line under the playhead.
+    pub own: bool,
     motion: Arc<Motion>,
     pub clicks: Arc<[Click]>,
     /// The words that stay, made from `heard` and `cut`.
@@ -247,6 +258,7 @@ impl StudioUi {
             words,
             duration,
             cam: cam.is_file().then_some(cam),
+            own: false,
             motion,
         })
     }
@@ -273,6 +285,89 @@ impl StudioUi {
     /// Whether `w` is in a removed part.
     pub fn gone(&self, w: &Word) -> bool {
         !self.cut.iter().any(|r| w.start >= r.0 && w.start < r.1)
+    }
+
+    /// Pixels of the finished video.
+    pub fn size(&self) -> (f32, f32) {
+        let (w, h) = self.look.out_size(self.track.w, self.track.h);
+        (w.max(2) as f32, h.max(2) as f32)
+    }
+
+    /// The words up at second `t`.
+    pub fn line_at(&self, t: f64) -> Option<Range<usize>> {
+        let said = &self.said;
+        let list = captions::groups(said, captions::per(&self.look.caps));
+        let i = list.iter().rposition(|g| said[g.start].start <= t)?;
+        if t >= captions::span(said, &list, i).1 {
+            return None;
+        }
+        let find = |w: &Word| {
+            let same = |o: &Word| o.start == w.start && o.text == w.text;
+            self.words.iter().position(same)
+        };
+        let (from, to) = (find(&said[list[i].start])?, find(&said[list[i].end - 1])?);
+        (from <= to).then_some(from..to + 1)
+    }
+
+    /// Centre, width and height of the subtitles at `t` in pixels of [`Self::size`], not turned.
+    pub fn frame(&self, t: f64) -> Option<[f32; 4]> {
+        if !self.look.caps.on {
+            return None;
+        }
+        let line = captions::kept(&self.words[self.line_at(t)?], &self.cut);
+        captions::frame_of(self.size(), &line, &self.look.caps, t)
+    }
+
+    /// Whether the line has a place of its own.
+    pub fn pinned(&self, line: &Range<usize>) -> bool {
+        self.words[line.clone()].iter().any(|w| w.at.is_some())
+    }
+
+    /// Takes the line back to the common place.
+    pub fn unpin(&mut self, line: Range<usize>) {
+        for w in &mut self.words[line] {
+            w.at = None;
+        }
+    }
+
+    /// The line that moves alone at `t`: with a place of its own already or by `own`.
+    pub fn alone(&self, t: f64) -> Option<Range<usize>> {
+        self.line_at(t)
+            .filter(|l| self.own || self.words[l.start].at.is_some())
+    }
+
+    /// Where the subtitles of `t` are set to be, shares of the picture.
+    pub fn spot(&self, t: f64) -> (f32, f32) {
+        let c = &self.look.caps;
+        self.line_at(t)
+            .and_then(|l| self.words[l.start].at)
+            .unwrap_or((c.x, c.y))
+    }
+
+    pub fn set_spot(&mut self, t: f64, at: (f32, f32)) {
+        let at = inside(at);
+        if let Some(line) = self.alone(t) {
+            captions::place_line(&mut self.words, line, Some(at));
+        } else if !self.own {
+            (self.look.caps.x, self.look.caps.y) = at;
+        }
+    }
+
+    /// Puts the middle of the subtitles seen at `t` to `to`, shares of the picture, as near as
+    /// they fit.
+    pub fn move_to(&mut self, t: f64, to: (f32, f32)) {
+        let (w, h) = self.size();
+        for _ in 0..8 {
+            let Some([x, y, ..]) = self.frame(t) else {
+                return;
+            };
+            let (dx, dy) = (to.0 - x / w, to.1 - y / h);
+            if dx.abs().max(dy.abs()) < 1e-5 {
+                return;
+            }
+            let was = self.spot(t);
+            self.set_spot(t, (was.0 + dx, was.1 + dy));
+        }
     }
 
     /// Keeps the look for the next launch.
@@ -336,6 +431,7 @@ mod tests {
                 start: 0.5,
                 end: 0.9,
                 text: "да".into(),
+                at: Some((0.2, 0.3)),
             }],
             look: Look::default(),
         };

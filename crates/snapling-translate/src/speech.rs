@@ -317,6 +317,7 @@ fn merge(tokens: &[Token], vocab: &[String], frame: f64, from: f64, out: &mut Ve
                 start,
                 end,
                 text: text.to_string(),
+                at: None,
             }),
         }
         fresh = false;

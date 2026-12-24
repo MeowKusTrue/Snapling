@@ -154,6 +154,7 @@ mod live {
             start: 0.5,
             end: 1.5,
             text: "Snapling".into(),
+            at: None,
         }];
         let dst = std::env::temp_dir().join("snapling-studio.mp4");
         let t0 = Instant::now();

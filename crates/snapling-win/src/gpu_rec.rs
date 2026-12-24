@@ -648,7 +648,8 @@ pub(crate) fn record(
     use snapling_core::config::Encoder;
     let hw = mode != "sw" && rec.encoder != Encoder::Software && dst.0 <= 4096 && dst.1 <= 4096;
     let need_hw = (need_hw && rec.encoder != Encoder::Software) || rec.encoder == Encoder::Hardware;
-    let gop = if matches!(dest, Dest::Stream(_)) {
+    // The studio jumps around in the video.
+    let gop = if rec.studio || matches!(dest, Dest::Stream(_)) {
         fps
     } else if rec.keyframe_secs > 0 {
         fps * rec.keyframe_secs.min(10)

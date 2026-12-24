@@ -29,6 +29,14 @@ const DEBOUNCE: Duration = Duration::from_millis(300);
 const WRITE_AFTER: Duration = Duration::from_millis(600);
 const UNDO_MAX: usize = 100;
 const VOLUME_KEY: &str = "cut-volume";
+/// Edges of the free part of a TikTok picture that is 200 wide.
+const ZONE: [f32; 4] = [6.0, 36.0, 158.0, 298.0];
+const ARROWS: [(Key, f32, f32); 4] = [
+    (Key::ArrowLeft, -1.0, 0.0),
+    (Key::ArrowRight, 1.0, 0.0),
+    (Key::ArrowUp, 0.0, -1.0),
+    (Key::ArrowDown, 0.0, 1.0),
+];
 /// Text on orange.
 const INK: Color32 = Color32::from_rgb(0x0E, 0x0E, 0x10);
 
@@ -164,6 +172,108 @@ struct Shot {
     out: (u32, u32),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Grab {
+    Move,
+    Size,
+    Turn,
+}
+
+/// The subtitles as they were when the pointer went down on them.
+#[derive(Clone, Copy)]
+struct Grip {
+    grab: Grab,
+    from: Pos2,
+    mid: Pos2,
+    size: f32,
+    angle: f32,
+}
+
+/// The subtitles on the stage: middle and half the size in points, turn in radians.
+struct Block {
+    mid: Pos2,
+    half: Vec2,
+    angle: f32,
+}
+
+impl Block {
+    fn new(frame: [f32; 4], size: (f32, f32), angle: f32, pic: Rect) -> Self {
+        let [x, y, w, h] = frame;
+        let k = pic.size() / vec2(size.0, size.1);
+        Self {
+            mid: pic.min + vec2(x, y) * k,
+            half: vec2(w, h) * k / 2.0 + vec2(4.0, 4.0),
+            angle: angle.to_radians(),
+        }
+    }
+
+    fn turned(&self, v: Vec2) -> Pos2 {
+        self.mid + egui::emath::Rot2::from_angle(self.angle) * v
+    }
+
+    fn corners(&self) -> [Pos2; 4] {
+        let (x, y) = (self.half.x, self.half.y);
+        [(-x, -y), (x, -y), (x, y), (-x, y)].map(|(x, y)| self.turned(vec2(x, y)))
+    }
+
+    /// Where the turning handle hangs: above, or below when there is no room.
+    fn knob(&self, room: Rect) -> Pos2 {
+        let far = self.half.y + 22.0;
+        let up = self.turned(vec2(0.0, -far));
+        if room.shrink(8.0).contains(up) {
+            up
+        } else {
+            self.turned(vec2(0.0, far))
+        }
+    }
+
+    fn grab(&self, at: Pos2, handles: bool, room: Rect) -> Option<Grab> {
+        if handles && self.knob(room).distance(at) < 11.0 {
+            return Some(Grab::Turn);
+        }
+        if handles && self.corners().iter().any(|c| c.distance(at) < 10.0) {
+            return Some(Grab::Size);
+        }
+        let v = egui::emath::Rot2::from_angle(-self.angle) * (at - self.mid);
+        (v.x.abs() <= self.half.x && v.y.abs() <= self.half.y).then_some(Grab::Move)
+    }
+
+    /// Half the size of the upright box around it.
+    fn around(&self) -> Vec2 {
+        let (sin, cos) = self.angle.sin_cos();
+        let (x, y) = (self.half.x, self.half.y);
+        vec2(
+            (x * cos).abs() + (y * sin).abs(),
+            (x * sin).abs() + (y * cos).abs(),
+        )
+    }
+}
+
+/// Where a middle at `at` jumps to and the guide line it jumps for: the centre, the thirds or a
+/// side of the block, `half` long, on one of `edges`.
+fn snap(at: f32, half: f32, edges: Option<(f32, f32)>, reach: f32) -> Option<(f32, f32)> {
+    let lines = [0.5, 1.0 / 3.0, 2.0 / 3.0].map(|l| (l, l));
+    let sides = edges.map(|(a, b)| [(a + half, a), (b - half, b)]);
+    lines
+        .into_iter()
+        .chain(sides.into_iter().flatten())
+        .filter(|l| (l.0 - at).abs() <= reach)
+        .min_by(|a, b| (a.0 - at).abs().total_cmp(&(b.0 - at).abs()))
+}
+
+/// Degrees a turn stops at: level when near it, every 15 when `even`.
+fn turn(deg: f32, even: bool) -> f32 {
+    let deg = (deg + 180.0).rem_euclid(360.0) - 180.0;
+    let deg = if even {
+        (deg / 15.0).round() * 15.0
+    } else if deg.abs() < 2.0 {
+        0.0
+    } else {
+        deg
+    };
+    deg.clamp(-30.0, 30.0)
+}
+
 struct Cutter {
     src: PathBuf,
     /// Pixels of the recording.
@@ -194,6 +304,9 @@ struct Cutter {
     muted: bool,
     /// The TikTok buttons drawn over the picture.
     safe: bool,
+    /// The subtitles are selected on the stage.
+    chosen: bool,
+    grip: Option<Grip>,
     undo: Vec<Work>,
     redo: Vec<Work>,
     kept: Work,
@@ -268,6 +381,8 @@ impl Cutter {
             volume: sound.first().map_or(1.0, |v| v.clamp(0.0, 1.0)),
             muted: sound.get(1).is_some_and(|m| *m != 0.0),
             safe: false,
+            chosen: false,
+            grip: None,
             undo: Vec::new(),
             redo: Vec::new(),
             clean: kept.clone(),
@@ -602,6 +717,17 @@ impl Cutter {
         }
     }
 
+    /// Moves the subtitles by pixels of the finished video.
+    fn nudge(&mut self, x: f32, y: f32) {
+        let (w, h) = self.out_size();
+        if let Some(s) = &mut self.studio
+            && let Some([cx, cy, ..]) = s.frame(self.pos)
+        {
+            let (sw, sh) = s.size();
+            s.move_to(self.pos, (cx / sw + x / w as f32, cy / sh + y / h as f32));
+        }
+    }
+
     /// Removes what is picked on the timeline, or the piece under the playhead.
     fn delete(&mut self) {
         let pieces = self.edit.pieces();
@@ -663,10 +789,14 @@ impl Cutter {
         let hit = |k: Key| chord(k, Modifiers::NONE);
         if !egui::Popup::is_any_open(ctx) && hit(Key::Escape) {
             self.commit();
-            if self.asking || self.kept == self.clean {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            if self.chosen && !self.asking {
+                self.chosen = false;
+            } else {
+                if self.asking || self.kept == self.clean {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                self.asking = true;
             }
-            self.asking = true;
         }
         if chord(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT) | chord(Key::Y, Modifiers::COMMAND)
         {
@@ -674,6 +804,22 @@ impl Cutter {
         }
         if chord(Key::Z, Modifiers::COMMAND) {
             self.undo();
+        }
+        let picked = self.chosen
+            && !self.playing
+            && !ctx.egui_wants_keyboard_input()
+            && self
+                .studio
+                .as_ref()
+                .is_some_and(|s| s.frame(self.pos).is_some());
+        if picked {
+            for (key, x, y) in ARROWS {
+                if chord(key, Modifiers::SHIFT) {
+                    self.nudge(x * 10.0, y * 10.0);
+                } else if hit(key) {
+                    self.nudge(x, y);
+                }
+            }
         }
         // Space and arrows belong to a focused button or slider.
         if !ctx.egui_wants_keyboard_input() {
@@ -1085,6 +1231,121 @@ impl Cutter {
         self.tools(ui);
     }
 
+    /// The subtitles under the pointer: outline, handles and everything they are dragged by. The
+    /// answer is whether they are up and whether the pointer is theirs.
+    fn subtitles(&mut self, ui: &egui::Ui, r: &Response, pic: Rect) -> (bool, bool) {
+        let ctx = ui.ctx().clone();
+        let quiet = !r.hovered() && !self.chosen && self.grip.is_none();
+        if quiet || self.saving.is_some() {
+            self.grip = None;
+            return (false, false);
+        }
+        if self.grip.is_some() && (r.dragged() || r.clicked()) {
+            if self.playing {
+                self.pause();
+            }
+            self.chosen = true;
+        }
+        let Some(s) = self.studio.as_mut() else {
+            return (false, false);
+        };
+        let Some(frame) = s.frame(self.pos) else {
+            self.grip = None;
+            return (false, false);
+        };
+        let size = s.size();
+        let room = r.rect;
+        let block = Block::new(frame, size, s.look.caps.angle, pic);
+        let hover = r.hover_pos().and_then(|m| {
+            let found = block.grab(m, self.chosen, room);
+            found.map(|grab| (grab, m))
+        });
+        let (pointer, pressed, down, keys) = ctx.input(|i| {
+            let p = &i.pointer;
+            let at = p.interact_pos();
+            (at, p.primary_pressed(), p.primary_down(), i.modifiers)
+        });
+        if pressed && r.is_pointer_button_down_on() {
+            self.grip = pointer.and_then(|from| {
+                Some(Grip {
+                    grab: block.grab(from, self.chosen, room)?,
+                    from,
+                    mid: block.mid,
+                    size: s.look.caps.size,
+                    angle: s.look.caps.angle,
+                })
+            });
+        }
+        let mut guides = (None, None);
+        if let (Some(g), Some(m)) = (self.grip, pointer)
+            && r.dragged()
+        {
+            match g.grab {
+                Grab::Move => {
+                    let to = (g.mid + (m - g.from) - pic.min) / pic.size();
+                    let (half, reach) = (block.around() / pic.size(), vec2(6.0, 6.0) / pic.size());
+                    let tall = s.look.format == Format::Tall;
+                    let high = 200.0 * size.1 / size.0;
+                    let x = tall.then_some((ZONE[0] / 200.0, ZONE[2] / 200.0));
+                    let y = tall.then_some((ZONE[1] / high, ZONE[3] / high));
+                    if !keys.alt {
+                        guides = (
+                            snap(to.x, half.x, x, reach.x),
+                            snap(to.y, half.y, y, reach.y),
+                        );
+                    }
+                    let at = |g: Option<(f32, f32)>, free: f32| g.map_or(free, |g| g.0);
+                    s.move_to(self.pos, (at(guides.0, to.x), at(guides.1, to.y)));
+                }
+                Grab::Size => {
+                    let k = m.distance(g.mid) / g.from.distance(g.mid).max(1.0);
+                    s.look.caps.size = (g.size * k).clamp(0.5, 2.0);
+                }
+                Grab::Turn => {
+                    let by = (m - g.mid).angle() - (g.from - g.mid).angle();
+                    s.look.caps.angle = turn(g.angle + by.to_degrees(), keys.shift);
+                }
+            }
+        }
+        if r.clicked()
+            && self.grip.is_some()
+            && let Some(line) = s.line_at(self.pos)
+        {
+            self.timeline.pick = Pick::Line(line.start);
+            self.panel.open(Tab::Text);
+        }
+        let taken = self.grip.is_some() || hover.is_some();
+        let grab = self.grip.map(|g| g.grab).or(hover.map(|h| h.0));
+        if let (Some(grab), Some(m)) = (grab, pointer) {
+            let d = m - block.mid;
+            ctx.set_cursor_icon(match grab {
+                Grab::Move => CursorIcon::Move,
+                Grab::Size if d.x * d.y > 0.0 => CursorIcon::ResizeNwSe,
+                Grab::Size => CursorIcon::ResizeNeSw,
+                Grab::Turn if self.grip.is_some() => CursorIcon::Grabbing,
+                Grab::Turn => CursorIcon::Grab,
+            });
+        }
+        if taken || (self.chosen && !self.playing) {
+            let block = s.frame(self.pos).map_or(block, |frame| {
+                Block::new(frame, size, s.look.caps.angle, pic)
+            });
+            let paint = ui.painter().with_clip_rect(room);
+            let line = Stroke::new(1.0, ACCENT);
+            if let Some((_, x)) = guides.0 {
+                paint.vline(pic.left() + x * pic.width(), pic.y_range(), line);
+            }
+            if let Some((_, y)) = guides.1 {
+                paint.hline(pic.x_range(), pic.top() + y * pic.height(), line);
+            }
+            draw_block(&paint, &block, self.chosen, room);
+        }
+        if !down {
+            self.grip = None;
+        }
+        (true, taken)
+    }
+
     fn stage(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let p = ui::pal(&ctx);
@@ -1100,15 +1361,20 @@ impl Cutter {
             None if self.error.is_empty() => ui::skeleton(ui, pic, 6.0),
             None => {}
         }
-        if r.clicked() && self.saving.is_none() {
-            self.toggle_play();
+        let (seen, taken) = self.subtitles(ui, &r, pic);
+        if r.clicked() && self.saving.is_none() && !taken {
+            if seen && self.chosen {
+                self.chosen = false;
+            } else {
+                self.toggle_play();
+            }
         }
         let idle = self.saving.is_none();
         let Some(s) = &mut self.studio else {
             return;
         };
-        let (part, held) = (r.drag_delta() / pic.size(), r.dragged() && idle);
-        let over = r.hover_pos().is_some_and(|m| pic.contains(m)) || held;
+        let (part, held) = (r.drag_delta() / pic.size(), r.dragged() && idle && !taken);
+        let over = r.hover_pos().is_some_and(|m| pic.contains(m) && !taken) || held;
         let split = s.look.format != Format::Wide && s.look.layout == look::Layout::CamTop;
         let guide = Stroke::new(1.5, Color32::from_white_alpha(if held { 220 } else { 120 }));
         match self.panel.tab {
@@ -1128,15 +1394,6 @@ impl Cutter {
                 } else {
                     CursorIcon::Grab
                 });
-            }
-            Tab::Text if !s.words.is_empty() && s.look.caps.on && over => {
-                let c = &mut s.look.caps;
-                if held {
-                    c.y = (c.y + part.y).clamp(0.1, 0.95);
-                    let y = pic.top() + c.y * pic.height();
-                    ui.painter().hline(pic.x_range(), y, guide);
-                }
-                ctx.set_cursor_icon(CursorIcon::ResizeVertical);
             }
             _ => {}
         }
@@ -1277,6 +1534,7 @@ fn said_after(edit: &Edit, words: &[Word]) -> Vec<Word> {
                 start,
                 end: start + (w.end - w.start) / edit.speed.max(0.1),
                 text: w.text,
+                at: w.at,
             })
         })
         .collect()
@@ -1373,6 +1631,36 @@ fn tool(ui: &mut egui::Ui, glyph: &str, text: &str, key: &str, small: bool) -> R
     }
 }
 
+/// The outline of the subtitles, with the handles when `chosen`.
+fn draw_block(paint: &egui::Painter, block: &Block, chosen: bool, room: Rect) {
+    let corners = block.corners();
+    let shade = Stroke::new(3.0, Color32::from_black_alpha(70));
+    let color = if chosen {
+        ACCENT
+    } else {
+        Color32::from_white_alpha(200)
+    };
+    let line = Stroke::new(1.0, color);
+    paint.add(egui::Shape::closed_line(corners.to_vec(), shade));
+    paint.add(egui::Shape::closed_line(corners.to_vec(), line));
+    if !chosen {
+        return;
+    }
+    let knob = block.knob(room);
+    let mid = |a: usize, b: usize| corners[a] + (corners[b] - corners[a]) / 2.0;
+    let (top, low) = (mid(0, 1), mid(3, 2));
+    let from = if knob.distance(top) < knob.distance(low) {
+        top
+    } else {
+        low
+    };
+    paint.line_segment([from, knob], line);
+    let rim = Stroke::new(1.5, ACCENT);
+    for (at, radius) in corners.into_iter().map(|c| (c, 4.5)).chain([(knob, 5.5)]) {
+        paint.circle(at, radius, Color32::WHITE, rim);
+    }
+}
+
 /// Where TikTok draws its buttons and text; only on the screen, never in the video.
 fn safe_zone(ui: &egui::Ui, pic: Rect, k: f32) {
     let s = pic.width() / 200.0;
@@ -1386,7 +1674,7 @@ fn safe_zone(ui: &egui::Ui, pic: Rect, k: f32) {
         let bar = Rect::from_min_size(at(12.0, y), vec2(w, 7.0) * s);
         paint.rect_filled(bar, 3.0 * s, white.gamma_multiply(a));
     }
-    let zone = Rect::from_min_max(at(6.0, 36.0), at(158.0, 298.0));
+    let zone = Rect::from_min_max(at(ZONE[0], ZONE[1]), at(ZONE[2], ZONE[3]));
     let path = [
         zone.left_top(),
         zone.right_top(),
@@ -1399,6 +1687,11 @@ fn safe_zone(ui: &egui::Ui, pic: Rect, k: f32) {
 }
 
 impl eframe::App for Cutter {
+    #[cfg(debug_assertions)]
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        ui::scripted_mouse(ctx, raw);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         ui::preview(&ctx);
@@ -1475,7 +1768,9 @@ impl eframe::App for Cutter {
             })
             .inner;
         self.message(&ctx, stage);
-        if !ctx.input(|i| i.pointer.any_down()) {
+        // A held arrow is one step back, like a drag.
+        let nudging = self.chosen && ctx.input(|i| ARROWS.iter().any(|a| i.key_down(a.0)));
+        if !nudging && !ctx.input(|i| i.pointer.any_down()) {
             self.commit();
         }
         if let Some(s) = self.studio.as_mut() {
@@ -1496,6 +1791,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn subtitles_stick_to_the_guides() {
+        assert_eq!(snap(0.49, 0.1, None, 0.02), Some((0.5, 0.5)));
+        assert_eq!(snap(0.42, 0.1, None, 0.02), None);
+        let (at, line) = snap(0.12, 0.1, Some((0.03, 0.79)), 0.02).unwrap();
+        assert!((at - 0.13).abs() < 1e-6 && line == 0.03);
+    }
+
+    #[test]
+    fn turns_stop_at_level_and_steps() {
+        assert_eq!(turn(1.5, false), 0.0);
+        assert_eq!(turn(-7.0, false), -7.0);
+        assert_eq!(turn(20.0, true), 15.0);
+        assert_eq!(turn(359.0, false), 0.0);
+        assert_eq!(turn(80.0, false), 30.0);
+    }
+
+    #[test]
     fn subtitles_follow_the_cuts() {
         let mut edit = Edit::new(10.0);
         edit.removed.push((2.0, 4.0));
@@ -1504,6 +1816,7 @@ mod tests {
             start,
             end: start + 1.0,
             text: String::new(),
+            at: None,
         };
         let out = said_after(&edit, &[word(1.0), word(3.0), word(6.0)]);
         let times: Vec<_> = out.iter().map(|w| (w.start, w.end)).collect();

@@ -427,7 +427,7 @@ impl CamFile {
                 sound: false,
                 split: false,
                 gpu: None,
-                gop: self.fps * 2,
+                gop: self.fps,
                 bitrate: 0,
                 audio_kbps: 0,
             })

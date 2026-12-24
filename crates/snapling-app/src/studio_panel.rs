@@ -10,7 +10,8 @@ use eframe::egui::{
 use egui_phosphor::regular as icon;
 use snapling_core::i18n::{n, t};
 use snapling_core::look::{
-    self, Bg, CapMotion, CapStyle, Caps, ClickFx, CursorStyle, Format, Look, Word,
+    self, Bg, CapMotion, CapStyle, Caps, ClickFx, CursorStyle, Format, Look, PlateFx, PlateShape,
+    Word, WordFx,
 };
 use snapling_core::studio::{self, Click, Sample, Shape, Track};
 use snapling_core::studio_comp::{Comp, Moment};
@@ -28,6 +29,8 @@ const H: u32 = 104;
 const CELL_H: f32 = 52.0;
 const FRAME: Duration = Duration::from_millis(33);
 const LOOP: f64 = 2.4;
+/// Speed of the chosen picture that moves by itself.
+const SLOW: f64 = 0.4;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Tab {
@@ -51,7 +54,8 @@ enum Sort {
     Bg,
     Cursor,
     Click,
-    Caps,
+    /// With the second of the resting picture.
+    Caps(f64),
 }
 
 /// One picture of a picker: the look it shows and how it moves under the pointer.
@@ -105,39 +109,103 @@ impl Demo {
         }
     }
 
-    fn caps(style: CapStyle, motion: CapMotion, tint: [u8; 3]) -> Self {
+    /// `rest`: the second that tells most about it.
+    fn caps(caps: Caps, rest: f64, moves: bool) -> Self {
+        let caps = Caps {
+            on: true,
+            size: 4.6,
+            words: 2,
+            x: 0.5,
+            y: 0.5,
+            angle: 0.0,
+            ..caps
+        };
         Self {
-            key: format!("caps {style:?}{motion:?}{tint:?}"),
-            sort: Sort::Caps,
-            moves: true,
+            key: format!("caps {caps:?}"),
+            sort: Sort::Caps(rest),
+            moves,
             look: Look {
                 bg: Bg::None,
-                caps: Caps {
-                    on: true,
-                    style,
-                    motion,
-                    size: 4.6,
-                    words: 2,
-                    y: 0.5,
-                    tint,
-                },
+                caps,
                 ..Look::default()
             },
         }
     }
 
-    /// The moment to show: `None` for the resting picture, else seconds under the pointer.
-    fn at(&self, hovered: Option<f64>) -> f64 {
+    fn style(style: CapStyle, c: &Caps) -> Self {
+        let boxed = style == CapStyle::Box;
+        let caps = Caps {
+            style,
+            plate: if boxed { c.plate } else { PlateFx::default() },
+            shape: c.shape,
+            tint: c.tint,
+            ..Caps::default()
+        };
+        Self::caps(caps, 0.85, true)
+    }
+
+    fn plate(plate: PlateFx, c: &Caps) -> Self {
+        let rest = match plate {
+            PlateFx::Glide | PlateFx::Stretch | PlateFx::Jump | PlateFx::Flip => 0.65,
+            PlateFx::Burst => 0.63,
+            PlateFx::Marker => 0.68,
+            PlateFx::Fill | PlateFx::Under | PlateFx::Frame | PlateFx::Trail => 0.85,
+        };
+        let caps = Caps {
+            motion: CapMotion::Fade,
+            plate,
+            shape: c.shape,
+            tint: c.tint,
+            ..Caps::default()
+        };
+        Self::caps(caps, rest, true)
+    }
+
+    fn word(word: WordFx, c: &Caps) -> Self {
+        let caps = Caps {
+            style: c.style,
+            motion: CapMotion::Fade,
+            shape: c.shape,
+            word,
+            tint: c.tint,
+            ..Caps::default()
+        };
+        Self::caps(caps, 0.72, word != WordFx::None)
+    }
+
+    fn motion(motion: CapMotion, c: &Caps) -> Self {
+        let caps = Caps {
+            style: c.style,
+            motion,
+            shape: c.shape,
+            tint: c.tint,
+            ..Caps::default()
+        };
+        let still = motion == CapMotion::Still;
+        Self::caps(caps, if still { 0.85 } else { 0.17 }, !still)
+    }
+
+    /// The moment to show: `None` for the resting picture, else seconds of its loop.
+    fn at(&self, moving: Option<f64>) -> f64 {
         match self.sort {
-            Sort::Bg => hovered.unwrap_or(0.0),
-            Sort::Cursor => LOOP + hovered.map_or(0.0, |s| s % LOOP),
-            Sort::Click => hovered.map_or(0.42, |s| s % 1.4),
-            Sort::Caps => hovered.map_or(0.85, |s| s % 1.9),
+            Sort::Bg => moving.unwrap_or(0.0),
+            Sort::Cursor => LOOP + moving.map_or(0.0, |s| s % LOOP),
+            Sort::Click => moving.map_or(0.42, |s| s % 1.4),
+            Sort::Caps(rest) => moving.map_or(rest, |s| s % 1.9),
         }
     }
 
     fn picture(&self, time: f64, held: &mut Option<(String, Comp)>) -> Option<egui::ColorImage> {
         let (w, h) = (W as f32, H as f32);
+        let caps = matches!(self.sort, Sort::Caps(_));
+        if let Some((key, comp)) = held
+            && caps
+            && key.starts_with("caps")
+            && *key != self.key
+        {
+            comp.set_look(&self.look);
+            key.clone_from(&self.key);
+        }
         if held.as_ref().is_none_or(|c| c.0 != self.key) {
             let comp = Comp::new((W, H), (W, H), (w, h), 2.0, &self.look, false)?;
             *held = Some((self.key.clone(), comp));
@@ -150,7 +218,7 @@ impl Demo {
             let px = match self.sort {
                 Sort::Bg if colors => [mix(201., 63., x), mix(139., 110., x), mix(75., 140., x)],
                 Sort::Bg => [0x20, 0x24, 0x2B],
-                Sort::Caps => [mix(91., 38., y), mix(107., 48., y), mix(98., 44., y)],
+                Sort::Caps(_) => [mix(91., 38., y), mix(107., 48., y), mix(98., 44., y)],
                 _ => [0x2A, 0x2C, 0x31],
             };
             frame.extend_from_slice(&[px[0], px[1], px[2], 255]);
@@ -173,7 +241,7 @@ impl Demo {
                         x: (f64::from(W) * (0.46 + sx)) as i32,
                         y: (f64::from(H) * (0.36 + sy)) as i32,
                         buttons: 0,
-                        shape: if matches!(self.sort, Sort::Bg | Sort::Caps) {
+                        shape: if matches!(self.sort, Sort::Bg | Sort::Caps(_)) {
                             Shape::Hidden
                         } else {
                             Shape::Arrow
@@ -192,6 +260,7 @@ impl Demo {
             start,
             end,
             text: text.into(),
+            at: None,
         };
         let words = [word(0.1, 0.5, t("это")), word(0.6, 1.1, t("просто"))];
         let moment = Moment {
@@ -208,11 +277,7 @@ impl Demo {
             } else {
                 &[]
             },
-            words: if self.sort == Sort::Caps {
-                &words[..]
-            } else {
-                &[]
-            },
+            words: if caps { &words[..] } else { &[] },
             cam: None,
         };
         let mut out = Vec::new();
@@ -222,10 +287,18 @@ impl Demo {
     }
 }
 
+struct Cell {
+    tex: TextureHandle,
+    drawn: Instant,
+    seen: Instant,
+    /// Shows the resting picture.
+    rest: bool,
+}
+
 pub struct Panel {
     pub tab: Tab,
     turned: Instant,
-    cells: HashMap<String, TextureHandle>,
+    cells: HashMap<String, Cell>,
     /// The picture under the pointer and since when.
     hover: Option<(String, Instant)>,
     comp: Option<(String, Comp)>,
@@ -291,7 +364,7 @@ fn slider(
     v: &mut f32,
     range: RangeInclusive<f32>,
     step: f64,
-) {
+) -> Response {
     let p = ui::pal(ui.ctx());
     ui.horizontal(|ui| {
         ui.label(RichText::new(title).color(p.soft));
@@ -304,6 +377,7 @@ fn slider(
     let r = rail(ui, v, range, step, width);
     r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Slider, true, title));
     ui.add_space(4.0);
+    r
 }
 
 fn switch(ui: &mut egui::Ui, title: &str, on: &mut bool) {
@@ -442,7 +516,7 @@ impl Panel {
         pos: f64,
         srt: &mut bool,
     ) -> Option<f64> {
-        self.budget = 2;
+        self.budget = 3;
         let k = (self.turned.elapsed().as_secs_f32() / 0.16).min(1.0);
         if k < 1.0 && moves() {
             ui.set_opacity(1.0 - (1.0 - k).powi(3));
@@ -461,8 +535,15 @@ impl Panel {
                         Tab::Zoom => zoom(ui, s, pick, pos),
                         Tab::Cam => cam(ui, s),
                         Tab::Text => {
-                            self.text(ui, s);
-                            seek = self.speech.show(ui, s, pick, pos, srt);
+                            // Nothing to style before the speech is recognized.
+                            let empty = s.words.is_empty();
+                            if empty {
+                                seek = self.speech.show(ui, s, pick, pos, srt);
+                            }
+                            self.text(ui, s, pos);
+                            if !empty {
+                                seek = self.speech.show(ui, s, pick, pos, srt);
+                            }
                         }
                     });
             });
@@ -476,50 +557,68 @@ impl Panel {
         if !ui.is_rect_visible(rect) {
             return r.clicked();
         }
-        let hovered = r.hovered() && demo.moves && moves();
-        let was = self.hover.as_ref().is_some_and(|h| h.0 == demo.key);
-        let mut shot = None;
-        if hovered {
-            if !was {
-                let new = (demo.key.clone(), Instant::now());
-                if let Some(old) = self.hover.replace(new) {
-                    self.cells.remove(&old.0);
+        let awake = moves()
+            && ui.is_enabled()
+            && ctx.input(|i| i.focused && i.viewport().minimized != Some(true));
+        let loops = on && demo.moves && matches!(demo.sort, Sort::Caps(_));
+        let hovered = r.hovered() && demo.moves && awake;
+        let time = if hovered {
+            let mine = self.hover.take().filter(|h| h.0 == demo.key);
+            let hover = mine.unwrap_or_else(|| (demo.key.clone(), Instant::now()));
+            let since = hover.1.elapsed().as_secs_f64();
+            self.hover = Some(hover);
+            Some(since)
+        } else {
+            if self.hover.as_ref().is_some_and(|h| h.0 == demo.key) {
+                self.hover = None;
+            }
+            (loops && awake).then(|| ctx.input(|i| i.time) * SLOW)
+        };
+        let step = if hovered { FRAME } else { FRAME * 2 };
+        let made = self.cells.get(&demo.key);
+        let due = match (time, made) {
+            (Some(_), Some(c)) => c.drawn.elapsed() >= step,
+            (None, Some(c)) => !c.rest && !loops,
+            (_, None) => {
+                self.budget = self.budget.saturating_sub(1);
+                if self.budget == 0 {
+                    ctx.request_repaint();
                 }
+                self.budget > 0
             }
-            let since = self
-                .hover
-                .as_ref()
-                .map_or(0.0, |h| h.1.elapsed().as_secs_f64());
-            shot = demo.picture(demo.at(Some(since)), &mut self.comp);
-            ctx.request_repaint_after(FRAME);
-        } else if was {
-            self.hover = None;
-            shot = demo.picture(demo.at(None), &mut self.comp);
-        } else if !self.cells.contains_key(&demo.key) {
-            if self.budget > 0 {
-                self.budget -= 1;
-                shot = demo.picture(demo.at(None), &mut self.comp);
-            } else {
-                ctx.request_repaint();
-            }
+        };
+        if time.is_some() {
+            let left = made.map_or(step, |c| step.saturating_sub(c.drawn.elapsed()));
+            ctx.request_repaint_after(if due { step } else { left });
         }
-        if let Some(img) = shot {
+        let now = Instant::now();
+        if due && let Some(img) = demo.picture(demo.at(time), &mut self.comp) {
             // Colours dragged in the picker leave pictures behind.
             if self.cells.len() > 120 {
-                self.cells.clear();
+                self.cells
+                    .retain(|_, c| c.seen.elapsed() < Duration::from_secs(1));
             }
-            match self.cells.get_mut(&demo.key) {
-                Some(tex) => tex.set(img, TextureOptions::LINEAR),
-                None => {
-                    let tex = ctx.load_texture("pick", img, TextureOptions::LINEAR);
-                    self.cells.insert(demo.key.clone(), tex);
-                }
+            let rest = time.is_none();
+            if let Some(c) = self.cells.get_mut(&demo.key) {
+                c.tex.set(img, TextureOptions::LINEAR);
+                (c.drawn, c.rest) = (now, rest);
+            } else {
+                let cell = Cell {
+                    tex: ctx.load_texture("pick", img, TextureOptions::LINEAR),
+                    drawn: now,
+                    seen: now,
+                    rest,
+                };
+                self.cells.insert(demo.key.clone(), cell);
             }
         }
-        match self.cells.get(&demo.key) {
-            Some(tex) => egui::Image::new((tex.id(), rect.size()))
-                .corner_radius(8)
-                .paint_at(ui, rect),
+        match self.cells.get_mut(&demo.key) {
+            Some(c) => {
+                c.seen = now;
+                egui::Image::new((c.tex.id(), rect.size()))
+                    .corner_radius(8)
+                    .paint_at(ui, rect);
+            }
             None => {
                 ui.painter().rect_filled(rect, 8.0, p.ghost);
             }
@@ -707,46 +806,181 @@ impl Panel {
         );
     }
 
-    fn text(&mut self, ui: &mut egui::Ui, s: &mut StudioUi) {
-        section(
-            ui,
-            t("Субтитры"),
-            t(s.look.caps.style.title()),
-            |ui| {
-                let c = &mut s.look.caps;
-                switch(ui, t("Показывать"), &mut c.on);
-                grid(ui, CapStyle::ALL.len(), |ui, i, size| {
-                    let style = CapStyle::ALL[i];
-                    let demo = Demo::caps(style, c.motion, c.tint);
-                    if self.cell(ui, size, &demo, c.style == style, t(style.title())) {
-                        c.style = style;
+    fn text(&mut self, ui: &mut egui::Ui, s: &mut StudioUi, pos: f64) {
+        let c = &mut s.look.caps;
+        section(ui, t("Субтитры"), t(c.style.title()), |ui| {
+            switch(ui, t("Показывать"), &mut c.on);
+            grid(ui, CapStyle::ALL.len(), |ui, i, size| {
+                let style = CapStyle::ALL[i];
+                let demo = Demo::style(style, c);
+                if self.cell(ui, size, &demo, c.style == style, t(style.title())) {
+                    c.style = style;
+                }
+            });
+            ui.add_space(4.0);
+            let mut words = c.words as f32;
+            let text = c.words.to_string();
+            slider(ui, t("Слов сразу"), text, &mut words, 1.0..=8.0, 1.0);
+            c.words = words as u32;
+            tint(ui, t("Цвет"), &mut c.tint);
+        });
+        let boxed = c.style == CapStyle::Box;
+        if boxed || c.style == CapStyle::Plate {
+            let name = if boxed {
+                c.plate.title()
+            } else {
+                c.shape.title()
+            };
+            section(ui, t("Плашка"), t(name), |ui| {
+                if boxed {
+                    grid(ui, PlateFx::ALL.len(), |ui, i, size| {
+                        let plate = PlateFx::ALL[i];
+                        let demo = Demo::plate(plate, c);
+                        if self.cell(ui, size, &demo, c.plate == plate, t(plate.title())) {
+                            c.plate = plate;
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+                shapes(ui, c);
+            });
+        }
+        section(ui, t("Слово"), t(c.word.title()), |ui| {
+            grid(ui, WordFx::ALL.len(), |ui, i, size| {
+                let word = WordFx::ALL[i];
+                let demo = Demo::word(word, c);
+                if self.cell(ui, size, &demo, c.word == word, t(word.title())) {
+                    c.word = word;
+                }
+            });
+        });
+        section(ui, t("Появление"), t(c.motion.title()), |ui| {
+            grid(ui, CapMotion::ALL.len(), |ui, i, size| {
+                let motion = CapMotion::ALL[i];
+                let demo = Demo::motion(motion, c);
+                if self.cell(ui, size, &demo, c.motion == motion, t(motion.title())) {
+                    c.motion = motion;
+                }
+            });
+        });
+        place(ui, s, pos);
+    }
+}
+
+/// The corners of the plate, four in a row.
+fn shapes(ui: &mut egui::Ui, c: &mut Caps) {
+    let p = ui::pal(ui.ctx());
+    let size = vec2(((ui.available_width() - 24.0) / 4.0).floor(), 36.0);
+    ui.horizontal(|ui| {
+        for shape in PlateShape::ALL {
+            let (rect, r) = ui.allocate_exact_size(size, Sense::click());
+            let paint = ui.painter();
+            paint.rect_filled(rect, 8.0, p.ghost);
+            let body = Rect::from_center_size(rect.center(), vec2(30.0, 14.0));
+            let fill = Color32::from_rgb(c.tint[0], c.tint[1], c.tint[2]);
+            match shape {
+                PlateShape::Round => paint.rect_filled(body, 4.0, fill),
+                PlateShape::Pill => paint.rect_filled(body, 7.0, fill),
+                PlateShape::Square => paint.rect_filled(body, 0.0, fill),
+                PlateShape::Slant => {
+                    let lean = vec2(3.0, 0.0);
+                    let points = vec![
+                        body.left_top() + lean,
+                        body.right_top() + lean,
+                        body.right_bottom() - lean,
+                        body.left_bottom() - lean,
+                    ];
+                    paint.add(egui::Shape::convex_polygon(points, fill, Stroke::NONE))
+                }
+            };
+            let (on, name) = (c.shape == *shape, t(shape.title()));
+            ring(ui, &r, rect, on);
+            r.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, name)
+            });
+            if r.on_hover_text(name).clicked() {
+                c.shape = *shape;
+            }
+        }
+    });
+}
+
+fn place(ui: &mut egui::Ui, s: &mut StudioUi, pos: f64) {
+    let p = ui::pal(ui.ctx());
+    let now = s.spot(pos);
+    let right = format!("{:.0} · {:.0} %", now.0 * 100.0, now.1 * 100.0);
+    section(ui, t("Место"), &right, |ui| {
+        let nobody = s.own && s.line_at(pos).is_none();
+        let columns = [
+            (0.25, t("слева")),
+            (0.5, t("по центру")),
+            (0.75, t("справа")),
+        ];
+        let low = if s.look.format == Format::Tall {
+            0.76
+        } else {
+            0.88
+        };
+        let rows = [
+            (0.14, t("Сверху")),
+            (0.5, t("В середине")),
+            (low, t("Снизу")),
+        ];
+        let size = vec2(((ui.available_width() - 16.0) / 3.0).floor(), 26.0);
+        ui.add_enabled_ui(!nobody, |ui| {
+            for (y, row) in rows {
+                ui.horizontal(|ui| {
+                    for (x, column) in columns {
+                        let (rect, r) = ui.allocate_exact_size(size, Sense::click());
+                        let on = (now.0 - x).abs() < 0.015 && (now.1 - y).abs() < 0.015;
+                        let lit = ease(ui.ctx(), r.id.with("lit"), on);
+                        let fill = p.ghost.lerp_to_gamma(ACCENT.gamma_multiply(0.2), lit);
+                        ui.painter().rect_filled(rect, 8.0, fill);
+                        let side = (x - 0.5) * 4.0 * (rect.width() / 2.0 - 18.0);
+                        let mid = rect.center() + vec2(side, 0.0);
+                        let bar = Rect::from_center_size(mid, vec2(20.0, 4.0));
+                        let color = p.muted.lerp_to_gamma(ACCENT, lit);
+                        ui.painter().rect_filled(bar, 2.0, color);
+                        ring(ui, &r, rect, on);
+                        let name = format!("{row}, {column}");
+                        r.widget_info(|| {
+                            let kind = egui::WidgetType::RadioButton;
+                            egui::WidgetInfo::selected(kind, true, on, &name)
+                        });
+                        if r.on_hover_text(name).clicked() {
+                            s.set_spot(pos, (x, y));
+                        }
                     }
                 });
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    let p = ui::pal(ui.ctx());
-                    ui.label(RichText::new(t("Появление")).color(p.soft));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        egui::ComboBox::from_id_salt("caps-motion")
-                            .selected_text(t(c.motion.title()))
-                            .show_ui(ui, |ui| {
-                                for m in CapMotion::ALL {
-                                    ui.selectable_value(&mut c.motion, *m, t(m.title()));
-                                }
-                            });
-                    });
-                });
-                let text = percent(c.size);
-                slider(ui, t("Размер"), text, &mut c.size, 0.5..=2.0, 0.05);
-                let mut words = c.words as f32;
-                let text = c.words.to_string();
-                slider(ui, t("Слов сразу"), text, &mut words, 1.0..=8.0, 1.0);
-                c.words = words as u32;
-                tint(ui, t("Цвет"), &mut c.tint);
-                hint(ui, t("Высоту можно потянуть прямо на видео"));
-            },
-        );
-    }
+            }
+        });
+        ui.add_space(4.0);
+        let c = &mut s.look.caps;
+        let text = percent(c.size);
+        slider(ui, t("Размер"), text, &mut c.size, 0.5..=2.0, 0.05);
+        let text = format!("{:.0}°", c.angle);
+        let r = slider(ui, t("Наклон"), text, &mut c.angle, -30.0..=30.0, 1.0);
+        let twice = |i: &egui::InputState| {
+            i.pointer
+                .button_double_clicked(egui::PointerButton::Primary)
+        };
+        if r.contains_pointer() && ui.input(twice) {
+            c.angle = 0.0;
+        }
+        switch(ui, t("Двигать только эту строку"), &mut s.own);
+        if nobody {
+            hint(ui, t("Поставьте время на строку, которую нужно подвинуть"));
+        }
+        if ui.link(t("Сбросить место")).clicked() {
+            if let Some(line) = s.alone(pos) {
+                s.unpin(line);
+            } else {
+                let (c, d) = (&mut s.look.caps, Caps::default());
+                (c.x, c.y, c.angle) = (d.x, d.y, d.angle);
+            }
+        }
+        hint(ui, t("Место, размер и наклон меняются прямо на видео"));
+    });
 }
 
 fn zoom(ui: &mut egui::Ui, s: &mut StudioUi, pick: &mut Pick, pos: f64) {

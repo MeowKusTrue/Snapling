@@ -158,8 +158,60 @@ choice!(
     CapMotion {
         Pop = n("Подпрыгивает"),
         Rise = n("Всплывает"),
+        Drop = n("Падает сверху"),
+        Slide = n("Выезжает сбоку"),
+        Zoom = n("Наезжает"),
+        Swing = n("Качается"),
+        Words = n("Слово за словом"),
+        Letters = n("По буквам"),
         Fade = n("Проявляется"),
         Still = n("Без анимации"),
+    }
+);
+
+choice!(
+    /// How the plate of `CapStyle::Box` gets from word to word.
+    PlateFx {
+        Glide = n("Скользит"),
+        /// The front edge runs ahead, the back one catches up.
+        Stretch = n("Тянется"),
+        /// Over an arc, squashed on landing.
+        Jump = n("Прыгает"),
+        /// A new one bursts under every word.
+        Burst = n("Выскакивает"),
+        /// Fills the word from left to right while it is said.
+        Fill = n("Заливает"),
+        /// Turns over from word to word.
+        Flip = n("Переворачивается"),
+        /// Swept in like a felt-tip pen, slightly askew.
+        Marker = n("Маркер"),
+        /// Only a line below the word.
+        Under = n("Подчёркивает"),
+        /// Only an outline around the word.
+        Frame = n("Рамка"),
+        /// Stays behind every word already said.
+        Trail = n("Оставляет след"),
+    }
+);
+
+choice!(
+    /// Corners of the plate.
+    PlateShape {
+        Round = n("Скруглённая"),
+        Pill = n("Капсула"),
+        Square = n("Прямая"),
+        Slant = n("Наклонная"),
+    }
+);
+
+choice!(
+    /// What the word being said does by itself.
+    WordFx {
+        None = n("Ничего"),
+        Grow = n("Растёт"),
+        Hop = n("Подскакивает"),
+        Tilt = n("Наклоняется"),
+        Shake = n("Дрожит"),
     }
 );
 
@@ -169,6 +221,9 @@ pub struct Word {
     pub start: f64,
     pub end: f64,
     pub text: String,
+    /// Place of the line this word begins, instead of `Caps::x` and `Caps::y`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<(f32, f32)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -177,12 +232,19 @@ pub struct Caps {
     pub on: bool,
     pub style: CapStyle,
     pub motion: CapMotion,
+    pub plate: PlateFx,
+    pub shape: PlateShape,
+    pub word: WordFx,
     /// 0.5..2 times the usual size.
     pub size: f32,
     /// Words shown at once, 1..8.
     pub words: u32,
-    /// Centre of the text, share of the height from the top, 0.1..0.95.
+    /// Centre of the text, share of the width from the left, 0.05..0.95.
+    pub x: f32,
+    /// Centre of the text, share of the height from the top, 0.05..0.95.
     pub y: f32,
+    /// Turn of the text in degrees, -30..30.
+    pub angle: f32,
     pub tint: [u8; 3],
 }
 
@@ -192,9 +254,14 @@ impl Default for Caps {
             on: true,
             style: CapStyle::default(),
             motion: CapMotion::default(),
+            plate: PlateFx::default(),
+            shape: PlateShape::default(),
+            word: WordFx::default(),
             size: 1.0,
             words: 4,
+            x: 0.5,
             y: 0.72,
+            angle: 0.0,
             tint: [0xFF, 0x8A, 0x1F],
         }
     }
@@ -299,7 +366,9 @@ impl Look {
         l.cam.size = l.cam.size.clamp(0.1, 0.6);
         l.caps.size = l.caps.size.clamp(0.5, 2.0);
         l.caps.words = l.caps.words.clamp(1, 8);
-        l.caps.y = l.caps.y.clamp(0.1, 0.95);
+        l.caps.x = l.caps.x.clamp(0.05, 0.95);
+        l.caps.y = l.caps.y.clamp(0.05, 0.95);
+        l.caps.angle = l.caps.angle.clamp(-30.0, 30.0);
         Some(l)
     }
 

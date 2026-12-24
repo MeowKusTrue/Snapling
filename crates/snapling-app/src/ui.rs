@@ -285,6 +285,60 @@ pub fn init(cc: &eframe::CreationContext<'_>) {
     }
 }
 
+/// Debug builds: plays the file `SNAP_MOUSE` as mouse input, one line a frame: `m x y` moves,
+/// `d` presses, `u` releases, `s dy` scrolls, `w` waits. The file is emptied when taken, so more can follow.
+#[cfg(debug_assertions)]
+pub fn scripted_mouse(ctx: &egui::Context, raw: &mut egui::RawInput) {
+    use std::collections::VecDeque;
+    static LEFT: std::sync::Mutex<(VecDeque<String>, egui::Pos2)> =
+        std::sync::Mutex::new((VecDeque::new(), egui::Pos2::ZERO));
+    let Some(path) = std::env::var_os("SNAP_MOUSE") else {
+        return;
+    };
+    ctx.request_repaint();
+    let Ok(mut left) = LEFT.lock() else { return };
+    if left.0.is_empty()
+        && let Ok(text) = std::fs::read_to_string(&path)
+        && !text.is_empty()
+    {
+        let _ = std::fs::write(&path, "");
+        left.0 = text.lines().map(str::to_owned).collect();
+    }
+    raw.focused = true;
+    raw.events.retain(|e| {
+        !matches!(
+            e,
+            egui::Event::PointerGone
+                | egui::Event::PointerMoved(_)
+                | egui::Event::WindowFocused(false)
+        )
+    });
+    let Some(line) = left.0.pop_front() else {
+        return;
+    };
+    let mut part = line.split(' ');
+    match part.next() {
+        Some("m") => {
+            let mut num = || part.next().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+            left.1 = egui::pos2(num(), num());
+            raw.events.push(egui::Event::PointerMoved(left.1));
+        }
+        Some("s") => raw.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, part.next().and_then(|v| v.parse().ok()).unwrap_or(0.0)),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        }),
+        Some(k @ ("d" | "u")) => raw.events.push(egui::Event::PointerButton {
+            pos: left.1,
+            button: egui::PointerButton::Primary,
+            pressed: k == "d",
+            modifiers: egui::Modifiers::NONE,
+        }),
+        _ => {}
+    }
+}
+
 /// Debug builds: `SNAP_PREVIEW=<dir>/<name>` saves the window to `<name>.png` after two seconds
 /// and exits. Needs no focus and sends no input.
 #[cfg(debug_assertions)]

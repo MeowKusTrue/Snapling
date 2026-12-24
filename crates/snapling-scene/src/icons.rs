@@ -61,6 +61,8 @@ impl Control {
             Self::StepStyle(i) => StepStyle::ALL[i].label().into(),
             Self::Font(false) => t("Предыдущий шрифт").into(),
             Self::Font(true) => t("Следующий шрифт").into(),
+            // Their panel says it in words.
+            _ => String::new(),
         }
     }
 }

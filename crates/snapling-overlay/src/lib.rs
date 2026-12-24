@@ -8,8 +8,8 @@ pub use snapling_scene::session::{
     Key, Mods, Options, Outcome, Pointer, Prefs, Session, Shot, Step,
 };
 
-use snapling_core::annotate::Element;
 use snapling_core::selection::Point;
+use snapling_scene::live::{Found, ReadFn};
 use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,12 +22,8 @@ use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 const DOUBLE_CLICK_MS: u128 = 400;
 
-/// Reads a finished selection: translated lines or why there are none, and whether a QR code
-/// is in it. The last argument tells when the reply is not needed any more.
-pub type LookupFn =
-    fn(&[u8], u32, u32, bool, &dyn Fn() -> bool) -> (Result<Vec<Element>, String>, bool);
-
-struct Reply(u64, Result<Vec<Element>, String>, bool);
+/// Request number and what was found.
+struct Reply(u64, Found);
 
 struct App {
     session: Session,
@@ -135,8 +131,8 @@ impl App {
 }
 
 impl ApplicationHandler<Reply> for App {
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, Reply(seq, lines, qr): Reply) {
-        if self.session.set_lookup(seq, lines, qr) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, Reply(seq, found): Reply) {
+        if self.session.set_lookup(seq, vec![found]) {
             self.finish(Step::Stay, event_loop);
         }
     }
@@ -220,6 +216,11 @@ impl ApplicationHandler<Reply> for App {
                 if event.logical_key == WinitKey::Named(NamedKey::Space) {
                     self.session.set_pan(event.state == ElementState::Pressed);
                 }
+                if event.logical_key == WinitKey::Named(NamedKey::Tab)
+                    && self.session.peek(event.state == ElementState::Pressed)
+                {
+                    self.finish(Step::Stay, event_loop);
+                }
                 let key = match event.physical_key {
                     PhysicalKey::Code(code)
                         if !self.session.typing()
@@ -265,7 +266,7 @@ pub struct Ended {
 }
 
 /// Shows the shot and blocks until the user is done.
-pub fn run(shot: Shot, opts: Options, lookup: Option<LookupFn>) -> Result<Ended, String> {
+pub fn run(shot: Shot, opts: Options, lookup: Option<ReadFn>) -> Result<Ended, String> {
     let (width, height) = (shot.width, shot.height);
     let event_loop = EventLoop::<Reply>::with_user_event()
         .build()
@@ -281,11 +282,10 @@ pub fn run(shot: Shot, opts: Options, lookup: Option<LookupFn>) -> Result<Ended,
                     job = newer;
                 }
                 let stale = || wanted.load(Ordering::Relaxed) != job.seq;
-                let (w, h) = (job.width, job.height);
-                let (lines, qr) = read(&job.bgra, w, h, job.translate, &stale);
-                if proxy.send_event(Reply(job.seq, lines, qr)).is_err() {
-                    break;
-                }
+                let tell = |found| {
+                    let _ = proxy.send_event(Reply(job.seq, found));
+                };
+                read(&job, &tell, &stale);
             }
         });
         tx

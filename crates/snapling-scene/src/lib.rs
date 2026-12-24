@@ -8,6 +8,7 @@ mod draw;
 mod glass;
 mod icons;
 mod layout;
+pub mod live;
 mod menu;
 mod paint;
 mod pill;
@@ -140,6 +141,22 @@ pub enum Control {
     StepStyle(usize),
     /// Next or previous installed font.
     Font(bool),
+    /// Opens the languages of the live translation.
+    Lang,
+    /// A row of that menu.
+    SetLang(usize),
+    /// Shows the picture without the translation while it is held.
+    Original,
+    /// The translation to the clipboard as text.
+    CopyText,
+    /// Downloads the missing model.
+    Fetch,
+    StopFetch,
+    Retry,
+    /// Translates what is already in the wanted language.
+    Force,
+    /// Live translation off.
+    LiveOff,
 }
 
 /// Tool rail and annotations, on screen from the first frame.
@@ -253,6 +270,7 @@ pub struct Layout {
     hint_bar: Option<Rect>,
     loupe: Option<Rect>,
     tooltip: Option<(Rect, String)>,
+    pub(crate) live: Option<live::Panel>,
 }
 
 // Mockup tokens.

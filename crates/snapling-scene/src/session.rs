@@ -6,10 +6,10 @@ use snapling_core::annotate::{
     self, BlurStyle, DrawStyle, Element, Head, History, Kind, Pt, StepStyle,
 };
 use snapling_core::color::ColorFormat;
-use snapling_core::i18n::t;
 use snapling_core::selection::{Corner, Hit, HoverChain, MIN_SELECTION_PX, Point, Rect, Selection};
 use std::time::{Duration, Instant};
 
+use crate::live::{self, Act, Found, Lang, LangRow, LangsFn, State, View};
 use crate::{
     Button, COLORS, Control, Draw, Hover, Layout, Loupe, SIZES, Scene, TOOLS, Target, Tool,
     dim_into,
@@ -71,6 +71,11 @@ pub struct Options {
     pub rail_at: Option<Point>,
     /// The selection shows its text translated in place (T).
     pub translate: bool,
+    /// Language code of that translation.
+    pub target: &'static str,
+    pub langs: Option<LangsFn>,
+    /// Puts the translated text on the clipboard.
+    pub copy_text: Option<fn(&str)>,
 }
 
 /// What the panels change and the next overlay should remember.
@@ -83,6 +88,7 @@ pub struct Prefs {
     /// Desktop position of the rail.
     pub rail_at: Option<Point>,
     pub translate: bool,
+    pub target: &'static str,
 }
 
 /// The window is asked to read the finished selection: QR codes, and its text when translating.
@@ -93,6 +99,11 @@ pub struct Lookup {
     pub height: u32,
     pub bgra: Vec<u8>,
     pub translate: bool,
+    /// Language code to translate into.
+    pub target: &'static str,
+    /// Also what is already in that language.
+    pub force: bool,
+    pub act: Act,
 }
 
 /// The window asks for the elements of the hovered target.
@@ -191,8 +202,20 @@ pub struct Session {
     /// Selection and mode last sent to be read, and the number of that request.
     looked: Option<(Rect, bool)>,
     lookup_seq: u64,
-    /// Said next to the selection while it is translated, or why it was not.
-    note: Option<String>,
+    /// How the translation of the selection goes; `None`: it is off.
+    live: Option<State>,
+    from: Option<Lang>,
+    target: &'static str,
+    /// Paragraphs as read, in order, with their places: the text to copy.
+    said: Vec<(Element, String)>,
+    /// The selection to translate though it is in the wanted language.
+    force: Option<Rect>,
+    /// For the next read: whether to download.
+    act: Act,
+    menu: Option<Vec<LangRow>>,
+    copied: bool,
+    /// The original is shown while a key or a button is held.
+    peek: bool,
     /// The selection holds a QR code.
     qr: bool,
     opts: Options,
@@ -274,7 +297,15 @@ impl Session {
             translate: opts.translate,
             looked: None,
             lookup_seq: 0,
-            note: None,
+            live: None,
+            from: None,
+            target: opts.target,
+            said: Vec::new(),
+            force: None,
+            act: Act::Read,
+            menu: None,
+            copied: false,
+            peek: false,
             qr: false,
             shot,
             opts,
@@ -390,7 +421,24 @@ impl Session {
 
     /// Area of everything on top of the frame.
     pub fn scene_bounds(&self) -> Option<Rect> {
-        crate::layout(&self.scene()).bounds
+        self.lay().bounds
+    }
+
+    fn lay(&self) -> Layout {
+        let sc = self.scene();
+        let mut lay = crate::layout(&sc);
+        if let Some(state) = &self.live {
+            let rows = self.opts.langs.map_or_else(Vec::new, |langs| langs(""));
+            let view = View {
+                state,
+                from: self.from,
+                to: rows.iter().map(|r| r.lang).find(|l| l.code == self.target),
+                menu: self.menu.as_deref(),
+                copied: self.copied,
+            };
+            live::place(&mut lay, &view, sc.monitor, sc.scale);
+        }
+        lay
     }
 
     /// Bounds of what the last `render` drew.
@@ -507,17 +555,7 @@ impl Session {
         let (w, h) = (self.shot.width, self.shot.height);
         let all = self.bounds();
         let sc = self.scene();
-        let mut lay = crate::layout(&sc);
-        let (mon, scale) = (sc.monitor, sc.scale);
-        let note = self
-            .note
-            .as_deref()
-            .zip(lay.size_pill.as_ref().map(|p| p.0))
-            .map(|(n, size)| crate::draw::note_pill(n, size, mon, scale));
-        if let Some((pill, _)) = &note {
-            let around = crate::inflate(*pill, (24.0 * scale).ceil() as i32);
-            lay.bounds = crate::union(lay.bounds, around);
-        }
+        let lay = self.lay();
         let area = lay
             .bounds
             .and_then(|b| crate::union(Some(dirty), b))
@@ -534,9 +572,7 @@ impl Session {
                 crate::paint_region(&mut pm, from, pts);
             }
             crate::draw(&mut pm, &sc, &lay);
-            if let Some((pill, said)) = &note {
-                crate::draw::draw_note(&mut pm, *pill, said, scale);
-            }
+            live::draw(&mut pm, &lay, sc.hover_button, self.peek, sc.scale);
         }
         self.layout = lay;
         area
@@ -544,7 +580,7 @@ impl Session {
 
     /// Re-renders `annot` = shot + committed shapes.
     fn bake(&mut self) {
-        self.bake_with(true);
+        self.bake_with(!self.peek);
     }
 
     fn bake_with(&mut self, patches: bool) {
@@ -648,6 +684,7 @@ impl Session {
             color_format: self.pen.color_format,
             rail_at: self.rail_kept,
             translate: self.translate,
+            target: self.target,
         }
     }
 
@@ -667,7 +704,10 @@ impl Session {
         }
         self.looked = key;
         self.lookup_seq += 1;
-        self.note = None;
+        self.live = None;
+        self.menu = None;
+        self.copied = false;
+        self.said.clear();
         self.qr = false;
         self.set_patches(Vec::new());
         let r = clip(
@@ -682,9 +722,7 @@ impl Session {
         if r.width < 8 || r.height < 8 {
             return None;
         }
-        self.note = self
-            .translate
-            .then(|| t("Распознаю и перевожу…").to_string());
+        self.live = self.translate.then_some(State::Reading);
         self.repaint_all = true;
         let row = self.shot.width as usize * 4;
         let mut bgra = Vec::with_capacity(r.width as usize * r.height as usize * 4);
@@ -698,36 +736,145 @@ impl Session {
             height: r.height as u32,
             bgra,
             translate: self.translate,
+            target: self.target,
+            force: self.force.is_some() && self.force == rect,
+            act: std::mem::take(&mut self.act),
         })
     }
 
-    /// What the window read for request `seq`: translated lines in selection coordinates.
-    pub fn set_lookup(&mut self, seq: u64, found: Result<Vec<Element>, String>, qr: bool) -> bool {
+    /// What the reader reported for request `seq`.
+    pub fn set_lookup(&mut self, seq: u64, found: Vec<Found>) -> bool {
         if seq != self.lookup_seq {
             return false;
         }
         let Some((r, translate)) = self.looked else {
             return false;
         };
-        self.qr = qr;
-        self.note = None;
-        match found {
-            _ if !translate => {}
-            Ok(mut patches) => {
-                let (dx, dy) = (r.left.max(0) as f32, r.top.max(0) as f32);
-                for e in &mut patches {
-                    annotate::translate(&mut e.kind, dx, dy);
+        let mut fresh = Vec::new();
+        for one in found {
+            if let Found::Qr(qr) = one {
+                self.qr = qr;
+                continue;
+            }
+            if !translate {
+                continue;
+            }
+            self.live = Some(match one {
+                Found::Qr(_) => continue,
+                Found::Began {
+                    from,
+                    to: _,
+                    blocks,
+                } => {
+                    self.from = Some(from);
+                    State::Going { done: 0, blocks }
                 }
-                let drawn = &self.pen.history.doc.elements;
-                patches.retain(|p| !annotate::under_cover(p, drawn));
-                self.set_patches(patches);
-            }
-            Err(e) => {
-                self.note = Some(e);
-            }
+                Found::Block {
+                    mut patch,
+                    text,
+                    same,
+                } => {
+                    let (dx, dy) = (r.left.max(0) as f32, r.top.max(0) as f32);
+                    annotate::translate(&mut patch.kind, dx, dy);
+                    let drawn = &self.pen.history.doc.elements;
+                    if !same && !annotate::under_cover(&patch, drawn) {
+                        fresh.push(patch.clone());
+                    }
+                    self.said.push((patch, text));
+                    match self.live.take() {
+                        Some(State::Going { done, blocks }) => State::Going {
+                            done: done + 1,
+                            blocks,
+                        },
+                        _ => continue,
+                    }
+                }
+                Found::Own { to } => State::Own(to),
+                Found::Nothing => State::Nothing,
+                Found::Missing { what, mb } => State::Missing { what, mb },
+                Found::Fetching { ratio, text } => State::Fetching { ratio, text },
+                Found::Failed { text, fetch } => State::Failed { text, fetch },
+            });
+        }
+        if !fresh.is_empty() {
+            self.patches.append(&mut fresh);
+            self.bake();
         }
         self.repaint_all = true;
         true
+    }
+
+    /// Shows the original while `on`; `true`: the screen changed.
+    pub fn peek(&mut self, on: bool) -> bool {
+        if self.peek == on || (on && self.patches.is_empty()) {
+            return false;
+        }
+        self.peek = on;
+        self.bake();
+        self.repaint_all = true;
+        true
+    }
+
+    /// The translation as text, without what the drawings hide.
+    fn copy_said(&mut self) {
+        let drawn = &self.pen.history.doc.elements;
+        let lines: Vec<&str> = self
+            .said
+            .iter()
+            .filter(|(at, _)| !annotate::under_cover(at, drawn))
+            .map(|(_, text)| text.as_str())
+            .collect();
+        if let Some(copy) = self.opts.copy_text.filter(|_| !lines.is_empty()) {
+            copy(&lines.join("\n"));
+            self.copied = true;
+        }
+    }
+
+    /// Reads the selection once more.
+    fn look_again(&mut self, act: Act) {
+        self.act = act;
+        self.looked = None;
+    }
+
+    fn live_control(&mut self, c: Control) {
+        self.repaint_all = true;
+        let menu = self.menu.take();
+        match c {
+            Control::Lang if menu.is_none() => {
+                let from = self.from.map_or("", |l| l.code);
+                self.menu = self.opts.langs.map(|langs| langs(from));
+            }
+            Control::SetLang(i) => {
+                if let Some(row) = menu.and_then(|m| m.get(i).copied()) {
+                    self.target = row.lang.code;
+                    self.look_again(Act::Read);
+                }
+            }
+            Control::Original => {
+                self.peek(true);
+            }
+            Control::CopyText => self.copy_said(),
+            Control::Fetch => self.look_again(Act::Fetch),
+            Control::StopFetch => self.look_again(Act::Cancel),
+            Control::Retry => {
+                let fetch = matches!(self.live, Some(State::Failed { fetch: true, .. }));
+                self.look_again(if fetch { Act::Fetch } else { Act::Read });
+            }
+            Control::Force => {
+                self.force = self.sel.rect();
+                self.look_again(Act::Read);
+            }
+            Control::LiveOff => self.live_off(),
+            _ => {}
+        }
+    }
+
+    fn live_off(&mut self) {
+        self.translate = false;
+        self.live = None;
+        self.menu = None;
+        self.said.clear();
+        self.set_patches(Vec::new());
     }
 
     fn set_patches(&mut self, patches: Vec<Element>) {
@@ -754,10 +901,10 @@ impl Session {
                     Button::Text => Step::Done(Outcome::Text),
                     Button::Translate => Step::Done(Outcome::Translate),
                     Button::Place => {
-                        self.translate = !self.translate;
-                        if !self.translate {
-                            self.note = None;
-                            self.set_patches(Vec::new());
+                        if self.translate {
+                            self.live_off();
+                        } else {
+                            self.translate = true;
                         }
                         Step::Stay
                     }
@@ -773,6 +920,7 @@ impl Session {
                     Button::Cancel => Step::Cancel,
                 };
             }
+            _ if c.is_live() => self.live_control(c),
             Control::Select | Control::Lasso => self.set_mode(c == Control::Lasso),
             Control::Tool(t) => {
                 self.rail_open = true;
@@ -806,6 +954,7 @@ impl Session {
                     self.bake();
                 }
             }
+            _ => {}
         }
         Step::Stay
     }
@@ -815,6 +964,11 @@ impl Session {
         self.update_hover(p);
         if let Some(c) = crate::button_at(&self.layout, p) {
             return self.control(c);
+        }
+        // A click beside the open menu only closes it.
+        if self.menu.take().is_some() {
+            self.repaint_all = true;
+            return Step::Stay;
         }
         if let Some(g) = self.layout.grip.filter(|g| g.contains(p)) {
             self.rail_grab = Some(Point {
@@ -845,7 +999,9 @@ impl Session {
 
     fn on_panel(&self, p: Point) -> bool {
         let lay = &self.layout;
-        [lay.toolbar, lay.strip, lay.options]
+        let live = lay.live.as_ref();
+        let (panel, menu) = (live.map(|l| l.rect), live.and_then(|l| l.menu));
+        [lay.toolbar, lay.strip, lay.options, panel, menu]
             .iter()
             .flatten()
             .any(|r| r.contains(p))
@@ -903,6 +1059,7 @@ impl Session {
 
     pub fn release(&mut self) -> Step {
         self.stretch = (0, None);
+        self.peek(false);
         if self.rail_grab.take().is_some() {
             self.rail_kept = self.rail_at.map(|p| Point {
                 x: p.x + self.shot.x,
@@ -946,6 +1103,8 @@ impl Session {
         self.stroke.clear();
         self.armed = false;
         self.rail_open = false;
+        self.live = None;
+        self.menu = None;
         self.update_hover(self.mouse);
         Step::Stay
     }
@@ -1058,6 +1217,16 @@ impl Session {
         let step = if mods.shift { 10 } else { 1 };
         let drawn = self.sel.rect().is_none() && !self.pen.history.doc.elements.is_empty();
         match key {
+            Key::Escape if self.menu.take().is_some() => {
+                self.repaint_all = true;
+                Step::Stay
+            }
+            Key::Char('c' | 'C')
+                if confirmed && mods.shift && !mods.ctrl && !self.said.is_empty() =>
+            {
+                self.live_control(Control::CopyText);
+                Step::Stay
+            }
             Key::Escape if self.pen.tool.take().is_some() => Step::Stay,
             Key::Escape => Step::Cancel,
             Key::Enter if confirmed => Step::Done(Outcome::Copy),
@@ -1300,7 +1469,7 @@ mod tests {
         let look = s.take_lookup().expect("finished selection is read");
         assert_eq!((look.width, look.height, look.translate), (100, 50, false));
         assert!(s.take_lookup().is_none(), "asked once");
-        assert!(s.set_lookup(look.seq, Ok(Vec::new()), true));
+        assert!(s.set_lookup(look.seq, vec![Found::Qr(true)]));
         assert!(s.qr);
         s.key(Key::Char('t'), NONE);
         assert!(s.prefs().translate);
@@ -1316,17 +1485,222 @@ mod tests {
             color: [255, 255, 255],
             size: 5.0,
         };
+        let began = Found::Began {
+            from: EN,
+            to: RU,
+            blocks: 2,
+        };
+        let block = |patch| Found::Block {
+            patch,
+            text: "Привет".into(),
+            same: false,
+        };
+        assert!(s.set_lookup(look.seq, vec![began]));
         assert!(
-            !s.set_lookup(look.seq + 1, Ok(vec![patch.clone()]), false),
+            !s.set_lookup(look.seq + 1, vec![block(patch.clone())]),
             "stale reply"
         );
-        assert!(s.set_lookup(look.seq, Ok(vec![patch]), false));
+        assert!(s.set_lookup(look.seq, vec![block(patch)]));
+        assert_eq!(s.live, Some(State::Going { done: 1, blocks: 2 }));
         let placed = &s.patches;
         assert!(
             matches!(placed[..], [Element { kind: Kind::Patch(Pt { x, y }, ..), .. }] if x == 22.0 && y == 33.0)
         );
         s.key(Key::Char('t'), NONE);
         assert!(s.patches.is_empty(), "off clears the lines");
+    }
+
+    const EN: Lang = Lang {
+        code: "en",
+        name: "Английский",
+    };
+    const RU: Lang = Lang {
+        code: "ru",
+        name: "Русский",
+    };
+
+    #[test]
+    fn the_live_panel_shows_the_original_copies_text_and_asks_again() {
+        use std::sync::Mutex;
+        static COPIED: Mutex<String> = Mutex::new(String::new());
+        let mut s = session(Options {
+            translate: true,
+            target: "ru",
+            langs: Some(|from| {
+                [EN, RU]
+                    .into_iter()
+                    .filter(|l| l.code != from)
+                    .map(|lang| LangRow { lang, mb: 0 })
+                    .collect()
+            }),
+            copy_text: Some(|text| *COPIED.lock().unwrap() = text.into()),
+            ..Options::default()
+        });
+        drag(&mut s, pt(20, 30), pt(320, 130));
+        let look = s.take_lookup().expect("read");
+        assert_eq!(
+            (look.target, look.act, look.force),
+            ("ru", Act::Read, false)
+        );
+        let block = |y: f32, text: &str| Found::Block {
+            patch: Element {
+                kind: Kind::Patch(
+                    Pt { x: 0.0, y },
+                    Pt {
+                        x: 90.0,
+                        y: y + 20.0,
+                    },
+                    text.into(),
+                    [0; 3],
+                ),
+                color: [255; 3],
+                size: 5.0,
+            },
+            text: text.into(),
+            same: false,
+        };
+        let began = Found::Began {
+            from: EN,
+            to: RU,
+            blocks: 2,
+        };
+        s.set_lookup(look.seq, vec![began, block(0.0, "раз"), block(40.0, "два")]);
+        let mut back = vec![0; 400 * 300 * 4];
+        s.render(&mut back);
+        let (translated, plain) = (s.annot.clone(), s.shot.bgra.clone());
+        assert_ne!(translated, plain);
+        // Tab and the button: only while held.
+        assert!(s.peek(true) && s.annot == plain);
+        assert!(s.peek(false) && s.annot == translated);
+        let at = |s: &Session, c| {
+            let found = s.layout.buttons.iter().find(|b| b.1 == c);
+            let r = found.expect("button").0;
+            pt(r.left + 3, r.top + 3)
+        };
+        s.press(at(&s, Control::Original), NONE);
+        assert_eq!(s.annot, plain);
+        s.release();
+        assert_eq!(s.annot, translated);
+        // What is hidden stays out of the text.
+        s.commit(Element {
+            kind: Kind::Redact(Pt { x: 20.0, y: 30.0 }, Pt { x: 60.0, y: 45.0 }),
+            color: [0; 3],
+            size: 2.0,
+        });
+        let shift = Mods {
+            shift: true,
+            ctrl: false,
+        };
+        assert_eq!(s.key(Key::Char('c'), shift), Step::Stay);
+        assert_eq!(*COPIED.lock().unwrap(), "два");
+        // Another language reads again and is remembered.
+        s.press(at(&s, Control::Lang), NONE);
+        s.render(&mut back);
+        assert_eq!(s.menu.as_ref().map(Vec::len), Some(1), "not into itself");
+        s.press(at(&s, Control::SetLang(0)), NONE);
+        assert!(s.menu.is_none() && s.take_lookup().is_some());
+        // The download is asked for once, and only by the button.
+        let missing = Found::Missing {
+            what: "Модель".into(),
+            mb: 105,
+        };
+        s.set_lookup(s.lookup_seq(), vec![missing]);
+        s.render(&mut back);
+        s.press(at(&s, Control::Fetch), NONE);
+        assert_eq!(s.take_lookup().map(|l| l.act), Some(Act::Fetch));
+        s.set_lookup(s.lookup_seq(), vec![Found::Own { to: EN }]);
+        s.render(&mut back);
+        s.press(at(&s, Control::Force), NONE);
+        let look = s.take_lookup().expect("read");
+        assert!(look.force && look.act == Act::Read);
+        s.key(Key::Char('t'), NONE);
+        assert!(s.live.is_none() && s.patches.is_empty());
+    }
+
+    /// `SNAP_PREVIEW=<dir> cargo test -p snapling-scene render_live -- --ignored`
+    #[test]
+    #[ignore]
+    fn render_live() {
+        let dir = std::path::PathBuf::from(std::env::var("SNAP_PREVIEW").expect("SNAP_PREVIEW"));
+        let (w, h) = (1000u32, 620u32);
+        let began = || Found::Began {
+            from: EN,
+            to: RU,
+            blocks: 5,
+        };
+        let missing = || Found::Missing {
+            what: "Нужна модель: Английский → Русский".into(),
+            mb: 105,
+        };
+        let shots: [(&str, f32, Vec<Found>, Option<Control>); 7] = [
+            ("reading", 1.0, vec![], None),
+            ("going", 1.0, vec![began()], Some(Control::CopyText)),
+            ("menu", 1.0, vec![began()], Some(Control::SetLang(3))),
+            ("missing", 1.25, vec![missing()], None),
+            (
+                "fetching",
+                1.0,
+                vec![Found::Fetching {
+                    ratio: Some(0.4),
+                    text: "Файл 2 из 3 · 45.2 из 117.0 МБ · 3.2 МБ/с".into(),
+                }],
+                None,
+            ),
+            (
+                "failed",
+                1.0,
+                vec![Found::Failed {
+                    text: "Нет связи с сервером".into(),
+                    fetch: true,
+                }],
+                None,
+            ),
+            ("own", 1.0, vec![Found::Own { to: EN }], None),
+        ];
+        for (name, scale, found, hover) in shots {
+            let shot = Shot {
+                x: 0,
+                y: 0,
+                width: w,
+                height: h,
+                bgra: [200, 205, 210, 255].repeat((w * h) as usize),
+            };
+            let opts = Options {
+                scale,
+                translate: true,
+                target: "ru",
+                langs: Some(|from| {
+                    [
+                        "Русский",
+                        "Немецкий",
+                        "Французский",
+                        "Испанский",
+                        "Китайский",
+                    ]
+                    .into_iter()
+                    .zip(["ru", "de", "fr", "es", "zh"])
+                    .filter(|l| l.1 != from)
+                    .map(|(name, code)| LangRow {
+                        lang: Lang { code, name },
+                        mb: if code == "ru" { 0 } else { 105 },
+                    })
+                    .collect()
+                }),
+                ..Options::default()
+            };
+            let mut s = Session::new(shot, opts);
+            drag(&mut s, pt(60, 90), pt(700, 330));
+            let look = s.take_lookup().expect("read");
+            s.set_lookup(look.seq, found);
+            if name == "menu" {
+                s.live_control(Control::Lang);
+            }
+            s.hover_btn = hover;
+            let mut back = vec![0; (w * h * 4) as usize];
+            s.render(&mut back);
+            let png = snapling_core::storage::encode_png(&back, w, h).unwrap();
+            std::fs::write(dir.join(format!("live_{name}.png")), png).unwrap();
+        }
     }
 
     #[test]

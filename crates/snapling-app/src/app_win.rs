@@ -1675,19 +1675,33 @@ fn start_area(area: Rect, app: String) {
     }
 }
 
+/// The live translation as text, with the overlay still open.
+fn copy_live(text: &str) {
+    match snapling_win::copy_text(text) {
+        Ok(()) => play(Sound::Copy),
+        Err(e) => {
+            error!("copy translation: {e}");
+            play(Sound::Error);
+        }
+    }
+}
+
 /// Keeps what the overlay panels changed for the next time.
 fn save_prefs(p: snapling_win::overlay::Prefs) {
     snapling_win::overlay::set_blur(p.blur.gauss, p.blur.strength);
     snapling_win::overlay::set_style(p.style);
     snapling_win::overlay::set_color(p.picker, p.color_format);
     snapling_win::overlay::set_rail(p.rail_at);
-    snapling_win::overlay::set_translate(p.translate);
+    snapling_win::overlay::set_translate(p.translate, p.target);
     let path = crate::ui::config_path();
     let Ok(cfg) = Config::load_or_create(&path) else {
         return;
     };
     if cfg.capture.translate != p.translate {
         let _ = Config::update(&path, "capture", "translate", p.translate);
+    }
+    if snapling_translate::lang_code(&cfg.translate.target) != p.target {
+        let _ = Config::update(&path, "translate", "target", p.target);
     }
     if cfg.capture.picker != p.picker {
         let _ = Config::update(&path, "capture", "picker", p.picker);
@@ -2506,7 +2520,8 @@ fn apply_config(cfg: &Config) {
     snapling_win::overlay::set_instant_copy(cfg.capture.instant_copy);
     snapling_win::overlay::set_loupe(cfg.capture.loupe);
     snapling_win::overlay::set_color(cfg.capture.picker, cfg.capture.color_format);
-    snapling_win::overlay::set_translate(cfg.capture.translate);
+    let target = snapling_translate::lang_code(&cfg.translate.target);
+    snapling_win::overlay::set_translate(cfg.capture.translate, target);
     snapling_win::overlay::set_rail(cfg.capture.rail.map(|[x, y]| Point { x, y }));
     DELAY.set(cfg.capture.delay.clamp(1, 60));
     RECORD.set(cfg.record);
@@ -2763,7 +2778,7 @@ pub fn run() {
         error!("countdown init: {e}");
     }
     snapling_win::overlay::on_prefs(save_prefs);
-    snapling_win::overlay::on_lookup(crate::editor::lookup_selection);
+    snapling_win::overlay::on_lookup(crate::live::read, crate::live::langs, copy_live);
     if let Err(e) = snapling_win::rec_ui::init() {
         error!("recording init: {e}");
     }

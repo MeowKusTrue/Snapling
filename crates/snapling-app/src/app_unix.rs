@@ -468,13 +468,16 @@ fn region(cfg: &Config, auto: Option<Outcome>) -> Result<bool, String> {
         targets: cap.targets.clone(),
         rail_at: cfg.capture.rail.map(|[x, y]| Point { x, y }),
         translate: cfg.capture.translate,
+        target: snapling_translate::lang_code(&cfg.translate.target),
+        langs: Some(crate::live::langs),
+        copy_text: Some(|text| {
+            if let Err(e) = unix::copy_text(text) {
+                tracing::error!("copy translation: {e}");
+            }
+        }),
         ..Options::default()
     };
-    let ended = snapling_overlay::run(
-        cap.shot.clone(),
-        opts,
-        Some(crate::editor::lookup_selection),
-    )?;
+    let ended = snapling_overlay::run(cap.shot.clone(), opts, Some(crate::live::read))?;
     let path = crate::ui::config_path();
     let prefs = ended.prefs;
     if prefs.picker != cfg.capture.picker {
@@ -485,6 +488,9 @@ fn region(cfg: &Config, auto: Option<Outcome>) -> Result<bool, String> {
     }
     if prefs.translate != cfg.capture.translate {
         Config::update(&path, "capture", "translate", prefs.translate)?;
+    }
+    if prefs.target != snapling_translate::lang_code(&cfg.translate.target) {
+        Config::update(&path, "translate", "target", prefs.target)?;
     }
     if prefs.blur.gauss != cfg.blur.gauss {
         Config::update(&path, "blur", "gauss", prefs.blur.gauss)?;
@@ -506,10 +512,12 @@ fn region(cfg: &Config, auto: Option<Outcome>) -> Result<bool, String> {
     }
     let mut cfg = cfg.clone();
     cfg.capture.color_format = prefs.color_format;
-    match ended.result {
+    let done = match ended.result {
         Some((img, outcome)) => after(&cfg, &cap, img, outcome).map(|()| true),
         None => Ok(false),
-    }
+    };
+    crate::live::finish_downloads();
+    done
 }
 
 /// Runs one action of a flag; `false`: not an action flag.

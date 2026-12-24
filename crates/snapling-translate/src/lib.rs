@@ -41,6 +41,11 @@ pub fn lang_name(code: &str) -> &'static str {
     LANGS.iter().find(|l| l.0 == code).map_or("", |l| t(l.1))
 }
 
+/// The code as one of [`LANGS`]; an unknown one is Russian.
+pub fn lang_code(code: &str) -> Lang {
+    LANGS.iter().find(|l| l.0 == code).map_or("ru", |l| l.0)
+}
+
 /// Language by its alphabet. Latin scripts look alike, so they all read as English.
 pub fn detect(text: &str) -> Lang {
     let (mut cyr, mut uk, mut lat, mut han, mut kana, mut hangul) = (0, 0, 0, 0, 0, 0);
@@ -159,9 +164,9 @@ fn line_lang(text: &str) -> Option<Lang> {
         .then(|| detect(&words))
 }
 
-/// Which paragraphs to translate and into what. Those already in the wanted language stay,
+/// Which paragraphs to translate and into what; `None`: there is nothing to translate. Those already in the wanted language stay,
 /// unless all of them are.
-fn plan(lines: &[String], target: &str) -> Vec<Option<(Lang, Lang)>> {
+pub fn plan(lines: &[String], target: &str) -> Vec<Option<(Lang, Lang)>> {
     let wanted = LANGS.iter().find(|l| l.0 == target).map_or("ru", |l| l.0);
     let langs: Vec<Option<Lang>> = lines.iter().map(|l| line_lang(l)).collect();
     let foreign = langs.iter().flatten().any(|&l| l != wanted);
@@ -212,81 +217,92 @@ pub fn translate_lines(
     target: &str,
     stop: Stop,
 ) -> Result<Vec<String>, String> {
+    let mut out = lines.to_vec();
+    let (mut done, mut failed) = (0, None);
+    for (text, way) in out.iter_mut().zip(plan(lines, target)) {
+        let Some((from, to)) = way else {
+            continue;
+        };
+        let path = route(from, to);
+        if path.is_empty() {
+            failed.get_or_insert_with(|| {
+                tf(
+                    "Нет офлайн-перевода {a} → {b}",
+                    &[("a", &lang_name(from)), ("b", &lang_name(to))],
+                )
+            });
+            continue;
+        }
+        if path.iter().any(|d| !d.installed(models)) {
+            failed = Some(t("Скачай модель перевода в окне «Текст и перевод»").into());
+            continue;
+        }
+        *text = translate_one(models, text, from, to, stop)?;
+        done += 1;
+    }
+    match failed {
+        Some(e) if done == 0 => Err(e),
+        _ => Ok(out),
+    }
+}
+
+/// One paragraph with installed models. Blocks: call off the UI thread.
+pub fn translate_one(
+    models: &Path,
+    source: &str,
+    from: Lang,
+    to: Lang,
+    stop: Stop,
+) -> Result<String, String> {
     let fresh = || {
         Ok(Translator {
             models: Vec::new(),
             known: std::collections::HashMap::new(),
         })
     };
-    TRANSLATOR.with(stop, fresh, |kept| kept.lines(models, lines, target, stop))
+    TRANSLATOR.with(stop, fresh, |kept| kept.one(models, source, from, to, stop))
 }
 
 impl Translator {
-    fn lines(
+    fn one(
         &mut self,
         models: &Path,
-        lines: &[String],
-        target: &str,
+        source: &str,
+        from: Lang,
+        to: Lang,
         stop: Stop,
-    ) -> Result<Vec<String>, String> {
-        let mut out = lines.to_vec();
-        let (mut done, mut failed) = (0, None);
-        for ((text, source), way) in out.iter_mut().zip(lines).zip(plan(lines, target)) {
-            let Some((from, to)) = way else {
-                continue;
-            };
-            let path = route(from, to);
-            if path.is_empty() {
-                failed.get_or_insert_with(|| {
-                    tf(
-                        "Нет офлайн-перевода {a} → {b}",
-                        &[("a", &lang_name(from)), ("b", &lang_name(to))],
-                    )
-                });
-                continue;
-            }
-            if path.iter().any(|d| !d.installed(models)) {
-                failed = Some(t("Скачай модель перевода в окне «Текст и перевод»").into());
-                continue;
-            }
-            done += 1;
-            let key = (from, to, source.clone());
-            if let Some(known) = self.known.get(&key) {
-                text.clone_from(known);
-                continue;
-            }
-            for d in path {
-                let root = models.join(d.model());
-                if !self.models.iter().any(|(r, _)| *r == root) {
-                    if self.models.len() >= 2 {
-                        self.models.remove(0);
-                    }
-                    go_on(stop)?;
-                    self.models.push((root.clone(), Model::load(models, d)?));
+    ) -> Result<String, String> {
+        let key = (from, to, source.to_string());
+        if let Some(known) = self.known.get(&key) {
+            return Ok(known.clone());
+        }
+        let mut text = source.to_string();
+        for d in route(from, to) {
+            let root = models.join(d.model());
+            if !self.models.iter().any(|(r, _)| *r == root) {
+                if self.models.len() >= 2 {
+                    self.models.remove(0);
                 }
-                let (_, m) = self
-                    .models
-                    .iter_mut()
-                    .find(|(r, _)| *r == root)
-                    .expect("just loaded");
-                *text = m.translate(text, stop)?;
+                go_on(stop)?;
+                self.models.push((root.clone(), Model::load(models, d)?));
             }
-            // The model ends labels with a full stop of its own.
-            if !source.trim_end().ends_with(['.', '…'])
-                && text.ends_with('.')
-                && !text.ends_with("..")
-            {
-                text.pop();
-            }
-            if self.known.len() >= KNOWN {
-                self.known.clear();
-            }
-            self.known.insert(key, text.clone());
+            let (_, m) = self
+                .models
+                .iter_mut()
+                .find(|(r, _)| *r == root)
+                .expect("just loaded");
+            text = m.translate(&text, stop)?;
         }
-        match failed {
-            Some(e) if done == 0 => Err(e),
-            _ => Ok(out),
+        // The model ends labels with a full stop of its own.
+        if !source.trim_end().ends_with(['.', '…']) && text.ends_with('.') && !text.ends_with("..")
+        {
+            text.pop();
         }
+        if self.known.len() >= KNOWN {
+            self.known.clear();
+        }
+        self.known.insert(key, text.clone());
+        Ok(text)
     }
 }
 

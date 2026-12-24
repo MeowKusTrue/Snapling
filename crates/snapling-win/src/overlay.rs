@@ -3,10 +3,11 @@
 //! only Windows knows: monitors, windows and their elements through UI Automation.
 
 use crate::{Image, dib_header, lparam_point, targets, uia};
-use snapling_core::annotate::{ArrowStyle, BlurStyle, DrawStyle, Element, Head, StepStyle};
+use snapling_core::annotate::{ArrowStyle, BlurStyle, DrawStyle, Head, StepStyle};
 use snapling_core::color::ColorFormat;
 use snapling_core::i18n::t;
 use snapling_core::selection::{Point, Rect};
+use snapling_scene::live::{Found, LangsFn, ReadFn};
 use snapling_scene::session::{Key, Lookup, Mods, Options, Pointer, Session, Shot, Step};
 pub use snapling_scene::session::{Outcome, Prefs};
 use std::cell::{Cell, RefCell};
@@ -26,7 +27,7 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_CONTROL,
     VK_DOWN, VK_ESCAPE, VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT,
-    VK_SPACE, VK_UP,
+    VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, GetCursorPos, HWND_TOPMOST, IDC_CROSS, IDC_HAND,
@@ -63,14 +64,10 @@ struct State {
 const WM_UIA: u32 = 0x8000 + 1;
 const WM_LOOKUP: u32 = 0x8000 + 2;
 
-/// Reads a selection: translated lines in its coordinates or why there are none, and whether it
-/// holds a QR code. The last argument tells when the reply is not needed any more.
-pub type LookupFn =
-    fn(&[u8], u32, u32, bool, &dyn Fn() -> bool) -> (Result<Vec<Element>, String>, bool);
-static LOOKUP: std::sync::OnceLock<LookupFn> = std::sync::OnceLock::new();
-/// The newest reply: ticket, session request, lines, QR found.
-type Looked = (u64, u64, Result<Vec<Element>, String>, bool);
-static LOOKED: std::sync::Mutex<Option<Looked>> = std::sync::Mutex::new(None);
+type Reader = (ReadFn, LangsFn, fn(&str));
+static LOOKUP: std::sync::OnceLock<Reader> = std::sync::OnceLock::new();
+/// Reports not shown yet: ticket, session request and what was found.
+static LOOKED: std::sync::Mutex<Vec<(u64, u64, Found)>> = std::sync::Mutex::new(Vec::new());
 /// Ticket the open overlay waits for; 0: none.
 static WANTED: AtomicU64 = AtomicU64::new(0);
 static WORKER: std::sync::OnceLock<Sender<(isize, u64, Lookup)>> = std::sync::OnceLock::new();
@@ -86,7 +83,7 @@ thread_local! {
     /// Color settings a new overlay starts with.
     static COLOR: Cell<(bool, ColorFormat)> = const { Cell::new((false, ColorFormat::Hex)) };
     /// `[capture] translate`.
-    static TRANSLATE: Cell<bool> = const { Cell::new(false) };
+    static TRANSLATE: Cell<(bool, &'static str)> = const { Cell::new((false, "ru")) };
     /// `[capture] rail`.
     static RAIL: Cell<Option<Point>> = const { Cell::new(None) };
     /// Told about what the panels changed, to keep it for the next time.
@@ -149,7 +146,7 @@ fn pump(s: &mut State) {
         WANTED.store(0, Ordering::Relaxed);
     }
     if let Some(look) = look
-        && let Some(read) = LOOKUP.get().copied()
+        && let Some((read, ..)) = LOOKUP.get().copied()
     {
         let ticket = NEXT_UIA_REQUEST.fetch_add(1, Ordering::Relaxed);
         s.lookup_ticket = ticket;
@@ -167,14 +164,15 @@ fn pump(s: &mut State) {
                     if stale() {
                         continue;
                     }
-                    let (w, h) = (look.width, look.height);
-                    let (lines, qr) = read(&look.bgra, w, h, look.translate, &stale);
-                    if let Ok(mut slot) = LOOKED.lock() {
-                        *slot = Some((ticket, look.seq, lines, qr));
-                    }
-                    let _ = unsafe {
-                        PostMessageW(Some(HWND(hwnd as _)), WM_LOOKUP, WPARAM(0), LPARAM(0))
+                    let tell = |found| {
+                        if let Ok(mut all) = LOOKED.lock() {
+                            all.push((ticket, look.seq, found));
+                        }
+                        let _ = unsafe {
+                            PostMessageW(Some(HWND(hwnd as _)), WM_LOOKUP, WPARAM(0), LPARAM(0))
+                        };
                     };
+                    read(&look, &tell, &stale);
                 }
             });
             tx
@@ -210,10 +208,15 @@ fn apply_uia() -> bool {
 }
 
 fn apply_lookup() -> bool {
-    let Some((ticket, seq, lines, qr)) = LOOKED.lock().ok().and_then(|mut r| r.take()) else {
-        return false;
-    };
-    with(|s| ticket == s.lookup_ticket && s.session.set_lookup(seq, lines, qr)).unwrap_or(false)
+    let all = LOOKED.lock().map(|mut l| std::mem::take(&mut *l));
+    let all = all.unwrap_or_default();
+    with(|s| {
+        let mine = all.into_iter().filter(|l| l.0 == s.lookup_ticket);
+        let (seqs, found): (Vec<u64>, Vec<Found>) = mine.map(|(_, seq, f)| (seq, f)).unzip();
+        seqs.first()
+            .is_some_and(|&seq| s.session.set_lookup(seq, found))
+    })
+    .unwrap_or(false)
 }
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
@@ -320,7 +323,10 @@ pub fn show(
             y: cursor.y - y,
         },
         rail_at: RAIL.get(),
-        translate: TRANSLATE.get(),
+        translate: TRANSLATE.get().0,
+        target: TRANSLATE.get().1,
+        langs: LOOKUP.get().map(|l| l.1),
+        copy_text: LOOKUP.get().map(|l| l.2),
     };
     let shot = Shot {
         x,
@@ -372,6 +378,10 @@ fn lost_focus(hwnd: HWND) {
     }
     let held = |k: u16| unsafe { GetAsyncKeyState(k as i32) } < 0;
     let user = [VK_MENU, VK_LWIN, VK_RWIN].iter().any(|k| held(k.0));
+    // The key may be let go in another window.
+    if with(|s| s.session.peek(false)) == Some(true) {
+        invalidate(hwnd, true);
+    }
     let tries = RETAKEN.get();
     if user || tries >= 5 {
         return finish(hwnd, None);
@@ -731,7 +741,11 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         WM_KEYDOWN | WM_KEYUP => {
             let down = msg == WM_KEYDOWN;
             let vk = wp.0 as u16;
-            if vk == VK_SPACE.0 {
+            if vk == VK_TAB.0 {
+                if with(|s| s.session.peek(down)) == Some(true) {
+                    invalidate(hwnd, true);
+                }
+            } else if vk == VK_SPACE.0 {
                 with(|s| s.session.set_pan(down));
             } else if vk == VK_SHIFT.0 {
                 with(|s| s.session.shift(down));
@@ -766,13 +780,14 @@ pub fn set_color(picker: bool, format: ColorFormat) {
 }
 
 /// Live translation of the selection a new overlay starts with.
-pub fn set_translate(on: bool) {
-    TRANSLATE.set(on);
+pub fn set_translate(on: bool, target: &'static str) {
+    TRANSLATE.set((on, target));
 }
 
 /// What reads a finished selection; without it nothing is looked up.
-pub fn on_lookup(read: LookupFn) {
-    let _ = LOOKUP.set(read);
+/// `langs` fills its language menu, `copy` puts the translated text on the clipboard.
+pub fn on_lookup(read: ReadFn, langs: LangsFn, copy: fn(&str)) {
+    let _ = LOOKUP.set((read, langs, copy));
 }
 
 /// Where the tool rail opens, on the desktop.

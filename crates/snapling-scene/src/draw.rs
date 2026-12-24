@@ -158,6 +158,9 @@ pub fn draw(pm: &mut PixmapMut<'_>, sc: &Scene<'_>, lay: &Layout) {
     }
     let tools = sc.tools.as_ref();
     for &(b_rect, c) in &lay.buttons {
+        if c.is_live() {
+            continue;
+        }
         let hovered = sc.hover_button == Some(c);
         let (bx, by, bw, bh) = (
             b_rect.left as f32,
@@ -379,6 +382,7 @@ pub fn draw(pm: &mut PixmapMut<'_>, sc: &Scene<'_>, lay: &Layout) {
                     text(pm, &f.semibold, &shown, mid - w / 2.0, cy, fs, TEXT);
                 }
             }
+            _ => {}
         }
     }
     if let Some(bar) = lay.hint_bar {
@@ -426,7 +430,7 @@ pub fn draw(pm: &mut PixmapMut<'_>, sc: &Scene<'_>, lay: &Layout) {
 }
 
 /// `name` cut with an ellipsis to fit `max`.
-fn clip_text(font: &FontRef<'_>, name: &str, max: f32, px: f32) -> String {
+pub(crate) fn clip_text(font: &FontRef<'_>, name: &str, max: f32, px: f32) -> String {
     if text_w(font, name, px) <= max {
         return name.to_string();
     }
@@ -549,27 +553,4 @@ pub(crate) fn in_bgra(e: &annotate::Element) -> annotate::Element {
 /// An annotation in the BGRA buffer.
 pub fn draw_element(pm: &mut PixmapMut<'_>, e: &annotate::Element) {
     annotate::draw(pm, &in_bgra(e));
-}
-
-/// Where the state of the translation is said: next to the size pill, under it without room.
-pub(crate) fn note_pill(note: &str, size: Rect, mon: Rect, s: f32) -> (Rect, String) {
-    let f = fonts();
-    let px = 11.0 * s;
-    let max = (mon.width as f32 - 32.0 * s).min(420.0 * s);
-    let shown = clip_text(&f.regular, note, max, px);
-    let w = text_w(&f.regular, &shown, px) + 16.0 * s;
-    let mut x = size.right() as f32 + 6.0 * s;
-    let mut y = size.top as f32;
-    if x + w > mon.right() as f32 {
-        x = mon.right() as f32 - w;
-        y = size.bottom() as f32 + 4.0 * s;
-    }
-    (r(x, y, w, size.height as f32), shown)
-}
-
-pub(crate) fn draw_note(pm: &mut PixmapMut<'_>, pill: Rect, note: &str, s: f32) {
-    glass(pm, pill, 7.0 * s, GLASS_HINT, 20.0 * s, false);
-    let cy = pill.top as f32 + pill.height as f32 / 2.0;
-    let x = pill.left as f32 + 8.0 * s;
-    text(pm, &fonts().regular, note, x, cy, 11.0 * s, TEXT);
 }

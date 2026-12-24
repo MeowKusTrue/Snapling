@@ -10,6 +10,7 @@ mod cut_ui;
 mod editor;
 mod history_ui;
 mod icon;
+mod live;
 #[cfg(not(windows))]
 mod pin_ui;
 mod qr_ui;

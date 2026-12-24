@@ -39,47 +39,16 @@ pub struct Hooks {
     pub warn: fn(&str),
 }
 
-/// A translated line ready to lay over the picture.
-pub(crate) struct Placed {
-    area: [f32; 4],
-    text: String,
-    bg: [u8; 3],
-    ink: [u8; 3],
-}
-
-/// The patches of `placed` as drawing elements, for the editor and the capture overlay.
-pub(crate) fn placed_elements(placed: Vec<Placed>) -> Vec<Element> {
-    placed
-        .into_iter()
-        .map(|p| {
-            let [x, y, w, h] = p.area;
-            Element {
-                kind: Kind::Patch(Pt { x, y }, Pt { x: x + w, y: y + h }, p.text, p.ink),
-                color: p.bg,
-                size: 5.0,
-            }
-        })
-        .collect()
-}
-
 /// Patches clear of what was hidden after the picture was read: they still say it.
-fn uncovered(placed: Vec<Placed>, before: &[Element], now: &[Element]) -> Vec<Element> {
-    let mut patches = placed_elements(placed);
+fn uncovered(mut patches: Vec<Element>, before: &[Element], now: &[Element]) -> Vec<Element> {
     patches.retain(|p| !annotate::under_cover(p, now.iter().filter(|e| !before.contains(e))));
     patches
 }
 
-/// What the capture overlay reads in a finished selection: translated lines and a QR code.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn lookup_selection(
-    bgra: &[u8],
-    w: u32,
-    h: u32,
-    translate: bool,
-    stop: snapling_translate::Stop,
-) -> (Result<Vec<Element>, String>, bool) {
+/// Whether a selection holds a QR code; a quick look at a smaller copy.
+pub(crate) fn lookup_qr(bgra: &[u8], w: u32, h: u32) -> bool {
     let long = w.max(h);
-    let qr = if long > 2560 {
+    let found = if long > 2560 {
         let (nw, nh) = (
             (w as u64 * 2560 / long as u64).max(1) as u32,
             (h as u64 * 2560 / long as u64).max(1) as u32,
@@ -96,90 +65,57 @@ pub(crate) fn lookup_selection(
         snapling_core::qr::decode_quick(&small, nw, nh)
     } else {
         snapling_core::qr::decode_quick(bgra, w, h)
-    }
-    .is_ok_and(|found| !found.is_empty());
-    if !translate || stop() {
-        return (Ok(Vec::new()), qr);
-    }
-    let models = crate::hooks().models;
-    // Never downloaded by itself: nobody pressed anything.
-    if !snapling_translate::paddle::installed(&models) {
-        let e = t("Скачай модель PaddleOCR: Настройки → Текст и перевод").to_string();
-        return (Err(e), qr);
-    }
-    let target = Config::load_or_create(&ui::config_path())
-        .map(|c| c.translate.target)
-        .unwrap_or_default();
-    let t0 = std::time::Instant::now();
-    let read =
-        |px: &[u8], w, h| snapling_translate::paddle::recognize_boxes(&models, px, w, h, stop);
-    let to_wanted = |lines: &[String]| {
-        if snapling_translate::foreign(lines, &target) {
-            snapling_translate::translate_lines(&models, lines, &target, stop)
-        } else {
-            Ok(lines.to_vec())
-        }
     };
-    match place_lines(bgra, w, h, read, to_wanted) {
-        Ok(placed) => {
-            tracing::info!(
-                "live translate: {} in {} ms",
-                placed.len(),
-                t0.elapsed().as_millis()
-            );
-            (Ok(placed_elements(placed)), qr)
-        }
-        Err(e) if stop() => (Err(e), qr),
-        Err(e) => {
-            tracing::warn!("live translate: {e}");
-            (Err(e), qr)
-        }
-    }
+    found.is_ok_and(|found| !found.is_empty())
 }
 
-/// OCR, translation and colors for «Перевести на картинке».
-pub(crate) fn place_lines(
-    bgra: &[u8],
+/// Paragraphs of a picture and where their translations go.
+pub(crate) struct Placing<'a> {
+    bgra: &'a [u8],
     w: u32,
     h: u32,
-    lines: impl Fn(&[u8], u32, u32) -> Lines,
-    translate: impl Fn(&[String]) -> Result<Vec<String>, String>,
-) -> Result<Vec<Placed>, String> {
-    let found: Vec<(String, [u32; 4])> = lines(bgra, w, h)?
-        .into_iter()
-        .filter(|(s, _)| s.chars().any(char::is_alphabetic))
-        .collect();
-    if found.is_empty() {
-        return Ok(Vec::new());
-    }
-    // Whole paragraphs go to the translator, not the lines they were wrapped into.
-    let groups = snapling_translate::paragraphs(&found);
-    let texts: Vec<String> = groups
-        .iter()
-        .map(|g| {
-            let mut text = found[g[0]].0.trim().to_string();
-            for &i in &g[1..] {
-                snapling_translate::join_wrapped(&mut text, found[i].0.trim());
-            }
-            text
-        })
-        .collect();
-    let done = translate(&texts)?;
-    if done.len() != texts.len() {
-        return Err(format!(
-            "translation returned {} lines for {}",
-            done.len(),
-            texts.len()
-        ));
-    }
-    let mut placed: Vec<Placed> = Vec::new();
-    for ((group, source), text) in groups.iter().zip(&texts).zip(done) {
-        if text.trim() == source {
-            continue;
+    found: Vec<(String, [u32; 4])>,
+    groups: Vec<Vec<usize>>,
+    pub texts: Vec<String>,
+    placed: Vec<[f32; 4]>,
+}
+
+impl<'a> Placing<'a> {
+    pub fn new(bgra: &'a [u8], w: u32, h: u32, lines: Vec<(String, [u32; 4])>) -> Self {
+        let found: Vec<(String, [u32; 4])> = lines
+            .into_iter()
+            .filter(|(s, _)| s.chars().any(char::is_alphabetic))
+            .collect();
+        // Whole paragraphs go to the translator, not the lines they were wrapped into.
+        let groups = snapling_translate::paragraphs(&found);
+        let texts = groups
+            .iter()
+            .map(|g| {
+                let mut text = found[g[0]].0.trim().to_string();
+                for &i in &g[1..] {
+                    snapling_translate::join_wrapped(&mut text, found[i].0.trim());
+                }
+                text
+            })
+            .collect();
+        Self {
+            bgra,
+            w,
+            h,
+            found,
+            groups,
+            texts,
+            placed: Vec::new(),
         }
+    }
+
+    /// Lays `text` over paragraph `i`; one that stays as it was takes no room from the next.
+    pub fn put(&mut self, i: usize, text: &str) -> Element {
+        let (bgra, w, h, group) = (self.bgra, self.w, self.h, &self.groups[i]);
+        let same = text.trim() == self.texts[i];
         let [mut x0, mut y0, mut x1, mut y1] = [u32::MAX, u32::MAX, 0, 0];
         for &i in group {
-            let [x, y, w, h] = found[i].1;
+            let [x, y, w, h] = self.found[i].1;
             (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + w), y1.max(y + h));
         }
         let (bg, ink) = annotate::patch_colors(bgra, w, h, [x0, y0, x1 - x0, y1 - y0]);
@@ -191,8 +127,7 @@ pub(crate) fn place_lines(
         let mut room = free.map(|v| v as f32);
         let (x, y) = (x as f32, y as f32);
         // Patches already grown into the same empty space.
-        for p in &placed {
-            let [px, py, pw, ph] = p.area;
+        for &[px, py, pw, ph] in &self.placed {
             if py < y + size[1] && y < py + ph && px >= x + size[0] {
                 room[0] = room[0].min(px - x).max(size[0]);
             }
@@ -201,12 +136,51 @@ pub(crate) fn place_lines(
             }
         }
         let (text, width, height) = annotate::patch_layout(text.trim(), size, room, group.len());
-        placed.push(Placed {
-            area: [x, y, width, height],
-            text,
-            bg,
-            ink,
-        });
+        if !same {
+            self.placed.push([x, y, width, height]);
+        }
+        Element {
+            kind: Kind::Patch(
+                Pt { x, y },
+                Pt {
+                    x: x + width,
+                    y: y + height,
+                },
+                text,
+                ink,
+            ),
+            color: bg,
+            size: 5.0,
+        }
+    }
+}
+
+/// OCR, translation and colors for «Перевести на картинке».
+pub(crate) fn place_lines(
+    bgra: &[u8],
+    w: u32,
+    h: u32,
+    lines: fn(&[u8], u32, u32) -> Lines,
+    translate: fn(&[String]) -> Result<Vec<String>, String>,
+) -> Result<Vec<Element>, String> {
+    let mut placing = Placing::new(bgra, w, h, lines(bgra, w, h)?);
+    if placing.texts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let done = translate(&placing.texts)?;
+    if done.len() != placing.texts.len() {
+        return Err(format!(
+            "translation returned {} lines for {}",
+            done.len(),
+            placing.texts.len()
+        ));
+    }
+    let mut placed = Vec::new();
+    for (i, text) in done.iter().enumerate() {
+        let patch = placing.put(i, text);
+        if text.trim() != placing.texts[i] {
+            placed.push(patch);
+        }
     }
     Ok(placed)
 }
@@ -396,7 +370,7 @@ struct Editor {
     /// «Скрыть личное»: OCR running on its thread.
     hiding: Option<std::thread::JoinHandle<Result<Vec<[f32; 4]>, String>>>,
     /// «Перевести на картинке»: OCR and translation running on their thread.
-    placing: Option<std::thread::JoinHandle<Result<Vec<Placed>, String>>>,
+    placing: Option<std::thread::JoinHandle<Result<Vec<Element>, String>>>,
     /// What was drawn when the translation started: read already covered.
     placing_over: Vec<Element>,
     /// The doc as last saved or copied; `None` after a failed save.
@@ -2652,11 +2626,15 @@ mod live {
     #[test]
     fn text_hidden_while_translating_does_not_come_back() {
         let secret = || {
-            vec![Placed {
-                area: [10.0, 10.0, 200.0, 20.0],
-                text: "пароль 123".into(),
-                bg: [255; 3],
-                ink: [0; 3],
+            vec![Element {
+                kind: Kind::Patch(
+                    Pt { x: 10.0, y: 10.0 },
+                    Pt { x: 210.0, y: 30.0 },
+                    "пароль 123".into(),
+                    [0; 3],
+                ),
+                color: [255; 3],
+                size: 5.0,
             }]
         };
         let cover = Element {
@@ -2695,7 +2673,7 @@ mod live {
         .unwrap();
         println!("{} blocks in {:?}", placed.len(), t0.elapsed());
         let doc = annotate::Doc {
-            elements: placed_elements(placed),
+            elements: placed,
             ..annotate::Doc::default()
         };
         let base = annotate::pixmap_from_bgra(&bgra, w, h).unwrap();

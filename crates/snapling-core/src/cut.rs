@@ -6,6 +6,8 @@ pub struct Edit {
     pub in_s: f64,
     pub out_s: f64,
     pub removed: Vec<(f64, f64)>,
+    /// Sorted points that divide what stays into pieces.
+    pub splits: Vec<f64>,
     pub speed: f64,
 }
 
@@ -16,6 +18,7 @@ impl Edit {
             in_s: 0.0,
             out_s: duration,
             removed: Vec::new(),
+            splits: Vec::new(),
             speed: 1.0,
         }
     }
@@ -40,6 +43,59 @@ impl Edit {
         out.push((at, end));
         out.retain(|r| r.1 - r.0 > 1e-3);
         out
+    }
+
+    /// The kept ranges, divided at the splits.
+    pub fn pieces(&self) -> Vec<(f64, f64)> {
+        let mut out = Vec::new();
+        for (mut a, b) in self.keep_ranges() {
+            for &s in &self.splits {
+                if s > a && s < b {
+                    out.push((a, s));
+                    a = s;
+                }
+            }
+            out.push((a, b));
+        }
+        out
+    }
+
+    /// Divides the piece under `at`; `false` outside the pieces or too close to an end.
+    pub fn split(&mut self, at: f64) -> bool {
+        let inside = self
+            .pieces()
+            .iter()
+            .any(|&(a, b)| at - a > 0.05 && b - at > 0.05);
+        if inside {
+            self.splits.push(at);
+            self.splits.sort_by(f64::total_cmp);
+        }
+        inside
+    }
+
+    /// Cuts out the piece under `at`; `false` when there is none.
+    pub fn remove_piece(&mut self, at: f64) -> bool {
+        let piece = self.pieces().into_iter().find(|&(a, b)| at >= a && at < b);
+        self.removed.extend(piece);
+        piece.is_some()
+    }
+
+    /// Where playback goes from `at` in `dt` seconds: removed parts are jumped over; `false` once
+    /// the end of the last kept range is reached.
+    pub fn advance(&self, at: f64, dt: f64) -> (f64, bool) {
+        let (mut at, mut left) = (at, dt * self.speed);
+        for (a, b) in self.keep_ranges() {
+            if at >= b {
+                continue;
+            }
+            at = at.max(a);
+            if left < b - at {
+                return (at + left, true);
+            }
+            left -= b - at;
+            at = b;
+        }
+        (at, false)
     }
 
     /// Marks (seconds of the source) that survive the trims, as seconds of the result.
@@ -105,6 +161,30 @@ mod tests {
     fn empty_pieces_vanish() {
         assert_eq!(edit(0.0, 5.0, &[(0.0, 2.0), (2.0, 5.0)]).keep_ranges(), []);
         assert_eq!(edit(5.0, 5.0, &[]).keep_ranges(), []);
+    }
+
+    #[test]
+    fn pieces_split_and_go() {
+        let mut e = edit(0.0, 20.0, &[(5.0, 8.0)]);
+        assert!(e.split(12.0) && e.split(2.0));
+        assert!(!e.split(6.0) && !e.split(12.0));
+        assert_eq!(
+            e.pieces(),
+            [(0.0, 2.0), (2.0, 5.0), (8.0, 12.0), (12.0, 20.0)]
+        );
+        assert_eq!(e.keep_ranges(), [(0.0, 5.0), (8.0, 20.0)]);
+        assert!(e.remove_piece(9.0) && !e.remove_piece(6.0));
+        assert_eq!(e.keep_ranges(), [(0.0, 5.0), (12.0, 20.0)]);
+    }
+
+    #[test]
+    fn playback_jumps_cuts_and_stops() {
+        let mut e = edit(2.0, 18.0, &[(5.0, 8.0)]);
+        assert_eq!(e.advance(0.0, 1.0), (3.0, true));
+        assert_eq!(e.advance(4.5, 1.0), (8.5, true));
+        assert_eq!(e.advance(17.5, 1.0), (18.0, false));
+        e.speed = 2.0;
+        assert_eq!(e.advance(3.0, 0.5), (4.0, true));
     }
 
     #[test]

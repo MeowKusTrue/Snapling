@@ -5,7 +5,7 @@
 use crate::export::cut_fx;
 use snapling_core::studio::{Look, Plan, Seg, Track};
 use snapling_core::studio_comp::{Comp, Pointer};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub struct Job<'a> {
     pub src: &'a Path,
@@ -20,8 +20,13 @@ pub struct Job<'a> {
     pub speed: f64,
 }
 
-/// Writes `dst`; returns its size in bytes. `progress` gets 0..1. Blocking.
-pub fn render(job: &Job, dst: &Path, progress: impl Fn(f32)) -> Result<u64, String> {
+/// Writes `dst`, or a free name beside it; returns the path and size in bytes. `progress` gets
+/// 0..1 and cancels by returning false. Blocking.
+pub fn render(
+    job: &Job,
+    dst: &Path,
+    progress: impl Fn(f32) -> bool,
+) -> Result<(PathBuf, u64), String> {
     let (track, look) = (job.track, job.look);
     let area = (track.w as f32, track.h as f32);
     let motion = track.motion(look.smooth);
@@ -36,7 +41,7 @@ pub fn render(job: &Job, dst: &Path, progress: impl Fn(f32)) -> Result<u64, Stri
     let spent = std::cell::Cell::new(std::time::Duration::ZERO);
     let mut fx = |bgra: &[u8], w: u32, h: u32, at: f64, out: &mut Vec<u8>| {
         if !comp.as_ref().is_some_and(|c| c.fits(w, h)) {
-            comp = Comp::new(w, h, area, look, true);
+            comp = Comp::new(w, h, area, track.scale, look, true);
         }
         let began = std::time::Instant::now();
         let Some(c) = comp.as_mut() else {
@@ -92,7 +97,12 @@ mod live {
                 }
             })
             .collect();
-        Track { w, h, samples }
+        Track {
+            w,
+            h,
+            scale: 1.0,
+            samples,
+        }
     }
 
     /// `SNAP_EXPORT_IN=<mp4> cargo test --release -p snapling-win studio_render_live --
@@ -110,7 +120,7 @@ mod live {
         let look = Look::default();
         let dst = std::env::temp_dir().join("snapling-studio.mp4");
         let t0 = Instant::now();
-        let bytes = render(
+        let (_, bytes) = render(
             &Job {
                 src,
                 join: None,
@@ -122,7 +132,7 @@ mod live {
                 speed: 1.0,
             },
             &dst,
-            |_| {},
+            |_| true,
         )
         .unwrap();
         let took = t0.elapsed().as_secs_f64();

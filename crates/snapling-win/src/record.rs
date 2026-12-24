@@ -134,10 +134,22 @@ pub(crate) struct Mp4Cfg<'a> {
     pub audio_kbps: u32,
 }
 
+/// Bits per pixel per frame: 0.1, 0.2, 0.4.
+pub(crate) fn auto_bitrate(width: u32, height: u32, fps: u32, quality: u8) -> u32 {
+    let busy = u64::from(fps.min(60) + fps.saturating_sub(60) / 2);
+    let pixels = u64::from(width) * u64::from(height) * busy;
+    ((pixels << quality.min(2)) / 10).clamp(500_000, 80_000_000) as u32
+}
+
 impl Mp4 {
     /// H.264 takes even sizes only; the caller crops to `width`×`height`. With `gpu` the input
     /// is NV12 in video memory and `hw` lets the card encode it.
     pub(crate) fn new(c: Mp4Cfg) -> windows::core::Result<Self> {
+        Self::open(c, false)
+    }
+
+    /// [`Mp4::new`]; without `gpu`, `card` lets a file export use the hardware encoder.
+    pub(crate) fn open(c: Mp4Cfg, card: bool) -> windows::core::Result<Self> {
         let Mp4Cfg {
             dest,
             width,
@@ -164,17 +176,16 @@ impl Mp4 {
                 attrs.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, manager)?;
                 attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, u32::from(hw))?;
                 attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
+            } else if card {
+                attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
+                attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 0)?;
             }
             let writer = match dest {
                 Dest::File(path) => MFCreateSinkWriterFromURL(&HSTRING::from(path), None, &attrs)?,
                 Dest::Stream(stream) => MFCreateSinkWriterFromURL(PCWSTR::null(), stream, &attrs)?,
             };
             let out = video_type(&MFVideoFormat_H264, width, height, fps)?;
-            // Bits per pixel per frame: 0.1, 0.2, 0.4.
-            let busy = u64::from(fps.min(60) + fps.saturating_sub(60) / 2);
-            let pixels = u64::from(width) * u64::from(height) * busy;
-            let bits = (pixels << quality.min(2)) / 10;
-            let auto = bits.clamp(500_000, 80_000_000) as u32;
+            let auto = auto_bitrate(width, height, fps, quality);
             out.SetUINT32(&MF_MT_AVG_BITRATE, if bitrate > 0 { bitrate } else { auto })?;
             let stream = writer.AddStream(&out)?;
             let mut params = None;
@@ -899,7 +910,7 @@ mod live {
         let seconds = crate::export::duration(&path).unwrap();
         let look = Look::default();
         let segs = studio::from_clicks(&track.clicks(), seconds);
-        let bytes = crate::studio_render::render(
+        let (made, bytes) = crate::studio_render::render(
             &crate::studio_render::Job {
                 src: &path,
                 join: None,
@@ -911,10 +922,10 @@ mod live {
                 speed: 1.0,
             },
             &out,
-            |_| {},
+            |_| true,
         )
         .unwrap();
-        assert!(bytes > 0 && std::fs::metadata(&out).unwrap().len() > 0);
+        assert!(bytes > 0 && std::fs::metadata(&made).unwrap().len() > 0);
         println!("render {bytes} bytes");
     }
 

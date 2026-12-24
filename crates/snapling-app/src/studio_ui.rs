@@ -6,6 +6,9 @@ use snapling_core::i18n::t;
 use snapling_core::studio::{self, Bg, Click, GRADIENTS, Look, Motion, Plan, Seg, Track};
 use snapling_core::studio_comp::{Comp, Pointer};
 use std::path::Path;
+use std::sync::Arc;
+
+const LOOK_KEY: &str = "studio-look";
 
 pub struct StudioUi {
     pub track: Track,
@@ -14,10 +17,59 @@ pub struct StudioUi {
     duration: f64,
     picked: Option<usize>,
     edge: Option<(usize, bool)>,
-    motion: Motion,
-    clicks: Vec<Click>,
-    plan: Plan,
-    comp: Option<Comp>,
+    motion: Arc<Motion>,
+    clicks: Arc<[Click]>,
+    plan: Arc<Plan>,
+    /// The look and pieces `motion` and `plan` were built from.
+    built: (Look, Vec<Seg>),
+}
+
+/// What the preview thread needs to make one picture.
+pub struct Scene {
+    motion: Arc<Motion>,
+    plan: Arc<Plan>,
+    clicks: Arc<[Click]>,
+    look: Look,
+    area: (f32, f32),
+    scale: f32,
+}
+
+impl Scene {
+    /// `rgba` of `w`×`h` shown at `at` seconds, with the look applied; `cache` keeps the
+    /// compositor while its part of the look and the size stay.
+    pub fn compose(
+        &self,
+        cache: &mut Option<(Look, Comp)>,
+        at: f64,
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+    ) -> Option<Vec<u8>> {
+        let key = Look {
+            smooth: true,
+            zoom: true,
+            level: 2.0,
+            ..self.look
+        };
+        if !cache
+            .as_ref()
+            .is_some_and(|(k, c)| *k == key && c.fits(w, h))
+        {
+            *cache = Comp::new(w, h, self.area, self.scale, &self.look, false).map(|c| (key, c));
+        }
+        let (_, comp) = cache.as_mut()?;
+        let (x, y) = self.motion.at(at as f32);
+        let pointer = Pointer {
+            x,
+            y,
+            shape: self.motion.shape(at as f32),
+        };
+        let view = self.plan.at(at);
+        Some(
+            comp.draw(rgba, view, at, Some(pointer), &self.clicks)
+                .to_vec(),
+        )
+    }
 }
 
 fn rgb(c: [u8; 3]) -> Color32 {
@@ -28,11 +80,13 @@ impl StudioUi {
     /// The studio of `video`, when its cursor log is beside it.
     pub fn load(video: &Path, duration: f64) -> Option<Self> {
         let track = Track::load(video)?;
-        let look = Look::default();
+        let look = Look::from_vec(&ui::state_get(LOOK_KEY)).unwrap_or_default();
         let segs = studio::from_clicks(&track.clicks(), duration);
-        let (motion, plan) = Self::build(&track, &look, &segs, duration);
+        let motion = Arc::new(track.motion(look.smooth));
+        let plan = Arc::new(Self::plan(&track, &motion, &look, &segs, duration));
         Some(Self {
-            clicks: track.clicks(),
+            clicks: track.clicks().into(),
+            built: (look, segs.clone()),
             track,
             look,
             segs,
@@ -41,45 +95,63 @@ impl StudioUi {
             edge: None,
             motion,
             plan,
-            comp: None,
         })
     }
 
-    fn build(track: &Track, look: &Look, segs: &[Seg], duration: f64) -> (Motion, Plan) {
-        let motion = track.motion(look.smooth);
+    fn plan(track: &Track, motion: &Motion, look: &Look, segs: &[Seg], duration: f64) -> Plan {
         let area = (track.w as f32, track.h as f32);
         let on = if look.zoom { segs } else { &[] };
-        let plan = Plan::new(area, &motion, on, look.level, duration);
-        (motion, plan)
+        Plan::new(area, motion, on, look.level, duration)
     }
 
     fn changed(&mut self) {
-        (self.motion, self.plan) = Self::build(&self.track, &self.look, &self.segs, self.duration);
-        self.comp = None;
+        let (old, segs) = &self.built;
+        let smooth = old.smooth != self.look.smooth;
+        let plan = smooth
+            || old.zoom != self.look.zoom
+            || old.level != self.look.level
+            || *segs != self.segs;
+        if smooth {
+            self.motion = Arc::new(self.track.motion(self.look.smooth));
+        }
+        if plan {
+            self.plan = Arc::new(Self::plan(
+                &self.track,
+                &self.motion,
+                &self.look,
+                &self.segs,
+                self.duration,
+            ));
+        }
+        self.built = (self.look, self.segs.clone());
     }
 
-    /// `rgba` of `w`×`h` shown at `at` seconds, with the look applied.
-    pub fn compose(&mut self, at: f64, w: u32, h: u32, rgba: &[u8]) -> Option<Vec<u8>> {
-        if !self.comp.as_ref().is_some_and(|c| c.fits(w, h)) {
-            let area = (self.track.w as f32, self.track.h as f32);
-            self.comp = Comp::new(w, h, area, &self.look, false);
+    /// Puts back the pieces and look of an earlier step.
+    pub fn restore(&mut self, segs: Vec<Seg>, look: Look) {
+        (self.segs, self.look) = (segs, look);
+        self.picked = None;
+        self.edge = None;
+        self.changed();
+    }
+
+    /// Keeps the look for the next launch.
+    pub fn remember(&self) {
+        ui::state_set(LOOK_KEY, &self.look.to_vec());
+    }
+
+    pub fn scene(&self) -> Scene {
+        Scene {
+            motion: self.motion.clone(),
+            plan: self.plan.clone(),
+            clicks: if self.look.ripple {
+                self.clicks.clone()
+            } else {
+                Vec::new().into()
+            },
+            look: self.look,
+            area: (self.track.w as f32, self.track.h as f32),
+            scale: self.track.scale,
         }
-        let (x, y) = self.motion.at(at as f32);
-        let pointer = Pointer {
-            x,
-            y,
-            shape: self.motion.shape(at as f32),
-        };
-        let clicks = if self.look.ripple {
-            &self.clicks[..]
-        } else {
-            &[]
-        };
-        let comp = self.comp.as_mut()?;
-        Some(
-            comp.draw(rgba, self.plan.at(at), at, Some(pointer), clicks)
-                .to_vec(),
-        )
     }
 
     /// The controls; `true` when something changed and the picture must be made again.
@@ -204,6 +276,7 @@ impl StudioUi {
         let mut moved = false;
         if let Some(at) = r.interact_pointer_pos() {
             if r.drag_started() || r.clicked() {
+                let at = ui.input(|i| i.pointer.press_origin()).unwrap_or(at);
                 let near = |a: f64| (x(a) - at.x).abs() < 6.0;
                 self.edge = None;
                 self.picked = self

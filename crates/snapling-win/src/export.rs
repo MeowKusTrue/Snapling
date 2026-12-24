@@ -2,12 +2,14 @@
 //! decodes, the sink writer of `record` encodes. The original is never touched.
 
 use crate::gpu_rec::Dest;
-use crate::record::{MediaGuard, Mp4, Mp4Cfg, audio_type, start_media};
+use crate::record::{MediaGuard, Mp4, Mp4Cfg, audio_type, auto_bitrate, start_media};
 use snapling_core::export::{self, GIF_SECONDS};
 use snapling_core::ocr::resize;
 use snapling_core::record::GifWriter;
+use snapling_core::storage::unique;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::Duration;
 use windows::Win32::Media::MediaFoundation::{
     IMFMediaType, IMFSourceReader, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
@@ -104,10 +106,13 @@ impl Source {
             let rate = reader
                 .GetNativeMediaType(video, 0)
                 .and_then(|t| t.GetUINT64(&MF_MT_FRAME_RATE))
-                .unwrap_or((30 << 32) | 1);
-            let fps = ((rate >> 32) as f64 / f64::from((rate as u32).max(1)))
-                .round()
-                .clamp(1.0, 240.0) as u32;
+                .unwrap_or(0);
+            let fps = if rate >> 32 == 0 {
+                measured_fps(path, video).unwrap_or(30.0)
+            } else {
+                (rate >> 32) as f64 / f64::from((rate as u32).max(1))
+            };
+            let fps = fps.round().clamp(1.0, 240.0) as u32;
             let want = MFCreateMediaType().map_err(err)?;
             want.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
                 .map_err(err)?;
@@ -297,6 +302,41 @@ impl Source {
     }
 }
 
+/// Frame rate from the timestamps of the first frames, for a file that does not name one.
+fn measured_fps(path: &Path, video: u32) -> Option<f64> {
+    let reader = unsafe { MFCreateSourceReaderFromURL(&HSTRING::from(path), None) }.ok()?;
+    let ends = (MF_SOURCE_READERF_ENDOFSTREAM.0 | MF_SOURCE_READERF_ERROR.0) as u32;
+    let mut times = Vec::new();
+    for _ in 0..31 {
+        let (mut flags, mut at, mut sample) = (0u32, 0i64, None);
+        unsafe {
+            reader.ReadSample(
+                video,
+                0,
+                None,
+                Some(&mut flags),
+                Some(&mut at),
+                Some(&mut sample),
+            )
+        }
+        .ok()?;
+        if sample.is_some() {
+            times.push(at);
+        }
+        if flags & ends != 0 {
+            break;
+        }
+    }
+    times.sort_unstable();
+    let mut steps: Vec<i64> = times
+        .windows(2)
+        .map(|p| p[1] - p[0])
+        .filter(|&d| d > 0)
+        .collect();
+    steps.sort_unstable();
+    steps.get(steps.len() / 2).map(|&d| 1e7 / d as f64)
+}
+
 fn nanos(t: i64) -> Duration {
     Duration::from_nanos(t.max(0) as u64 * 100)
 }
@@ -414,17 +454,24 @@ fn part_of(dst: &Path) -> PathBuf {
     ))
 }
 
-/// Runs `job` on a low-priority thread into `.part` and renames it to `dst` when whole; gives
-/// the size of `dst`.
-fn run<T>(dst: &Path, job: impl FnOnce(&Path) -> Result<T, String>) -> Result<(u64, T), String> {
-    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
+/// Runs `job` into `.part` and renames it to `dst`, or a free name beside it, when whole; gives
+/// that path and its size. `background`: the thread goes on at low priority.
+fn run<T>(
+    dst: &Path,
+    background: bool,
+    job: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<(PathBuf, u64, T), String> {
+    if background {
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
+    }
     start_media()?;
     let _media = MediaGuard;
     let part = part_of(dst);
     let done = job(&part).and_then(|v| {
-        std::fs::rename(&part, dst).map_err(|e| e.to_string())?;
-        let len = std::fs::metadata(dst).map_err(|e| e.to_string())?.len();
-        Ok((len, v))
+        let dst = unique(dst.to_path_buf());
+        std::fs::rename(&part, &dst).map_err(|e| e.to_string())?;
+        let len = std::fs::metadata(&dst).map_err(|e| e.to_string())?.len();
+        Ok((dst, len, v))
     });
     if done.is_err() {
         let _ = std::fs::remove_file(&part);
@@ -432,11 +479,36 @@ fn run<T>(dst: &Path, job: impl FnOnce(&Path) -> Result<T, String>) -> Result<(u
     done
 }
 
+/// Deletes the `.name.<pid>.part` files of `dir` older than a day: what a crash left.
+pub fn sweep_parts(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let part = name
+            .to_string_lossy()
+            .strip_prefix('.')
+            .and_then(|n| n.strip_suffix(".part"))
+            .and_then(|n| n.rsplit_once('.'))
+            .is_some_and(|(_, pid)| pid.parse::<u32>().is_ok());
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > Duration::from_secs(24 * 3600));
+        if part && old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Re-encodes `src` into `dst` to fit `share_mb`; returns the new size in bytes, or `TOO_LONG`
 /// when the video cannot get that small. Blocking.
 pub fn compress(src: &Path, dst: &Path, share_mb: u32) -> Result<u64, String> {
     start_progress();
-    run(dst, |p| encode(src, p, share_mb)).map(|r| r.0)
+    run(dst, true, |p| encode(src, p, share_mb)).map(|r| r.1)
 }
 
 fn start_progress() {
@@ -458,7 +530,7 @@ pub fn first_frame(src: &Path, max_w: u32) -> Result<(u32, u32, Vec<u8>, Option<
 /// returns its size and the seconds it was cut at. Blocking.
 pub fn to_gif(src: &Path, dst: &Path, share_mb: u32) -> Result<(u64, Option<u32>), String> {
     start_progress();
-    run(dst, |p| gif(src, p, share_mb))
+    run(dst, true, |p| gif(src, p, share_mb)).map(|r| (r.1, r.2))
 }
 
 /// Makes the picture of a frame: BGRA, its size, seconds into `src`; the result goes to the last
@@ -466,16 +538,17 @@ pub fn to_gif(src: &Path, dst: &Path, share_mb: u32) -> Result<(u64, Option<u32>
 pub(crate) type FrameFx<'a> = &'a mut dyn FnMut(&[u8], u32, u32, f64, &mut Vec<u8>);
 
 /// `src` without the gaps between `ranges` (seconds, sorted), `speed` times faster, then `join`
-/// shrunk to fit on black, into `dst`; sound stays only at speed 1. `progress` gets 0..1.
-/// Returns the size in bytes. Blocking.
+/// shrunk to fit on black, into `dst` or a free name beside it; the sound of `src` stays only at
+/// speed 1. `progress` gets 0..1 and cancels by returning false. Returns the path and the size in
+/// bytes. Blocking.
 pub fn cut(
     src: &Path,
     dst: &Path,
     ranges: &[(f64, f64)],
     speed: f64,
     join: Option<&Path>,
-    progress: impl Fn(f32),
-) -> Result<u64, String> {
+    progress: impl Fn(f32) -> bool,
+) -> Result<(PathBuf, u64), String> {
     cut_fx(src, dst, ranges, speed, join, None, progress)
 }
 
@@ -487,91 +560,97 @@ pub(crate) fn cut_fx(
     speed: f64,
     join: Option<&Path>,
     fx: Option<FrameFx>,
-    progress: impl Fn(f32),
-) -> Result<u64, String> {
-    run(dst, |p| trim(src, p, ranges, speed, join, fx, progress)).map(|r| r.0)
+    progress: impl Fn(f32) -> bool,
+) -> Result<(PathBuf, u64), String> {
+    if let Some(dir) = dst.parent() {
+        sweep_parts(dir);
+    }
+    run(dst, false, |p| {
+        trim(src, p, ranges, speed, join, fx, progress)
+    })
+    .map(|r| (r.0, r.1))
 }
 
-/// `path` after `end` (100 ns) of `mp4`, scaled to fit `to` and centred on black.
-fn append(mp4: &mut Mp4, path: &Path, to: (u32, u32), end: i64, sound: bool) -> Result<(), String> {
-    let mut j = Source::open(path, sound)?;
-    let k = (f64::from(to.0) / f64::from(j.width.max(1)))
-        .min(f64::from(to.1) / f64::from(j.height.max(1)));
-    let fit_to = |v: u32, max: u32| (((f64::from(v) * k) as u32) & !1).clamp(2, max);
-    let (fw, fh) = (fit_to(j.width, to.0), fit_to(j.height, to.1));
-    j.scale_to(fw, fh);
-    let mut canvas = vec![0u8; to.0 as usize * to.1 as usize * 4];
-    for px in canvas.as_chunks_mut::<4>().0 {
-        px[3] = 255;
-    }
-    let (ox, oy) = ((to.0 - fw) / 2, (to.1 - fh) / 2);
-    while let Some(item) = j.next()? {
-        match item {
-            Item::Video {
-                bgra,
-                w,
-                h,
-                at,
-                span,
-            } => {
-                let cols = (w.min(to.0 - ox) * 4) as usize;
-                for y in 0..h.min(to.1 - oy) {
-                    let d = ((oy + y) * to.0 + ox) as usize * 4;
-                    let s = (y * w) as usize * 4;
-                    canvas[d..d + cols].copy_from_slice(&bgra[s..s + cols]);
-                }
-                mp4.push(&canvas, to.0, nanos(end + at), nanos(span))
-                    .map_err(err)?;
-            }
-            Item::Sound(f, _) => mp4.push_sound(&f).map_err(err)?,
-        }
-    }
-    Ok(())
+/// What the encoder has to know before the first frame.
+#[derive(Clone, Copy)]
+struct Head {
+    to: (u32, u32),
+    fps: u32,
+    bitrate: u32,
+    sound: bool,
 }
 
-fn trim(
+struct Shot {
+    bgra: Vec<u8>,
+    w: u32,
+    h: u32,
+    /// Seconds into `src`; `None` for the joined video, which `fx` leaves alone.
+    src_at: Option<f64>,
+    at: i64,
+    span: i64,
+}
+
+enum Decoded {
+    Head(Head),
+    /// How much of `ranges` is done, and the frame unless it is dropped.
+    Video(f32, Option<Shot>),
+    Sound(Vec<f32>),
+    End,
+}
+
+enum Ready {
+    Video(Vec<u8>, u32, i64, i64),
+    Sound(Vec<f32>),
+    End,
+}
+
+/// The reading side of `trim`: what goes into the new video, in order.
+fn decode(
     src: &Path,
-    dst: &Path,
     ranges: &[(f64, f64)],
     speed: f64,
     join: Option<&Path>,
-    mut fx: Option<FrameFx>,
-    progress: impl Fn(f32),
+    tx: &SyncSender<Decoded>,
 ) -> Result<(), String> {
-    let speed = speed.max(0.1);
+    start_media()?;
+    let _media = MediaGuard;
+    let send = |m| tx.send(m).map_err(|_| CANCELLED.to_string());
     let mut s = Source::open(src, speed == 1.0)?;
     let seconds = s.seconds.ok_or("unknown duration")?;
     let total = ranges.iter().map(|r| r.1 - r.0).sum::<f64>() * 1e7;
     if total <= 0.0 {
         return Err("nothing to keep".into());
     }
+    let joined = join.map(|p| Source::open(p, true)).transpose()?;
+    let sound = s.audio.is_some() || joined.as_ref().is_some_and(|j| j.audio.is_some());
     let len = std::fs::metadata(src).map_err(|e| e.to_string())?.len();
-    let bitrate = (len as f64 * 8.0 / seconds.max(1.0)).clamp(2e6, 80e6) as u32;
     let to = (s.width & !1, s.height & !1);
-    let mut mp4 = Mp4::new(Mp4Cfg {
-        dest: Dest::File(dst),
-        width: to.0,
-        height: to.1,
+    send(Decoded::Head(Head {
+        to,
         fps: s.fps,
-        quality: 1,
-        sound: s.audio.is_some(),
-        split: false,
-        gpu: None,
-        gop: 0,
-        bitrate,
-        audio_kbps: 0,
-    })
-    .map_err(err)?;
+        bitrate: (len as f64 * 8.0 / seconds.max(1.0)).clamp(2e6, 80e6) as u32,
+        sound,
+    }))?;
     let scaled = |t: i64| (t as f64 / speed) as i64;
     let per_100ns = f64::from(crate::audio::RATE) / 1e7;
     let channels = crate::audio::CHANNELS as usize;
     let gap = 10_000_000 / i64::from(s.fps.max(1));
+    // Silence up to `upto` of the new video, where there is nothing to hear.
+    let quiet = |written: &mut u64, upto: i64| {
+        let want = (upto as f64 * per_100ns) as u64;
+        if !sound || want <= *written {
+            return Ok(());
+        }
+        let n = (want - *written) as usize * channels;
+        *written = want;
+        send(Decoded::Sound(vec![0.0; n]))
+    };
     let mut base = 0i64;
     let (mut written, mut last_out) = (0u64, None::<i64>);
-    let mut shot = Vec::new();
     for &(a, b) in ranges {
         s.seek(a)?;
         let (from, end) = ((a * 1e7) as i64, (b * 1e7) as i64);
+        let stop = scaled(base + end - from);
         let (mut video_done, mut sound_done) = (false, s.audio.is_none());
         while !(video_done && (sound_done || s.audio_eof)) {
             let Some(item) = s.next()? else { break };
@@ -583,29 +662,33 @@ fn trim(
                     at,
                     span,
                 } => {
-                    if at >= end {
-                        video_done = true;
-                    } else if at >= from {
-                        let out = scaled(base + at - from);
-                        if speed > 1.0 && last_out.is_some_and(|l| out - l < gap * 9 / 10) {
-                            continue;
-                        }
-                        last_out = Some(out);
-                        let (px, w) = match fx.as_mut() {
-                            Some(f) => {
-                                f(&bgra, w, h, at as f64 / 1e7, &mut shot);
-                                fit(std::mem::take(&mut shot), w, h, to)
-                            }
-                            None => fit(bgra, w, h, to),
-                        };
-                        let span = if speed > 1.0 {
-                            scaled(span).max(gap)
-                        } else {
-                            scaled(span)
-                        };
-                        mp4.push(&px, w, nanos(out), nanos(span)).map_err(err)?;
-                        shot = px;
-                        progress(((base + at - from) as f64 / total).min(1.0) as f32);
+                    let done = ((base + at - from).max(0) as f64 / total).min(1.0) as f32;
+                    let out = scaled(base + at - from);
+                    video_done |= at >= end;
+                    if at >= end
+                        || at < from
+                        || (speed > 1.0 && last_out.is_some_and(|l| out - l < gap * 9 / 10))
+                    {
+                        send(Decoded::Video(done, None))?;
+                        continue;
+                    }
+                    last_out = Some(out);
+                    let span = if speed > 1.0 {
+                        scaled(span).max(gap)
+                    } else {
+                        scaled(span)
+                    };
+                    let shot = Shot {
+                        bgra,
+                        w,
+                        h,
+                        src_at: Some(at as f64 / 1e7),
+                        at: out,
+                        span,
+                    };
+                    send(Decoded::Video(done, Some(shot)))?;
+                    if s.audio.is_none() {
+                        quiet(&mut written, (out + span).min(stop))?;
                     }
                 }
                 Item::Sound(f, at) => {
@@ -619,35 +702,200 @@ fn trim(
                     if first < last {
                         let want = ((base + at.max(from) - from) as f64 * per_100ns) as u64;
                         if want > written {
-                            let quiet = vec![0.0; (want - written) as usize * channels];
-                            mp4.push_sound(&quiet).map_err(err)?;
-                            written = want;
+                            quiet(&mut written, base + at.max(from) - from)?;
                         } else {
                             first = (first + (written - want) as usize).min(last);
                         }
                         if first < last {
-                            mp4.push_sound(&f[first * channels..last * channels])
-                                .map_err(err)?;
+                            send(Decoded::Sound(
+                                f[first * channels..last * channels].to_vec(),
+                            ))?;
                             written += (last - first) as u64;
                         }
                     }
                 }
             }
         }
-        if s.audio.is_some() {
-            let want = ((base + end - from) as f64 * per_100ns) as u64;
-            if want > written {
-                let quiet = vec![0.0; (want - written) as usize * channels];
-                mp4.push_sound(&quiet).map_err(err)?;
-                written = want;
-            }
-        }
+        quiet(&mut written, stop)?;
         base += end - from;
     }
-    if let Some(j) = join {
-        append(&mut mp4, j, to, scaled(base), s.audio.is_some())?;
+    if let Some(mut j) = joined {
+        let k = (f64::from(to.0) / f64::from(j.width.max(1)))
+            .min(f64::from(to.1) / f64::from(j.height.max(1)));
+        let fit_to = |v: u32, max: u32| (((f64::from(v) * k) as u32) & !1).clamp(2, max);
+        let (fw, fh) = (fit_to(j.width, to.0), fit_to(j.height, to.1));
+        j.scale_to(fw, fh);
+        let mut canvas = vec![0u8; to.0 as usize * to.1 as usize * 4];
+        for px in canvas.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        let (ox, oy) = ((to.0 - fw) / 2, (to.1 - fh) / 2);
+        let end = scaled(base);
+        while let Some(item) = j.next()? {
+            match item {
+                Item::Video {
+                    bgra,
+                    w,
+                    h,
+                    at,
+                    span,
+                } => {
+                    let cols = (w.min(to.0 - ox) * 4) as usize;
+                    for y in 0..h.min(to.1 - oy) {
+                        let d = ((oy + y) * to.0 + ox) as usize * 4;
+                        let s = (y * w) as usize * 4;
+                        canvas[d..d + cols].copy_from_slice(&bgra[s..s + cols]);
+                    }
+                    let shot = Shot {
+                        bgra: canvas.clone(),
+                        w: to.0,
+                        h: to.1,
+                        src_at: None,
+                        at: end + at,
+                        span,
+                    };
+                    send(Decoded::Video(1.0, Some(shot)))?;
+                    if j.audio.is_none() {
+                        quiet(&mut written, end + at + span)?;
+                    }
+                }
+                Item::Sound(f, _) => send(Decoded::Sound(f))?,
+            }
+        }
     }
-    mp4.finish().map_err(err)
+    send(Decoded::End)
+}
+
+/// The writing side of `trim`. An error comes with whether the card's encoder was at work.
+fn write(
+    dst: &Path,
+    head: Head,
+    card: bool,
+    rx: Receiver<Ready>,
+    spare: SyncSender<Vec<u8>>,
+) -> Result<(), (String, bool)> {
+    start_media().map_err(|e| (e, false))?;
+    let _media = MediaGuard;
+    let cfg = || Mp4Cfg {
+        dest: Dest::File(dst),
+        width: head.to.0,
+        height: head.to.1,
+        fps: head.fps,
+        quality: 1,
+        sound: head.sound,
+        split: false,
+        gpu: None,
+        gop: 0,
+        bitrate: head.bitrate,
+        audio_kbps: 0,
+    };
+    let made = if card {
+        Mp4::open(cfg(), true).or_else(|_| {
+            let _ = std::fs::remove_file(dst);
+            Mp4::new(cfg())
+        })
+    } else {
+        Mp4::new(cfg())
+    };
+    let mut mp4 = made.map_err(|e| (err(e), false))?;
+    let on_card = card && mp4.encoder().1;
+    let fail = |e| (err(e), on_card);
+    for ready in rx {
+        match ready {
+            Ready::Video(px, w, at, span) => {
+                mp4.push(&px, w, nanos(at), nanos(span)).map_err(fail)?;
+                let _ = spare.try_send(px);
+            }
+            Ready::Sound(f) => mp4.push_sound(&f).map_err(fail)?,
+            Ready::End => return mp4.finish().map_err(fail),
+        }
+    }
+    Ok(())
+}
+
+/// Decoding and encoding on threads of their own, `fx` and `progress` on this one.
+#[allow(clippy::too_many_arguments)]
+fn pipeline(
+    src: &Path,
+    dst: &Path,
+    ranges: &[(f64, f64)],
+    speed: f64,
+    join: Option<&Path>,
+    fx: &mut Option<FrameFx>,
+    progress: &impl Fn(f32) -> bool,
+    card: bool,
+) -> Result<(), (String, bool)> {
+    const LOST: &str = "export thread stopped";
+    std::thread::scope(|scope| {
+        let (tx, decoded) = sync_channel(3);
+        let decoder = scope.spawn(move || decode(src, ranges, speed, join, &tx));
+        let lost = || (LOST.to_string(), false);
+        let Ok(Decoded::Head(mut head)) = decoded.recv() else {
+            let why = decoder.join().ok().and_then(Result::err);
+            return Err(why.map_or_else(lost, |e| (e, false)));
+        };
+        if fx.is_some() {
+            head.bitrate = head
+                .bitrate
+                .max(auto_bitrate(head.to.0, head.to.1, head.fps, 0));
+        }
+        let (ready, rx) = sync_channel(3);
+        let (spare, spares) = sync_channel(3);
+        let writer = scope.spawn(move || write(dst, head, card, rx, spare));
+        loop {
+            let Ok(item) = decoded.recv() else {
+                let why = decoder.join().ok().and_then(Result::err);
+                return Err(why.map_or_else(lost, |e| (e, false)));
+            };
+            let next = match item {
+                Decoded::Video(done, shot) => {
+                    if !progress(done) {
+                        return Err((CANCELLED.into(), false));
+                    }
+                    let Some(s) = shot else { continue };
+                    let (px, w) = match (fx.as_mut(), s.src_at) {
+                        (Some(f), Some(at)) => {
+                            let mut out = spares.try_recv().unwrap_or_default();
+                            f(&s.bgra, s.w, s.h, at, &mut out);
+                            fit(out, s.w, s.h, head.to)
+                        }
+                        _ => fit(s.bgra, s.w, s.h, head.to),
+                    };
+                    Ready::Video(px, w, s.at, s.span)
+                }
+                Decoded::Sound(f) => Ready::Sound(f),
+                Decoded::End => Ready::End,
+                Decoded::Head(_) => continue,
+            };
+            let last = matches!(next, Ready::End);
+            if ready.send(next).is_err() || last {
+                break;
+            }
+        }
+        writer.join().unwrap_or_else(|_| Err(lost()))
+    })
+}
+
+fn trim(
+    src: &Path,
+    dst: &Path,
+    ranges: &[(f64, f64)],
+    speed: f64,
+    join: Option<&Path>,
+    mut fx: Option<FrameFx>,
+    progress: impl Fn(f32) -> bool,
+) -> Result<(), String> {
+    let speed = speed.max(0.1);
+    let mut go = |card| pipeline(src, dst, ranges, speed, join, &mut fx, &progress, card);
+    match go(true) {
+        // The card's encoder gave up: once more in software.
+        Err((_, true)) => {
+            let _ = std::fs::remove_file(dst);
+            go(false)
+        }
+        done => done,
+    }
+    .map_err(|e| e.0)
 }
 
 /// Length of `src` in seconds.
@@ -795,13 +1043,13 @@ mod live {
         for speed in [1.0, 2.0] {
             let t0 = Instant::now();
             let dst = dir.join(format!("snapling-cut-{speed}.mp4"));
-            let bytes = cut(
+            let (_, bytes) = cut(
                 Path::new(&src),
                 &dst,
                 &[(1.0, 4.0), (8.0, 12.0)],
                 speed,
                 None,
-                |_| {},
+                |_| true,
             )
             .unwrap();
             println!(

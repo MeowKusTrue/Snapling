@@ -1,8 +1,9 @@
 //! The cursor log of a studio recording: position, held buttons and shape about 60 times a
 //! second, on the clock of the video without the paused time. Never reads the keyboard.
 
-use snapling_core::studio::{Sample, Shape, Track};
-use std::path::Path;
+use snapling_core::studio::{Sample, Shape, Track, sidecar};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{JoinHandle, sleep};
@@ -17,6 +18,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const STEP: Duration = Duration::from_micros(16_667);
+/// How often the samples reach the disk, so a crash keeps the log.
+const FLUSH: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 struct Flags {
@@ -27,19 +30,27 @@ struct Flags {
 pub(crate) struct CursorLog {
     flags: Arc<Flags>,
     thread: Option<JoinHandle<Vec<Sample>>>,
+    video: PathBuf,
+    head: Track,
 }
 
 fn sample(
     origin: (i32, i32),
     size: (i32, i32),
     shapes: &[Option<HCURSOR>; 3],
-) -> Option<(i32, i32, u8, Shape)> {
+) -> Option<(i32, i32, u8, u8, Shape)> {
     let mut p = POINT::default();
     unsafe { GetCursorPos(&mut p) }.ok()?;
-    let down = |vk: i32| u8::from(unsafe { GetAsyncKeyState(vk) } < 0);
-    let buttons = down(i32::from(VK_LBUTTON.0))
-        | down(i32::from(VK_RBUTTON.0)) << 1
-        | down(i32::from(VK_MBUTTON.0)) << 2;
+    // `tapped`: pressed and released since the last call, so only the low bit shows it.
+    let (mut buttons, mut tapped) = (0u8, 0u8);
+    for (i, vk) in [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().enumerate() {
+        let key = unsafe { GetAsyncKeyState(i32::from(vk.0)) };
+        buttons |= u8::from(key < 0) << i;
+        tapped |= u8::from(key >= 0 && key & 1 != 0) << i;
+    }
+    if crate::rec_ui::over_pill(p) {
+        (buttons, tapped) = (0, 0);
+    }
     let mut ci = CURSORINFO {
         cbSize: size_of::<CURSORINFO>() as u32,
         ..Default::default()
@@ -59,22 +70,42 @@ fn sample(
     };
     let (x, y) = (p.x - origin.0, p.y - origin.1);
     if (0..size.0).contains(&x) && (0..size.1).contains(&y) {
-        Some((x, y, buttons, shape))
+        Some((x, y, buttons, tapped, shape))
     } else {
         Some((
             x.clamp(0, size.0 - 1),
             y.clamp(0, size.1 - 1),
+            0,
             0,
             Shape::Hidden,
         ))
     }
 }
 
-fn run(flags: &Flags, origin: (i32, i32), size: (i32, i32)) -> Vec<Sample> {
+fn append(video: &Path, head: &Track, samples: &[Sample]) {
+    let text = Track {
+        samples: samples.to_vec(),
+        ..head.clone()
+    }
+    .to_text();
+    let lines = text.split_once('\n').map_or("", |t| t.1);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .append(true)
+        .open(sidecar(video))
+    {
+        let _ = f.write_all(lines.as_bytes());
+    }
+}
+
+fn run(flags: &Flags, origin: (i32, i32), video: &Path, head: &Track) -> Vec<Sample> {
+    let size = (head.w as i32, head.h as i32);
     let shapes = [IDC_ARROW, IDC_HAND, IDC_IBEAM].map(|id| unsafe { LoadCursorW(None, id) }.ok());
     let begin = Instant::now();
     let (mut held, mut since, mut next) = (Duration::ZERO, None::<Instant>, begin);
     let mut out = Vec::new();
+    let (mut saved, mut flushed) = (0, begin);
+    // Forgets the presses from before the start.
+    sample(origin, size, &shapes);
     while !flags.stop.load(Ordering::Relaxed) {
         if flags.paused.load(Ordering::Relaxed) {
             since.get_or_insert_with(Instant::now);
@@ -84,15 +115,26 @@ fn run(flags: &Flags, origin: (i32, i32), size: (i32, i32)) -> Vec<Sample> {
         }
         if let Some(from) = since.take() {
             held += from.elapsed();
+            sample(origin, size, &shapes);
         }
-        if let Some((x, y, buttons, shape)) = sample(origin, size, &shapes) {
-            out.push(Sample {
+        if let Some((x, y, buttons, tapped, shape)) = sample(origin, size, &shapes) {
+            let mut s = Sample {
                 t_ms: begin.elapsed().saturating_sub(held).as_millis() as u32,
                 x,
                 y,
-                buttons,
+                buttons: buttons | tapped,
                 shape,
-            });
+            };
+            if tapped != 0 {
+                out.push(s);
+                s.t_ms += 1;
+                s.buttons = buttons;
+            }
+            out.push(s);
+        }
+        if flushed.elapsed() >= FLUSH {
+            append(video, head, &out[saved..]);
+            (saved, flushed) = (out.len(), Instant::now());
         }
         next += STEP;
         sleep(next.saturating_duration_since(Instant::now()));
@@ -101,13 +143,28 @@ fn run(flags: &Flags, origin: (i32, i32), size: (i32, i32)) -> Vec<Sample> {
 }
 
 impl CursorLog {
-    /// `origin`: the desktop point of the recorded area's corner.
-    pub(crate) fn start(origin: (i32, i32), size: (i32, i32)) -> Self {
+    /// Begins `<video>.cursor` for an area of `w`×`h` with its corner at `origin` on the desktop.
+    pub(crate) fn start(video: &Path, origin: (i32, i32), w: u32, h: u32) -> Self {
+        let centre = POINT {
+            x: origin.0 + w as i32 / 2,
+            y: origin.1 + h as i32 / 2,
+        };
+        let head = Track {
+            w,
+            h,
+            scale: crate::toast::under_point(centre).1,
+            samples: Vec::new(),
+        };
+        let _ = head.save(video);
         let flags = Arc::new(Flags::default());
-        let shared = flags.clone();
+        let (shared, path, first) = (flags.clone(), video.to_path_buf(), head.clone());
         Self {
             flags,
-            thread: Some(std::thread::spawn(move || run(&shared, origin, size))),
+            thread: Some(std::thread::spawn(move || {
+                run(&shared, origin, &path, &first)
+            })),
+            video: video.to_path_buf(),
+            head,
         }
     }
 
@@ -115,25 +172,28 @@ impl CursorLog {
         self.flags.paused.store(on, Ordering::Relaxed);
     }
 
-    /// Stops and writes `<video>.cursor` for an area of `w`×`h`.
-    pub(crate) fn finish(mut self, video: &Path, w: u32, h: u32) -> Result<(), String> {
+    fn end(&mut self) -> Option<Vec<Sample>> {
         self.flags.stop.store(true, Ordering::Relaxed);
-        let samples = self
-            .thread
-            .take()
-            .and_then(|t| t.join().ok())
-            .unwrap_or_default();
+        self.thread.take().map(|t| t.join().unwrap_or_default())
+    }
+
+    /// Stops and writes the whole log.
+    pub(crate) fn finish(mut self) -> Result<(), String> {
+        let samples = self.end().unwrap_or_default();
         if samples.is_empty() {
+            let _ = std::fs::remove_file(sidecar(&self.video));
             return Err("no cursor samples".into());
         }
-        Track { w, h, samples }
-            .save(video)
-            .map_err(|e| e.to_string())
+        self.head.samples = samples;
+        self.head.save(&self.video).map_err(|e| e.to_string())
     }
 }
 
+/// Dropped without `finish`: the recording was given up, so is its log.
 impl Drop for CursorLog {
     fn drop(&mut self) {
-        self.flags.stop.store(true, Ordering::Relaxed);
+        if self.end().is_some() {
+            let _ = std::fs::remove_file(sidecar(&self.video));
+        }
     }
 }

@@ -513,6 +513,10 @@ impl History {
         })
     }
 
+    fn can_cut(e: &Entry) -> bool {
+        cfg!(windows) && is_mp4(&e.path) && Path::new(&e.path).exists()
+    }
+
     /// Play mark, length and studio tag over the picture of a recording.
     fn video_marks(&mut self, ui: &egui::Ui, shot: Rect, e: &Entry) {
         if !Self::is_recording(e) {
@@ -635,10 +639,15 @@ impl History {
         }
         let half = (w - 8.0) / 2.0;
         if Self::is_recording(e) {
-            if self.studio.get(&e.path) == Some(&true)
-                && ui::tone(ui, t("Открыть в Обрезать"), Some(w), 38.0).clicked()
-            {
-                *act = Some(Act::Cut(index));
+            if Self::can_cut(e) {
+                let label = if self.studio.get(&e.path) == Some(&true) {
+                    t("Открыть студию")
+                } else {
+                    t("Обрезать")
+                };
+                if ui::tone(ui, label, Some(w), 38.0).clicked() {
+                    *act = Some(Act::Cut(index));
+                }
             }
             if ui::tone(ui, t("В папке"), Some(w), 38.0).clicked() {
                 *act = Some(Act::Reveal(index));
@@ -714,7 +723,7 @@ impl History {
         let rows = if e.path.is_empty() {
             1.0
         } else if Self::is_recording(&e) {
-            if self.is_studio(&e) { 3.0 } else { 2.0 }
+            if Self::can_cut(&e) { 3.0 } else { 2.0 }
         } else {
             3.0
         };

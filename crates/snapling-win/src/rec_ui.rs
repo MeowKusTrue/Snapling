@@ -7,12 +7,13 @@ use snapling_core::i18n::t;
 use snapling_core::selection::Rect;
 use snapling_scene::{PILL_SIZE, draw_pill, draw_rec_frame, pill_button};
 use std::cell::Cell;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::Instant;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, HWND_TOPMOST, KillTimer, MA_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SetTimer, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
-    WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_TIMER,
+    DefWindowProcW, GetWindowRect, HWND_TOPMOST, IsWindowVisible, KillTimer, MA_NOACTIVATE,
+    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetTimer, SetWindowDisplayAffinity, SetWindowPos,
+    ShowWindow, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_TIMER,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 use windows::core::{PCWSTR, w};
@@ -26,6 +27,8 @@ pub enum Ask {
 
 /// Frame thickness outside the area, so it never lands in a frame.
 const EDGE: i32 = 4;
+/// The pill, for threads other than the one that owns it.
+static PILL_WINDOW: AtomicIsize = AtomicIsize::new(0);
 
 thread_local! {
     static FRAME: Cell<HWND> = Cell::new(HWND::default());
@@ -48,7 +51,17 @@ fn window(class: PCWSTR, extra: WINDOW_EX_STYLE) -> Result<HWND, String> {
 pub fn init() -> Result<(), String> {
     FRAME.set(window(w!("SnaplingRecordFrame"), WS_EX_TRANSPARENT)?);
     PILL.set(window(w!("SnaplingRecordPill"), WINDOW_EX_STYLE(0))?);
+    PILL_WINDOW.store(PILL.get().0 as isize, Ordering::Relaxed);
     Ok(())
+}
+
+pub(crate) fn over_pill(p: POINT) -> bool {
+    let pill = HWND(PILL_WINDOW.load(Ordering::Relaxed) as *mut _);
+    let mut r = RECT::default();
+    !pill.is_invalid()
+        && unsafe { IsWindowVisible(pill).as_bool() && GetWindowRect(pill, &mut r).is_ok() }
+        && (r.left..r.right).contains(&p.x)
+        && (r.top..r.bottom).contains(&p.y)
 }
 
 fn label() -> (String, Option<String>) {

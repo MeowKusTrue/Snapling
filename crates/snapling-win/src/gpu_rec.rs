@@ -683,8 +683,12 @@ pub(crate) fn record(
         std::thread::sleep(Duration::from_millis(5));
     }
     mix.skip();
-    let log = (rec.studio && matches!(dest, Dest::File(_)))
-        .then(|| CursorLog::start((area.left, area.top), (w as i32, h as i32)));
+    let log = match dest {
+        Dest::File(video) if rec.studio => {
+            Some(CursorLog::start(video, (area.left, area.top), w, h))
+        }
+        _ => None,
+    };
 
     let lag = Duration::from_millis(150);
     let step_ns = 1_000_000_000 / u64::from(fps);
@@ -828,8 +832,7 @@ pub(crate) fn record(
         next = n + 1;
     }
     let studio_note = log.and_then(|l| {
-        let Dest::File(video) = dest else { return None };
-        l.finish(video, w, h)
+        l.finish()
             .err()
             .map(|e| format!("{}: {e}", t("Курсор не записан")))
     });

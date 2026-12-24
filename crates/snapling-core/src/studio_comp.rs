@@ -25,6 +25,8 @@ pub struct Comp {
     /// Frame pixels per area pixel.
     k: (f32, f32),
     look: Look,
+    /// Screen scale of the recording; multiplies the cursor and ripples.
+    scale: f32,
     bgr: bool,
     /// The window of the picture in the output: x, y, width, height.
     inner: (f32, f32, f32, f32),
@@ -107,7 +109,14 @@ fn shapes() -> Option<[Path; 3]> {
 impl Comp {
     /// For frames of `w`×`h` that show an `area` (pixels of the screen); `None` when the size is
     /// not drawable.
-    pub fn new(w: u32, h: u32, area: (f32, f32), look: &Look, bgr: bool) -> Option<Self> {
+    pub fn new(
+        w: u32,
+        h: u32,
+        area: (f32, f32),
+        scale: f32,
+        look: &Look,
+        bgr: bool,
+    ) -> Option<Self> {
         let (fw, fh) = (w as f32, h as f32);
         let col = |c: [u8; 3], a: u8| {
             let [r, g, b] = if bgr { [c[2], c[1], c[0]] } else { c };
@@ -186,6 +195,7 @@ impl Comp {
             h,
             k: (fw / area.0.max(1.0), fh / area.1.max(1.0)),
             look: *look,
+            scale,
             bgr,
             inner: (ix, iy, iw, ih),
             radius,
@@ -337,7 +347,7 @@ impl Comp {
             return;
         };
         let mask = self.mask.as_ref();
-        let unit = sx * kx;
+        let unit = sx * kx * self.scale;
         let first = clicks.partition_point(|c| f64::from(c.t) < t - RIPPLE);
         for c in &clicks[first..] {
             if f64::from(c.t) > t {
@@ -429,7 +439,7 @@ mod tests {
             pad: 10.0,
             ..Look::default()
         };
-        let mut c = Comp::new(W, H, AREA, &look, false).unwrap();
+        let mut c = Comp::new(W, H, AREA, 1.0, &look, false).unwrap();
         let out = c.draw(&solid([255, 0, 0, 255]), FULL, 0.0, None, &[]);
         assert_eq!(px(out, 80, 45), [255, 0, 0, 255]);
         let corner = px(out, 0, 0);
@@ -443,7 +453,7 @@ mod tests {
             pad: 10.0,
             ..Look::default()
         };
-        let mut c = Comp::new(W, H, AREA, &look, true).unwrap();
+        let mut c = Comp::new(W, H, AREA, 1.0, &look, true).unwrap();
         let out = c.draw(&solid([0, 0, 255, 255]), FULL, 0.0, None, &[]);
         assert_eq!(px(out, 80, 45), [0, 0, 255, 255]);
         let corner = px(out, 0, 0);
@@ -456,7 +466,7 @@ mod tests {
             bg: Bg::None,
             ..Look::default()
         };
-        let mut c = Comp::new(W, H, AREA, &look, false).unwrap();
+        let mut c = Comp::new(W, H, AREA, 1.0, &look, false).unwrap();
         let mut f = solid([10, 20, 30, 255]);
         f[0..4].copy_from_slice(&[200, 100, 50, 255]);
         let out = c.draw(&f, FULL, 0.0, None, &[]);
@@ -470,7 +480,7 @@ mod tests {
             bg: Bg::None,
             ..Look::default()
         };
-        let mut c = Comp::new(W, H, AREA, &look, false).unwrap();
+        let mut c = Comp::new(W, H, AREA, 1.0, &look, false).unwrap();
         let mut f = solid([0, 0, 255, 255]);
         for y in 0..H {
             for x in 0..W / 2 {
@@ -495,7 +505,7 @@ mod tests {
             cursor: 3.0,
             ..Look::default()
         };
-        let mut c = Comp::new(W, H, AREA, &look, false).unwrap();
+        let mut c = Comp::new(W, H, AREA, 1.0, &look, false).unwrap();
         let f = solid([0, 0, 255, 255]);
         let at = Pointer {
             x: 40.0,

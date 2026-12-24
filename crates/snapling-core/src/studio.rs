@@ -50,11 +50,24 @@ pub struct Click {
 }
 
 /// What `<video>.cursor` holds: the recorded area and the cursor samples in time order.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Track {
     pub w: u32,
     pub h: u32,
+    /// Screen scale of the recorded monitor, 1.0 = 96 DPI.
+    pub scale: f32,
     pub samples: Vec<Sample>,
+}
+
+impl Default for Track {
+    fn default() -> Self {
+        Self {
+            w: 0,
+            h: 0,
+            scale: 1.0,
+            samples: Vec::new(),
+        }
+    }
 }
 
 const HEAD: &str = "snapling-cursor 1";
@@ -88,7 +101,8 @@ pub fn marks_parse(text: &str) -> Vec<u32> {
 impl Track {
     pub fn to_text(&self) -> String {
         use std::fmt::Write;
-        let mut out = format!("{HEAD} {} {}\n", self.w, self.h);
+        let percent = (self.scale * 100.0).round() as u32;
+        let mut out = format!("{HEAD} {} {} {percent}\n", self.w, self.h);
         for s in &self.samples {
             let _ = writeln!(
                 out,
@@ -112,6 +126,8 @@ impl Track {
         if w == 0 || h == 0 {
             return None;
         }
+        let percent = it.next().and_then(Result::ok).unwrap_or(100);
+        let scale = (percent as f32 / 100.0).clamp(0.5, 4.0);
         let mut samples: Vec<Sample> = Vec::new();
         for line in lines {
             let mut f = line.split_whitespace();
@@ -136,7 +152,12 @@ impl Track {
                 shape: Shape::from_code(s),
             });
         }
-        Some(Self { w, h, samples })
+        Some(Self {
+            w,
+            h,
+            scale,
+            samples,
+        })
     }
 
     /// The log beside `video`, when there is one with samples.
@@ -183,6 +204,7 @@ impl Track {
             p: if smooth { smoothed(&t, &raw) } else { raw },
             shape: self.samples.iter().map(|s| s.shape).collect(),
             t,
+            lead: if smooth { 2.0 / OMEGA } else { 0.0 },
         }
     }
 }
@@ -216,6 +238,8 @@ pub struct Motion {
     t: Vec<f32>,
     p: Vec<(f32, f32)>,
     shape: Vec<Shape>,
+    /// How far the spring trails; positions are read that much ahead.
+    lead: f32,
 }
 
 impl Motion {
@@ -228,6 +252,7 @@ impl Motion {
         let Some(&last) = self.p.last() else {
             return (0.0, 0.0);
         };
+        let t = t + self.lead;
         let i = self.index(t);
         let Some(&next) = self.p.get(i + 1) else {
             return last;
@@ -258,6 +283,7 @@ const LEAD: f64 = 0.3;
 const TAIL: f64 = 1.5;
 const MIN: f64 = 0.5;
 const ADDED: f64 = 3.0;
+const STOP: f64 = 0.5;
 
 /// Sorted, inside `0..duration`, no empty or overlapping pieces.
 pub fn merge(mut v: Vec<Seg>, duration: f64) -> Vec<Seg> {
@@ -281,6 +307,8 @@ pub fn merge(mut v: Vec<Seg>, duration: f64) -> Vec<Seg> {
 pub fn from_clicks(clicks: &[Click], duration: f64) -> Vec<Seg> {
     let v = clicks
         .iter()
+        // The last half second is the click on Stop.
+        .filter(|c| f64::from(c.t) < duration - STOP)
         .map(|c| Seg {
             start: f64::from(c.t) - LEAD,
             end: f64::from(c.t) + TAIL,
@@ -313,10 +341,6 @@ pub fn set_edge(segs: &mut [Seg], i: usize, start_edge: bool, to: f64, duration:
     }
 }
 
-pub fn contains(segs: &[Seg], t: f64) -> bool {
-    segs.iter().any(|s| t >= s.start && t < s.end)
-}
-
 const PLAN_FPS: f64 = 60.0;
 
 /// The view of every moment of a recording, from the camera of live auto-zoom run over `segs`.
@@ -331,9 +355,13 @@ impl Plan {
         if !segs.is_empty() {
             let mut cam = Camera::new(area, level);
             let mut was = false;
+            let mut next = 0;
             for i in 0..=(duration * PLAN_FPS).ceil() as u32 {
                 let t = f64::from(i) / PLAN_FPS;
-                let on = contains(segs, t);
+                while segs.get(next).is_some_and(|s| t >= s.end) {
+                    next += 1;
+                }
+                let on = segs.get(next).is_some_and(|s| t >= s.start);
                 let at = (if on && !was { t + LEAD } else { t }) as f32;
                 views.push(cam.drive(t as f32, motion.at(at), on));
                 was = on;
@@ -414,6 +442,65 @@ impl Default for Look {
     }
 }
 
+impl Look {
+    /// The numbers and flags, for keeping between launches.
+    pub fn to_vec(self) -> Vec<f32> {
+        let (kind, value) = match self.bg {
+            Bg::None => (0.0, 0),
+            Bg::Gradient(i) => (1.0, i as u32),
+            Bg::Solid([r, g, b]) => (2.0, u32::from_be_bytes([0, r, g, b])),
+        };
+        let flag = |b: bool| f32::from(u8::from(b));
+        vec![
+            kind,
+            value as f32,
+            self.pad,
+            self.radius,
+            flag(self.shadow),
+            self.cursor,
+            flag(self.smooth),
+            flag(self.ripple),
+            flag(self.zoom),
+            self.level,
+        ]
+    }
+
+    pub fn from_vec(v: &[f32]) -> Option<Self> {
+        let &[
+            kind,
+            value,
+            pad,
+            radius,
+            shadow,
+            cursor,
+            smooth,
+            ripple,
+            zoom,
+            level,
+        ] = v
+        else {
+            return None;
+        };
+        let value = value as u32;
+        let [_, r, g, b] = value.to_be_bytes();
+        Some(Self {
+            bg: match kind as u32 {
+                0 => Bg::None,
+                1 => Bg::Gradient((value as usize).min(GRADIENTS.len() - 1)),
+                _ => Bg::Solid([r, g, b]),
+            },
+            pad: pad.clamp(0.0, 20.0),
+            radius: radius.clamp(0.0, 48.0),
+            shadow: shadow != 0.0,
+            cursor: cursor.clamp(1.0, 3.0),
+            smooth: smooth != 0.0,
+            ripple: ripple != 0.0,
+            zoom: zoom != 0.0,
+            level: level.clamp(1.25, 4.0),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -432,6 +519,7 @@ mod tests {
         Track {
             w: 1920,
             h: 1080,
+            scale: 1.5,
             samples: vec![
                 s(0, 10, 20, 0, Shape::Arrow),
                 s(16, 12, 22, 1, Shape::Hand),
@@ -456,6 +544,38 @@ mod tests {
             .unwrap();
         assert_eq!(t.samples.len(), 2);
         assert_eq!((t.w, t.h), (100, 50));
+        assert_eq!(t.scale, 1.0);
+        let scale = |head: &str| Track::parse(head).unwrap().scale;
+        assert_eq!(scale("snapling-cursor 1 10 10 150\n"), 1.5);
+        assert_eq!(scale("snapling-cursor 1 10 10 9000\n"), 4.0);
+    }
+
+    #[test]
+    fn look_round_trips() {
+        for bg in [Bg::None, Bg::Gradient(3), Bg::Solid([255, 1, 254])] {
+            let look = Look {
+                bg,
+                pad: 7.3,
+                shadow: false,
+                ..Look::default()
+            };
+            assert_eq!(Look::from_vec(&look.to_vec()), Some(look));
+        }
+        assert_eq!(Look::from_vec(&[]), None);
+    }
+
+    #[test]
+    fn smoothed_cursor_keeps_up() {
+        let t = Track {
+            samples: (0..120)
+                .map(|i| s(i * 16, i as i32 * 5, 0, 0, Shape::Arrow))
+                .collect(),
+            ..track()
+        };
+        let (m, raw) = (t.motion(true), t.motion(false));
+        for at in [0.5, 1.0, 1.5] {
+            assert!((m.at(at).0 - raw.at(at).0).abs() < 5.0);
+        }
     }
 
     #[test]
@@ -491,8 +611,17 @@ mod tests {
 
     #[test]
     fn click_clusters_merge_and_clamp() {
-        let v = from_clicks(&[click(1.0), click(2.0), click(10.0), click(19.9)], 20.0);
-        assert!(near(&v, &[(0.7, 3.5), (9.7, 11.5), (19.6, 20.0)]), "{v:?}");
+        let v = from_clicks(
+            &[
+                click(1.0),
+                click(2.0),
+                click(10.0),
+                click(19.4),
+                click(19.9),
+            ],
+            20.0,
+        );
+        assert!(near(&v, &[(0.7, 3.5), (9.7, 11.5), (19.1, 20.0)]), "{v:?}");
         assert_eq!(from_clicks(&[click(0.1)], 20.0)[0].start, 0.0);
         assert!(from_clicks(&[], 20.0).is_empty());
     }
@@ -588,6 +717,7 @@ mod tests {
         let t = Track {
             w: 1920,
             h: 1080,
+            scale: 1.0,
             samples: (0..600)
                 .map(|i| s(i * 16, 960, 540, 0, Shape::Arrow))
                 .collect(),

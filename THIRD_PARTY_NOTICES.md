@@ -50,6 +50,16 @@ Not bundled; downloaded on the user's request from https://huggingface.co/monkt/
 (ONNX exports of PP-OCRv3 mobile detection and PP-OCRv5 East Slavic recognition).
 © PaddlePaddle Authors, licensed under Apache-2.0: https://www.apache.org/licenses/LICENSE-2.0
 
+## Speech recognition models
+
+Not bundled; downloaded on the user's request. The word list of GigaAM is in `assets/speech`.
+
+- GigaAM v3 (e2e CTC), https://huggingface.co/istupakov/gigaam-v3-onnx (ONNX export by istupakov
+  of https://github.com/salute-developers/GigaAM). MIT License.
+- Parakeet TDT 0.6b v3, https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx (ONNX export
+  quantized to int8 by istupakov, from https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3).
+  © NVIDIA Corporation, licensed under CC BY 4.0: https://creativecommons.org/licenses/by/4.0/
+
 ## ONNX Runtime
 
 Statically linked through the `ort` crate. © Microsoft Corporation, MIT License.

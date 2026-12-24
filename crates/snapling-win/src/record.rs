@@ -334,6 +334,22 @@ impl Mp4 {
         Ok(())
     }
 
+    /// Sound that belongs at `at` (100 ns): silence up to there in blocks of a second, and what
+    /// overlaps the sound already written is dropped.
+    pub(crate) fn sound_at(&mut self, samples: &[f32], at: i64) -> windows::core::Result<()> {
+        if self.sound.is_none() {
+            return Ok(());
+        }
+        let channels = audio::CHANNELS as usize;
+        let want = (at.max(0) as f64 * f64::from(audio::RATE) / 1e7) as u64;
+        while self.heard < want {
+            let n = (want - self.heard).min(u64::from(audio::RATE)) as usize;
+            self.push_sound(&vec![0.0; n * channels])?;
+        }
+        let skip = (self.heard - want) as usize * channels;
+        self.push_sound(samples.get(skip..).unwrap_or_default())
+    }
+
     /// Mix, speakers and microphone of the same stretch, on tracks 1 to 3.
     fn push_split(&mut self, mix: (Vec<f32>, Vec<f32>, Vec<f32>)) -> windows::core::Result<()> {
         let (Some(a), Some((b, c))) = (self.sound, self.split) else {
@@ -872,20 +888,23 @@ mod live {
         }
     }
 
-    /// `cargo test --release -p snapling-win studio_live -- --ignored --nocapture`: 3 s with
-    /// `studio` and the cursor; checks the `.cursor` log and renders it again.
+    /// `[SNAP_FORMAT=tall] [SNAP_CAM=1] cargo test --release -p snapling-win studio_live --
+    /// --ignored --nocapture`: 3 s with `studio` and the cursor, with `SNAP_CAM` the camera too;
+    /// checks the `.cursor` log and renders it again.
     #[test]
     #[ignore]
     fn studio_live() {
         use snapling_core::config::{Record, RecordFormat};
-        use snapling_core::studio::{self, Look, Track};
+        use snapling_core::studio::{self, Track};
         let path = std::env::temp_dir().join("snapling-studio-live.mp4");
         let out = std::env::temp_dir().join("snapling-studio-live-out.mp4");
         let side = studio::sidecar(&path);
-        let _rm = crate::Rm(vec![path.clone(), side.clone(), out.clone()]);
+        let cam = path.with_extension("webcam.mp4");
+        let _rm = crate::Rm(vec![path.clone(), side.clone(), out.clone(), cam.clone()]);
         let rec = Record {
             format: RecordFormat::Mp4,
             studio: true,
+            webcam: std::env::var_os("SNAP_CAM").is_some(),
             cursor: true,
             mic: false,
             ..Record::default()
@@ -908,12 +927,18 @@ mod live {
             done.sound_errors
         );
         let seconds = crate::export::duration(&path).unwrap();
-        let look = Look::default();
+        if cam.exists() {
+            let long = crate::export::duration(&cam).unwrap();
+            println!("camera {long:.2} s of {seconds:.2} s");
+        }
+        let look = crate::studio_render::live_look();
         let segs = studio::from_clicks(&track.clicks(), seconds);
         let (made, bytes) = crate::studio_render::render(
             &crate::studio_render::Job {
                 src: &path,
                 join: None,
+                cam: cam.exists().then_some(cam.as_path()),
+                words: &[],
                 track: &track,
                 look: &look,
                 segs: &segs,

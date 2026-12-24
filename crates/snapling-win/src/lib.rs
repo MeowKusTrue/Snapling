@@ -66,6 +66,7 @@ pub use monitors::{Monitor, foreground_monitor, monitor_area, monitor_list};
 pub mod ocr;
 pub mod overlay;
 pub mod pin;
+pub mod play;
 pub mod rec_ui;
 pub mod record;
 pub mod replay;
@@ -652,6 +653,14 @@ pub fn pick_wav() -> Option<String> {
 /// Native picker of one MP4 file; `None` when cancelled.
 pub fn pick_mp4() -> Option<String> {
     open_dialog(Some((w!("MP4"), w!("*.mp4"))))
+}
+
+/// Native picker of a picture; `None` when cancelled.
+pub fn pick_image() -> Option<String> {
+    open_dialog(Some((
+        w!("PNG, JPG, WebP"),
+        w!("*.png;*.jpg;*.jpeg;*.webp"),
+    )))
 }
 
 /// Native picker of a settings file; `None` when cancelled.

@@ -2,15 +2,22 @@
 //! Decoding, sound, cuts, speed and joining are those of `export::cut`; every frame passes
 //! through the compositor of `snapling_core::studio_comp`.
 
-use crate::export::cut_fx;
-use snapling_core::studio::{Look, Plan, Seg, Track};
-use snapling_core::studio_comp::{Comp, Pointer};
+use crate::export::{Fx, Paint, Shot, cut_fx};
+use snapling_core::look::{Layout, Look, Word};
+use snapling_core::ocr::resize;
+use snapling_core::studio::{Plan, Seg, Track};
+use snapling_core::studio_comp::{CamFrame, Comp, Moment};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub struct Job<'a> {
     pub src: &'a Path,
     /// Added after the recording as it is, shrunk to fit.
     pub join: Option<&'a Path>,
+    /// The `.webcam.mp4` beside the recording.
+    pub cam: Option<&'a Path>,
+    /// Subtitles.
+    pub words: &'a [Word],
     pub track: &'a Track,
     pub look: &'a Look,
     pub segs: &'a [Seg],
@@ -32,34 +39,45 @@ pub fn render(
     let motion = track.motion(look.smooth);
     let segs = if look.zoom { job.segs } else { &[] };
     let plan = Plan::new(area, &motion, segs, look.level, job.duration);
-    let clicks = if look.ripple {
-        track.clicks()
-    } else {
-        Vec::new()
+    let clicks = track.clicks();
+    let spent = AtomicU64::new(0);
+    let (motion, plan, clicks, total) = (&motion, &plan, &clicks[..], &spent);
+    let (words, scale) = (job.words, track.scale);
+    let paint = || {
+        let mut comp: Option<Comp> = None;
+        Box::new(move |s: &Shot, to: (u32, u32), out: &mut Vec<u8>| {
+            let began = std::time::Instant::now();
+            let src = (s.w, s.h);
+            if !comp.as_ref().is_some_and(|c| c.fits(src, to)) {
+                comp = Comp::new(src, to, area, scale, look, true);
+            }
+            let Some(c) = comp.as_mut() else {
+                *out = resize(&s.bgra, s.w, s.h, to.0, to.1);
+                return;
+            };
+            let t = s.src_at.unwrap_or_default();
+            let moment = Moment {
+                t,
+                view: plan.at(t),
+                motion,
+                clicks,
+                words,
+                cam: s.cam.as_ref().map(|p| CamFrame {
+                    px: &p.px,
+                    w: p.w,
+                    h: p.h,
+                }),
+            };
+            c.draw_into(&s.bgra, &moment, out);
+            total.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }) as Paint
     };
-    let mut comp: Option<Comp> = None;
-    let spent = std::cell::Cell::new(std::time::Duration::ZERO);
-    let mut fx = |bgra: &[u8], w: u32, h: u32, at: f64, out: &mut Vec<u8>| {
-        if !comp.as_ref().is_some_and(|c| c.fits(w, h)) {
-            comp = Comp::new(w, h, area, track.scale, look, true);
-        }
-        let began = std::time::Instant::now();
-        let Some(c) = comp.as_mut() else {
-            out.clear();
-            out.extend_from_slice(bgra);
-            return;
-        };
-        let (x, y) = motion.at(at as f32);
-        let shape = motion.shape(at as f32);
-        c.draw_into(
-            bgra,
-            plan.at(at),
-            at,
-            Some(Pointer { x, y, shape }),
-            &clicks,
-            out,
-        );
-        spent.set(spent.get() + began.elapsed());
+    let fx = Fx {
+        look,
+        cam: job
+            .cam
+            .filter(|_| look.cam.on || look.layout == Layout::CamTop),
+        paint: &paint,
     };
     let res = cut_fx(
         job.src,
@@ -67,13 +85,26 @@ pub fn render(
         job.ranges,
         job.speed,
         job.join,
-        Some(&mut fx),
+        Some(&fx),
         progress,
     );
     if std::env::var_os("SNAP_STUDIO_PROF").is_some() {
-        eprintln!("studio composite total: {} ms", spent.get().as_millis());
+        let ms = spent.load(Ordering::Relaxed) / 1000;
+        eprintln!("studio composite total, all threads: {ms} ms");
     }
     res
+}
+
+/// The look of the live tests: `SNAP_FORMAT=tall` makes it 9:16.
+#[cfg(test)]
+pub(crate) fn live_look() -> Look {
+    use snapling_core::look::{Bg, Format};
+    let tall = std::env::var("SNAP_FORMAT").is_ok_and(|f| f == "tall");
+    Look {
+        bg: Bg::Relief,
+        format: if tall { Format::Tall } else { Format::Wide },
+        ..Look::default()
+    }
 }
 
 #[cfg(test)]
@@ -105,9 +136,9 @@ mod live {
         }
     }
 
-    /// `SNAP_EXPORT_IN=<mp4> cargo test --release -p snapling-win studio_render_live --
-    /// --ignored --nocapture`: the whole video with a synthetic cursor track into the temp
-    /// folder.
+    /// `SNAP_EXPORT_IN=<mp4> [SNAP_FORMAT=tall] cargo test --release -p snapling-win
+    /// studio_render_live -- --ignored --nocapture`: the whole video with a synthetic cursor
+    /// track, and its `.webcam.mp4` when there is one, into the temp folder.
     #[test]
     #[ignore]
     fn studio_render_live() {
@@ -117,13 +148,21 @@ mod live {
         let (w, h, _) = crate::export::frame_at(src, 0.0, 8192).unwrap();
         let track = synthetic(w, h, seconds);
         let segs = studio::from_clicks(&track.clicks(), seconds);
-        let look = Look::default();
+        let look = live_look();
+        let cam = src.with_extension("webcam.mp4");
+        let words = [Word {
+            start: 0.5,
+            end: 1.5,
+            text: "Snapling".into(),
+        }];
         let dst = std::env::temp_dir().join("snapling-studio.mp4");
         let t0 = Instant::now();
         let (_, bytes) = render(
             &Job {
                 src,
                 join: None,
+                cam: cam.exists().then_some(cam.as_path()),
+                words: &words,
                 track: &track,
                 look: &look,
                 segs: &segs,

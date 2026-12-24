@@ -1,5 +1,6 @@
 pub mod annotate;
 pub mod beautify;
+pub mod captions;
 pub mod color;
 pub mod config;
 pub mod cut;
@@ -11,6 +12,7 @@ pub mod history;
 pub mod hotkey;
 pub mod i18n;
 pub mod keys;
+pub mod look;
 pub mod ocr;
 pub mod pin;
 pub mod preset;
@@ -23,7 +25,10 @@ pub mod sound;
 pub mod spelling;
 pub mod storage;
 pub mod studio;
+mod studio_bg;
+mod studio_click;
 pub mod studio_comp;
+mod studio_cursor;
 pub mod zoom;
 
 pub const APP_NAME: &str = "Snapling";

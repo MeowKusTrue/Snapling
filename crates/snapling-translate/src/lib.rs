@@ -3,6 +3,7 @@
 
 mod models;
 pub mod paddle;
+pub mod speech;
 pub mod upload;
 
 pub use models::{DIRECTIONS, Direction};
@@ -725,19 +726,25 @@ fn fetch_file_with(
     let file = dest
         .file_name()
         .map_or_else(String::new, |f| f.to_string_lossy().to_string());
-    let part = dest.with_extension(format!("{}.part", std::process::id()));
+    // A cancelled download may still be closing its file when the next one starts.
+    static TRY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = TRY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let part = dest.with_extension(format!("{}-{n}.part", std::process::id()));
     let fetch = || -> Result<(), String> {
         let resp = through(proxies, system_proxy, |via| {
             agent_for(via, None)
                 .get(url)
                 .config()
-                .timeout_recv_body(Some(std::time::Duration::from_secs(30 * 60)))
+                .timeout_per_read(Some(std::time::Duration::from_secs(30)))
                 .build()
                 .call()
         })?
         .map_err(|e| format!("{file}: {e}"))?;
         progress.begin(resp.body().content_length().unwrap_or(0));
         let mut body = resp.into_body().into_reader();
+        if progress.cancelled() {
+            return Err(t("Загрузка отменена").into());
+        }
         let mut out = std::fs::File::create(&part).map_err(err)?;
         let mut hash = Sha256::new();
         let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<Vec<u8>>>(4);

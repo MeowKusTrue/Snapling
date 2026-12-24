@@ -1,334 +1,350 @@
-//! «Студио» in the cut window: the look of a studio recording, zoom pieces on the timeline and the
-//! picture they make for the preview.
+//! «Студия» in the cut window: the look, zoom pieces and words of a studio recording, the picture
+//! they make for the preview, and what is kept beside the video between launches.
 use crate::ui;
-use eframe::egui::{self, Color32, Sense, Stroke, StrokeKind, vec2};
-use snapling_core::i18n::t;
-use snapling_core::studio::{self, Bg, Click, GRADIENTS, Look, Motion, Plan, Seg, Track};
-use snapling_core::studio_comp::{Comp, Pointer};
-use std::path::Path;
-use std::sync::Arc;
+use eframe::egui::{self, Id};
+use serde_json::{Value, json};
+use snapling_core::captions;
+use snapling_core::cut::Edit;
+use snapling_core::look::{Layout, Look, Word};
+use snapling_core::studio::{self, Click, Motion, Plan, Seg, Track};
+use snapling_core::studio_comp::{CamFrame, Comp, Moment};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
-const LOOK_KEY: &str = "studio-look";
+const LOOK_KEY: &str = "studio-look-2";
+
+/// Everything undo goes over and `<video>.studio.json` keeps, the look aside: that one is shared
+/// by all videos.
+#[derive(Clone, PartialEq)]
+pub struct Work {
+    pub edit: Edit,
+    pub join: Option<PathBuf>,
+    pub segs: Vec<Seg>,
+    pub words: Vec<Word>,
+    pub look: Look,
+}
+
+pub use snapling_core::studio::work_path;
+
+impl Work {
+    /// `size`: bytes of the video.
+    fn to_json(&self, size: u64) -> String {
+        let e = &self.edit;
+        let segs: Vec<_> = self.segs.iter().map(|s| (s.start, s.end)).collect();
+        json!({
+            "duration": e.duration,
+            "size": size,
+            "in": e.in_s,
+            "out": e.out_s,
+            "removed": e.removed,
+            "splits": e.splits,
+            "speed": e.speed,
+            "join": self.join,
+            "segs": segs,
+            "words": self.words,
+        })
+        .to_string()
+    }
+
+    /// Whether `v` was written for a video of this length and size.
+    fn ours(v: &Value, duration: f64, size: u64) -> bool {
+        v["size"].as_u64() == Some(size)
+            && v["duration"]
+                .as_f64()
+                .is_some_and(|d| (d - duration).abs() < 0.01)
+    }
+
+    /// Times are brought inside `duration`; `None` when `v` is broken.
+    fn from_json(v: &Value, duration: f64) -> Option<Self> {
+        let time = |v: &Value| v.as_f64().map(|s| s.clamp(0.0, duration));
+        let list = |key: &str| v[key].as_array().cloned().unwrap_or_default();
+        let pairs = |key: &str| -> Vec<(f64, f64)> {
+            list(key)
+                .iter()
+                .filter_map(|p| Some((time(&p[0])?, time(&p[1])?)))
+                .collect()
+        };
+        let mut edit = Edit::new(duration);
+        (edit.in_s, edit.out_s) = (time(&v["in"])?, time(&v["out"])?);
+        edit.removed = pairs("removed");
+        edit.splits = list("splits").iter().filter_map(time).collect();
+        edit.splits.sort_by(f64::total_cmp);
+        edit.speed = v["speed"].as_f64().unwrap_or(1.0).clamp(0.5, 2.0);
+        if edit.keep_ranges().is_empty() {
+            edit = Edit::new(duration);
+        }
+        let segs = pairs("segs")
+            .into_iter()
+            .map(|(start, end)| Seg { start, end })
+            .collect();
+        let mut words: Vec<Word> = serde_json::from_value(v["words"].clone()).ok()?;
+        words.retain(|w| w.start >= 0.0 && w.end >= w.start && w.start < duration);
+        words.sort_by(|a, b| a.start.total_cmp(&b.start));
+        Some(Self {
+            edit,
+            join: v["join"]
+                .as_str()
+                .map(PathBuf::from)
+                .filter(|p| p.is_file()),
+            segs: studio::merge(segs, duration),
+            words,
+            look: Look::default(),
+        })
+    }
+
+    /// The work of another video under the same name is ignored, a broken file is put aside as
+    /// `.bad`.
+    pub fn load(video: &Path, duration: f64) -> Option<Self> {
+        let path = work_path(video);
+        let text = std::fs::read(&path).ok()?;
+        let v = serde_json::from_slice::<Value>(&text).ok();
+        if v.as_ref()
+            .is_some_and(|v| v.is_object() && !Self::ours(v, duration, bytes(video)))
+        {
+            return None;
+        }
+        let work = v.and_then(|v| Self::from_json(&v, duration));
+        if work.is_none() {
+            let mut bad = path.clone().into_os_string();
+            bad.push(".bad");
+            let _ = std::fs::rename(&path, bad);
+        }
+        work
+    }
+
+    /// Whole or not at all.
+    pub fn save(&self, video: &Path) -> std::io::Result<()> {
+        let path = work_path(video);
+        let mut tmp = path.clone().into_os_string();
+        tmp.push(format!(".{}.tmp", std::process::id()));
+        std::fs::write(&tmp, self.to_json(bytes(video)))
+            .and_then(|()| std::fs::rename(&tmp, &path))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp);
+            })
+    }
+}
+
+fn bytes(file: &Path) -> u64 {
+    std::fs::metadata(file).map_or(0, |m| m.len())
+}
 
 pub struct StudioUi {
     pub track: Track,
     pub look: Look,
     pub segs: Vec<Seg>,
-    duration: f64,
-    picked: Option<usize>,
-    edge: Option<(usize, bool)>,
+    pub words: Vec<Word>,
+    pub duration: f64,
+    /// The camera recording beside the video.
+    pub cam: Option<PathBuf>,
     motion: Arc<Motion>,
-    clicks: Arc<[Click]>,
-    plan: Arc<Plan>,
-    /// The look and pieces `motion` and `plan` were built from.
+    pub clicks: Arc<[Click]>,
+    /// The words that stay, made from `heard` and `cut`.
+    said: Arc<[Word]>,
+    heard: Vec<Word>,
+    cut: Vec<(f64, f64)>,
+    /// The look and pieces of the last picture.
     built: (Look, Vec<Seg>),
 }
 
 /// What the preview thread needs to make one picture.
 pub struct Scene {
     motion: Arc<Motion>,
-    plan: Arc<Plan>,
     clicks: Arc<[Click]>,
+    words: Arc<[Word]>,
     look: Look,
+    segs: Vec<Seg>,
+    duration: f64,
     area: (f32, f32),
     scale: f32,
 }
 
-impl Scene {
-    /// `rgba` of `w`×`h` shown at `at` seconds, with the look applied; `cache` keeps the
-    /// compositor while its part of the look and the size stay.
-    pub fn compose(
-        &self,
-        cache: &mut Option<(Look, Comp)>,
-        at: f64,
-        w: u32,
-        h: u32,
-        rgba: &[u8],
-    ) -> Option<Vec<u8>> {
-        let key = Look {
-            smooth: true,
-            zoom: true,
-            level: 2.0,
-            ..self.look
-        };
-        if !cache
-            .as_ref()
-            .is_some_and(|(k, c)| *k == key && c.fits(w, h))
-        {
-            *cache = Comp::new(w, h, self.area, self.scale, &self.look, false).map(|c| (key, c));
-        }
-        let (_, comp) = cache.as_mut()?;
-        let (x, y) = self.motion.at(at as f32);
-        let pointer = Pointer {
-            x,
-            y,
-            shape: self.motion.shape(at as f32),
-        };
-        let view = self.plan.at(at);
-        Some(
-            comp.draw(rgba, view, at, Some(pointer), &self.clicks)
-                .to_vec(),
-        )
-    }
+/// What the preview thread keeps from one picture to the next.
+#[derive(Default)]
+pub struct Held {
+    comp: Option<(Look, Comp)>,
+    /// With the smoothing, zoom level and pieces it was made from.
+    plan: Option<(bool, f32, Vec<Seg>, Plan)>,
 }
 
-fn rgb(c: [u8; 3]) -> Color32 {
-    Color32::from_rgb(c[0], c[1], c[2])
+impl Scene {
+    pub fn wants_cam(&self) -> bool {
+        self.look.cam.on || self.look.layout == Layout::CamTop
+    }
+
+    /// `rgba` of size `src` shown at `at` seconds, with the look applied, as a picture of size
+    /// `out`.
+    pub fn compose(
+        &self,
+        held: &mut Held,
+        at: f64,
+        src: (u32, u32),
+        out: (u32, u32),
+        rgba: &[u8],
+        cam: Option<CamFrame<'_>>,
+    ) -> Option<Vec<u8>> {
+        match &mut held.comp {
+            Some((look, comp)) if comp.fits(src, out) => {
+                if *look != self.look {
+                    comp.set_look(&self.look);
+                    *look = self.look.clone();
+                }
+            }
+            old => {
+                *old = Comp::new(src, out, self.area, self.scale, &self.look, false)
+                    .map(|c| (self.look.clone(), c));
+            }
+        }
+        let (_, comp) = held.comp.as_mut()?;
+        let (smooth, level) = (self.look.smooth, self.look.level);
+        let segs: &[Seg] = if self.look.zoom { &self.segs } else { &[] };
+        if !held
+            .plan
+            .as_ref()
+            .is_some_and(|p| p.0 == smooth && p.1 == level && p.2 == segs)
+        {
+            let plan = Plan::new(self.area, &self.motion, segs, level, self.duration);
+            held.plan = Some((smooth, level, segs.to_vec(), plan));
+        }
+        let plan = &held.plan.as_ref()?.3;
+        let mut px = Vec::new();
+        let moment = Moment {
+            t: at,
+            view: plan.at(at),
+            motion: &self.motion,
+            clicks: &self.clicks,
+            words: &self.words,
+            cam,
+        };
+        comp.draw_into(rgba, &moment, &mut px);
+        Some(px)
+    }
 }
 
 impl StudioUi {
     /// The studio of `video`, when its cursor log is beside it.
-    pub fn load(video: &Path, duration: f64) -> Option<Self> {
+    pub fn load(video: &Path, duration: f64, work: Option<&Work>) -> Option<Self> {
         let track = Track::load(video)?;
-        let look = Look::from_vec(&ui::state_get(LOOK_KEY)).unwrap_or_default();
-        let segs = studio::from_clicks(&track.clicks(), duration);
+        let look = ui::state_get_str(LOOK_KEY)
+            .and_then(|s| Look::from_json(&s))
+            .unwrap_or_default();
+        let segs = work.map_or_else(
+            || studio::from_clicks(&track.clicks(), duration),
+            |w| w.segs.clone(),
+        );
+        let words = work.map_or_else(Vec::new, |w| w.words.clone());
         let motion = Arc::new(track.motion(look.smooth));
-        let plan = Arc::new(Self::plan(&track, &motion, &look, &segs, duration));
+        let cam = studio::cam_path(video);
         Some(Self {
             clicks: track.clicks().into(),
-            built: (look, segs.clone()),
+            built: (look.clone(), segs.clone()),
+            said: Arc::from([]),
+            heard: Vec::new(),
+            cut: Vec::new(),
             track,
             look,
             segs,
+            words,
             duration,
-            picked: None,
-            edge: None,
+            cam: cam.is_file().then_some(cam),
             motion,
-            plan,
         })
     }
 
-    fn plan(track: &Track, motion: &Motion, look: &Look, segs: &[Seg], duration: f64) -> Plan {
-        let area = (track.w as f32, track.h as f32);
-        let on = if look.zoom { segs } else { &[] };
-        Plan::new(area, motion, on, look.level, duration)
-    }
-
-    fn changed(&mut self) {
-        let (old, segs) = &self.built;
-        let smooth = old.smooth != self.look.smooth;
-        let plan = smooth
-            || old.zoom != self.look.zoom
-            || old.level != self.look.level
-            || *segs != self.segs;
-        if smooth {
+    /// Rebuilds what the changed look, words and kept ranges feed; `true` when the picture is old.
+    pub fn sync(&mut self, cut: &[(f64, f64)]) -> bool {
+        let said = self.cut != cut || self.heard != self.words;
+        if said {
+            self.cut = cut.to_vec();
+            self.heard = self.words.clone();
+            self.said = captions::kept(&self.words, cut).into();
+        }
+        let (look, segs) = &self.built;
+        if *look == self.look && *segs == self.segs {
+            return said;
+        }
+        if look.smooth != self.look.smooth {
             self.motion = Arc::new(self.track.motion(self.look.smooth));
         }
-        if plan {
-            self.plan = Arc::new(Self::plan(
-                &self.track,
-                &self.motion,
-                &self.look,
-                &self.segs,
-                self.duration,
-            ));
-        }
-        self.built = (self.look, self.segs.clone());
+        self.built = (self.look.clone(), self.segs.clone());
+        true
     }
 
-    /// Puts back the pieces and look of an earlier step.
-    pub fn restore(&mut self, segs: Vec<Seg>, look: Look) {
-        (self.segs, self.look) = (segs, look);
-        self.picked = None;
-        self.edge = None;
-        self.changed();
+    /// Whether `w` is in a removed part.
+    pub fn gone(&self, w: &Word) -> bool {
+        !self.cut.iter().any(|r| w.start >= r.0 && w.start < r.1)
     }
 
     /// Keeps the look for the next launch.
     pub fn remember(&self) {
-        ui::state_set(LOOK_KEY, &self.look.to_vec());
+        ui::state_set_str(LOOK_KEY, &self.look.to_json());
     }
 
     pub fn scene(&self) -> Scene {
         Scene {
             motion: self.motion.clone(),
-            plan: self.plan.clone(),
-            clicks: if self.look.ripple {
-                self.clicks.clone()
-            } else {
-                Vec::new().into()
-            },
-            look: self.look,
+            clicks: self.clicks.clone(),
+            words: self.said.clone(),
+            look: self.look.clone(),
+            segs: self.segs.clone(),
+            duration: self.duration,
             area: (self.track.w as f32, self.track.h as f32),
             scale: self.track.scale,
         }
     }
+}
 
-    /// The controls; `true` when something changed and the picture must be made again.
-    pub fn panel(&mut self, ui: &mut egui::Ui, pos: f64) -> bool {
-        let mut hit = false;
-        let p = ui::pal(ui.ctx());
-        ui.label(egui::RichText::new(t("Студио")).strong());
-        ui.add_space(6.0);
-        ui.label(egui::RichText::new(t("Фон")).color(p.muted));
-        ui.horizontal_wrapped(|ui| {
-            let l = &mut self.look;
-            if ui.selectable_label(l.bg == Bg::None, t("Нет")).clicked() {
-                l.bg = Bg::None;
-                hit = true;
-            }
-            for (i, (a, b)) in GRADIENTS.iter().enumerate() {
-                let (rect, r) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
-                let mid = |k: usize| ((u16::from(a[k]) + u16::from(b[k])) / 2) as u8;
-                let m = Color32::from_rgb(mid(0), mid(1), mid(2));
-                let mut mesh = egui::Mesh::default();
-                mesh.colored_vertex(rect.left_top(), rgb(*a));
-                mesh.colored_vertex(rect.right_top(), m);
-                mesh.colored_vertex(rect.left_bottom(), m);
-                mesh.colored_vertex(rect.right_bottom(), rgb(*b));
-                mesh.add_triangle(0, 1, 2);
-                mesh.add_triangle(1, 3, 2);
-                ui.painter().add(egui::Shape::mesh(mesh));
-                if l.bg == Bg::Gradient(i) {
-                    let ring = Stroke::new(2.0, ui::ACCENT);
-                    ui.painter()
-                        .rect_stroke(rect.expand(2.0), 4.0, ring, StrokeKind::Outside);
-                }
-                if r.clicked() {
-                    l.bg = Bg::Gradient(i);
-                    hit = true;
-                }
-            }
-            let mut c = if let Bg::Solid(c) = l.bg {
-                c
-            } else {
-                [32, 36, 48]
-            };
-            if ui.color_edit_button_srgb(&mut c).changed() {
-                l.bg = Bg::Solid(c);
-                hit = true;
-            }
-        });
-        ui.add_space(8.0);
-        let l = &mut self.look;
-        let framed = l.bg != Bg::None;
-        ui.add_enabled_ui(framed, |ui| {
-            hit |= ui
-                .add(
-                    egui::Slider::new(&mut l.pad, 0.0..=20.0)
-                        .text(t("Отступ"))
-                        .suffix(" %"),
-                )
-                .changed();
-            hit |= ui
-                .add(egui::Slider::new(&mut l.radius, 0.0..=48.0).text(t("Скругление")))
-                .changed();
-            hit |= ui.checkbox(&mut l.shadow, t("Тень")).changed();
-        });
-        ui.add_space(6.0);
-        hit |= ui
-            .add(
-                egui::Slider::new(&mut l.cursor, 1.0..=3.0)
-                    .step_by(0.25)
-                    .text(t("Размер курсора"))
-                    .suffix("×"),
-            )
-            .changed();
-        hit |= ui.checkbox(&mut l.smooth, t("Сглаживать курсор")).changed();
-        hit |= ui.checkbox(&mut l.ripple, t("Кольца кликов")).changed();
-        ui.add_space(6.0);
-        hit |= ui.checkbox(&mut l.zoom, t("Авто-зум к кликам")).changed();
-        ui.add_enabled_ui(l.zoom, |ui| {
-            hit |= ui
-                .add(
-                    egui::Slider::new(&mut l.level, 1.25..=4.0)
-                        .step_by(0.25)
-                        .text(t("Увеличение"))
-                        .suffix("×"),
-                )
-                .changed();
-        });
-        ui.horizontal_wrapped(|ui| {
-            if ui::tone(ui, t("Добавить зум"), None, ui::BTN_S).clicked() {
-                studio::add_at(&mut self.segs, pos, self.duration);
-                self.picked = None;
-                hit = true;
-            }
-            ui.add_enabled_ui(self.picked.is_some(), |ui| {
-                if ui::tone(ui, t("Удалить зум"), None, ui::BTN_S).clicked()
-                    && let Some(i) = self.picked.take()
-                {
-                    self.segs.remove(i);
-                    hit = true;
-                }
-            });
-            if ui::tone(ui, t("Зум по кликам"), None, ui::BTN_S).clicked() {
-                self.segs = studio::from_clicks(&self.clicks, self.duration);
-                self.picked = None;
-                hit = true;
-            }
-        });
-        if hit {
-            self.changed();
-        }
-        hit
-    }
+/// Windows Settings → Accessibility → Animation effects.
+pub fn moves() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    };
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let mut on = 1i32;
+        let to = Some((&raw mut on).cast());
+        let _ =
+            unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, to, Default::default()) };
+        on != 0
+    })
+}
 
-    /// The row of zoom pieces under the timeline: click one to pick it, drag its ends to move
-    /// them. `true` when they moved.
-    pub fn blocks(&mut self, ui: &mut egui::Ui, pos: f64) -> bool {
-        let p = ui::pal(ui.ctx());
-        let (rect, r) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::click_and_drag());
-        let end = self.duration.max(1e-3);
-        let x = |s: f64| rect.left() + rect.width() * (s / end) as f32;
-        let sec = |px: f32| f64::from((px - rect.left()) / rect.width().max(1.0)) * end;
-        let mut moved = false;
-        if let Some(at) = r.interact_pointer_pos() {
-            if r.drag_started() || r.clicked() {
-                let at = ui.input(|i| i.pointer.press_origin()).unwrap_or(at);
-                let near = |a: f64| (x(a) - at.x).abs() < 6.0;
-                self.edge = None;
-                self.picked = self
-                    .segs
-                    .iter()
-                    .position(|s| at.x >= x(s.start) && at.x <= x(s.end));
-                if r.drag_started() {
-                    for (i, s) in self.segs.iter().enumerate() {
-                        if near(s.start) {
-                            self.edge = Some((i, true));
-                        } else if near(s.end) {
-                            self.edge = Some((i, false));
-                        }
-                    }
-                    if let Some((i, _)) = self.edge {
-                        self.picked = Some(i);
-                    }
-                }
-            }
-            if let Some((i, start)) = self.edge
-                && r.dragged()
-            {
-                studio::set_edge(&mut self.segs, i, start, sec(at.x), self.duration);
-                moved = true;
-            }
-        }
-        if r.drag_stopped() {
-            self.edge = None;
-        }
-        let paint = ui.painter();
-        paint.rect_filled(rect, 4.0, p.line);
-        for (i, s) in self.segs.iter().enumerate() {
-            let block = egui::Rect::from_x_y_ranges(x(s.start)..=x(s.end), rect.y_range());
-            let fill = if self.picked == Some(i) {
-                ui::ACCENT
-            } else {
-                ui::ACCENT.gamma_multiply(0.55)
-            };
-            paint.rect_filled(block, 4.0, fill);
-            for e in [block.left(), block.right()] {
-                let grip = egui::Rect::from_center_size(
-                    egui::pos2(e, rect.center().y),
-                    vec2(3.0, rect.height() - 6.0),
-                );
-                paint.rect_filled(grip, 1.5, Color32::WHITE);
-            }
-        }
-        let line = egui::Rect::from_x_y_ranges(x(pos) - 1.0..=x(pos) + 1.0, rect.y_range());
-        paint.rect_filled(line, 1.0, p.text);
-        if moved {
-            self.changed();
-        }
-        moved
+/// 0..1 towards `on` in 160 ms, at once when the system has animations off.
+pub fn ease(ctx: &egui::Context, id: Id, on: bool) -> f32 {
+    let time = if moves() { 0.16 } else { 0.0 };
+    ctx.animate_bool_with_time_and_easing(id, on, time, egui::emath::easing::cubic_out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn work_round_trips_and_stays_inside() {
+        let mut edit = Edit::new(10.0);
+        edit.removed.push((2.0, 3.0));
+        edit.splits.push(5.0);
+        edit.speed = 1.5;
+        let work = Work {
+            edit,
+            join: None,
+            segs: vec![Seg {
+                start: 1.0,
+                end: 2.0,
+            }],
+            words: vec![Word {
+                start: 0.5,
+                end: 0.9,
+                text: "да".into(),
+            }],
+            look: Look::default(),
+        };
+        let v: Value = serde_json::from_str(&work.to_json(7)).unwrap();
+        assert!(Work::from_json(&v, 10.0) == Some(work));
+        assert!(Work::ours(&v, 10.0, 7));
+        assert!(!Work::ours(&v, 10.0, 8) && !Work::ours(&v, 4.0, 7));
+        let short = Work::from_json(&v, 4.0).unwrap();
+        assert_eq!(short.edit.out_s, 4.0);
+        assert!(Work::from_json(&json!({}), 4.0).is_none());
     }
 }

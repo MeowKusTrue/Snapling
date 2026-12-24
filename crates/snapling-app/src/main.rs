@@ -15,7 +15,13 @@ mod pin_ui;
 mod qr_ui;
 mod settings;
 #[cfg(windows)]
+mod studio_panel;
+#[cfg(windows)]
+mod studio_timeline;
+#[cfg(windows)]
 mod studio_ui;
+#[cfg(windows)]
+mod studio_words;
 mod translate_ui;
 mod ui;
 

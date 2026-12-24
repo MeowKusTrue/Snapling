@@ -1806,20 +1806,20 @@ fn export_video(src: Option<PathBuf>, gif: bool, share: bool, frame: Option<snap
         let done = if gif {
             snapling_win::export::to_gif(&src, &dst, mb)
         } else {
-            snapling_win::export::compress(&src, &dst, mb).map(|bytes| (bytes, None))
+            snapling_win::export::compress(&src, &dst, mb).map(|(path, bytes)| (path, bytes, None))
         };
-        let (ok, out) = (done.is_ok(), dst.clone());
+        let out = done.as_ref().ok().map(|d| d.0.clone());
         EXPORTS.lock().unwrap_or_else(|e| e.into_inner()).push(
-            done.map(|(bytes, cut)| {
+            done.map(|(path, bytes, cut)| {
                 if !gif {
                     let _ = std::fs::copy(
                         snapling_core::studio::marks_path(&src),
-                        snapling_core::studio::marks_path(&dst),
+                        snapling_core::studio::marks_path(&path),
                     );
                 }
                 Exported {
-                    frame: is_mp4(&dst).then(|| frame_of(&dst)).flatten(),
-                    path: dst,
+                    frame: is_mp4(&path).then(|| frame_of(&path)).flatten(),
+                    path,
                     bytes,
                     gif,
                     cut,
@@ -1832,7 +1832,7 @@ fn export_video(src: Option<PathBuf>, gif: bool, share: bool, frame: Option<snap
         );
         EXPORT_BUSY.store(false, std::sync::atomic::Ordering::Relaxed);
         snapling_win::record::wake(thread);
-        if ok {
+        if let Some(out) = out {
             warn_private(&src, out, thread);
         }
     });
@@ -2592,14 +2592,7 @@ pub fn run() {
                 .collect();
             let side: Vec<String> = files
                 .iter()
-                .flat_map(|p| {
-                    let p = Path::new(p);
-                    [
-                        snapling_core::studio::sidecar(p),
-                        snapling_core::studio::marks_path(p),
-                    ]
-                })
-                .filter(|p| p.is_file())
+                .flat_map(|p| snapling_core::studio::side_files(Path::new(p)))
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect();
             let files = [files, side].concat();

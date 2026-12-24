@@ -541,6 +541,7 @@ pub(crate) fn record(
             clicks: false,
             zoom: false,
             webcam: false,
+            webcam_file: rec.webcam || rec.webcam_file,
             keys: snapling_core::config::KeysMode::Off,
             ..*rec
         };
@@ -617,7 +618,12 @@ pub(crate) fn record(
     let mut cam_note = None;
     let mut side = None;
     if rec.webcam || rec.webcam_file {
-        match Webcam::start(&webcam::device()) {
+        let size = if rec.webcam_file {
+            webcam::LARGE
+        } else {
+            webcam::SMALL
+        };
+        match Webcam::start(&webcam::device(), size) {
             Ok(w) => {
                 cam_note = w.note.as_ref().map(|n| format!("webcam: {n}"));
                 let w = Arc::new(w);
@@ -631,7 +637,7 @@ pub(crate) fn record(
                 if rec.webcam_file
                     && let Dest::File(p) = dest
                 {
-                    side = Some((w, CamFile::new(p, fps, rec.quality)));
+                    side = Some((w, CamFile::new(p, fps, rec.quality, rec.studio)));
                 }
             }
             Err(e) => cam_note = Some(format!("webcam: {e}")),
@@ -748,9 +754,7 @@ pub(crate) fn record(
         let n = (active.as_nanos() as u64 / step_ns).max(next);
         stats.skipped += n - next;
         let started = Instant::now();
-        let failed = side
-            .as_mut()
-            .and_then(|(w, f)| f.push(w, active, Duration::from_nanos(step_ns)).err());
+        let failed = side.as_mut().and_then(|(w, f)| f.push(w, active).err());
         if let Some(e) = failed {
             cam_note = Some(format!("webcam file: {e}"));
             side = None;
@@ -837,7 +841,7 @@ pub(crate) fn record(
             .map(|e| format!("{}: {e}", t("Курсор не записан")))
     });
     if let Some((_, f)) = side
-        && let Err(e) = f.finish()
+        && let Err(e) = f.finish(begin.elapsed().saturating_sub(held))
     {
         cam_note = Some(format!("webcam file: {e}"));
     }

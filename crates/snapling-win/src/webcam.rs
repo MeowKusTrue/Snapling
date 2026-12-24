@@ -26,7 +26,10 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::core::{GUID, Interface, PWSTR};
 
-const WANT: (u32, u32) = (640, 360);
+/// Enough for the circle over a recording.
+pub(crate) const SMALL: (u32, u32) = (640, 360);
+/// For a camera file of its own.
+pub(crate) const LARGE: (u32, u32) = (1280, 720);
 
 static DEVICE: Mutex<String> = Mutex::new(String::new());
 
@@ -62,7 +65,7 @@ struct Shared {
 pub(crate) struct Webcam {
     shared: Arc<Shared>,
     join: Option<JoinHandle<()>>,
-    /// Set when the camera does not give 640x360 and another size is used.
+    /// Set when the camera does not give the wanted size and another size is used.
     pub(crate) note: Option<String>,
 }
 
@@ -138,7 +141,7 @@ struct Open {
     source: Shut,
 }
 
-fn open(link: &str) -> Result<Open, String> {
+fn open(link: &str, size: (u32, u32)) -> Result<Open, String> {
     unsafe {
         let list = sources().map_err(err)?;
         let act = if link.is_empty() {
@@ -167,10 +170,10 @@ fn open(link: &str) -> Result<Open, String> {
             .map_while(|i| reader.GetNativeMediaType(stream, i).ok())
             .filter_map(|t| t.GetUINT64(&MF_MT_FRAME_SIZE).ok())
             .map(|s| ((s >> 32) as u32, s as u32))
-            .min_by_key(|&(w, h)| (i64::from(w * h) - i64::from(WANT.0 * WANT.1)).abs());
+            .min_by_key(|&(w, h)| (i64::from(w * h) - i64::from(size.0 * size.1)).abs());
         let tries = [
-            (Some(WANT), true),
-            (Some(WANT), false),
+            (Some(size), true),
+            (Some(size), false),
             (near, true),
             (None, false),
         ];
@@ -293,13 +296,13 @@ fn pump(cam: &Open, shared: &Shared) {
     }
 }
 
-fn run(link: &str, shared: &Shared, ready: &Sender<Result<bool, String>>) {
+fn run(link: &str, size: (u32, u32), shared: &Shared, ready: &Sender<Result<bool, String>>) {
     if let Err(e) = start_media() {
         let _ = ready.send(Err(e));
         return;
     }
     let _media = MediaGuard;
-    match open(link) {
+    match open(link, size) {
         Ok(cam) => {
             if let Ok(mut s) = shared.source.lock() {
                 *s = Some(FreeSource(cam.source.0.clone()));
@@ -318,7 +321,7 @@ fn run(link: &str, shared: &Shared, ready: &Sender<Result<bool, String>>) {
 
 impl Webcam {
     /// Opens the camera with this symbolic link; empty means the first one.
-    pub(crate) fn start(link: &str) -> Result<Self, String> {
+    pub(crate) fn start(link: &str, size: (u32, u32)) -> Result<Self, String> {
         let shared = Arc::new(Shared {
             frame: Mutex::new(None),
             count: AtomicU64::new(0),
@@ -327,7 +330,7 @@ impl Webcam {
         });
         let (tx, rx) = std::sync::mpsc::channel();
         let (mine, link) = (shared.clone(), link.to_string());
-        let join = std::thread::spawn(move || run(&link, &mine, &tx));
+        let join = std::thread::spawn(move || run(&link, size, &mine, &tx));
         let mut me = Self {
             shared,
             join: Some(join),
@@ -337,7 +340,10 @@ impl Webcam {
             .recv_timeout(Duration::from_secs(10))
             .map_err(|_| "the camera did not open".to_string())??;
         if !exact {
-            me.note = Some("the camera has no 640x360 mode, another size is used".into());
+            me.note = Some(format!(
+                "the camera has no {}x{} mode, another size is used",
+                size.0, size.1
+            ));
         }
         Ok(me)
     }
@@ -360,9 +366,13 @@ impl Webcam {
     }
 }
 
-/// `<name>.webcam.mp4`: the raw camera frames, no sound; made when the first frame comes.
+/// `<name>.webcam.mp4`: the raw camera frames, no sound; made when the first frame comes. A frame
+/// is written once the next one tells how long it lasted.
 pub(crate) struct CamFile {
     path: PathBuf,
+    /// The first picture counts from the start of the video, however late the camera woke up.
+    from_start: bool,
+    held: Option<(u32, u32, Vec<u8>, Duration)>,
     seen: Cell<u64>,
     mp4: Option<(Mp4, u32, u32)>,
     fps: u32,
@@ -370,9 +380,11 @@ pub(crate) struct CamFile {
 }
 
 impl CamFile {
-    pub(crate) fn new(video: &Path, fps: u32, quality: u8) -> Self {
+    pub(crate) fn new(video: &Path, fps: u32, quality: u8, from_start: bool) -> Self {
         Self {
             path: video.with_extension("webcam.mp4"),
+            from_start,
+            held: None,
             seen: Cell::new(0),
             mp4: None,
             fps,
@@ -380,17 +392,30 @@ impl CamFile {
         }
     }
 
-    pub(crate) fn push(
-        &mut self,
-        cam: &Webcam,
-        at: Duration,
-        span: Duration,
-    ) -> Result<(), String> {
+    /// The newest frame of `cam`, taken `at` into the recording.
+    pub(crate) fn push(&mut self, cam: &Webcam, at: Duration) -> Result<(), String> {
         let mut got = None;
         cam.with_new(&self.seen, |f| got = Some((f.w, f.h, f.bgra.clone())));
         let Some((w, h, bgra)) = got else {
             return Ok(());
         };
+        let first = self.held.is_none() && self.mp4.is_none();
+        let at = if first && self.from_start {
+            Duration::ZERO
+        } else {
+            at
+        };
+        self.flush(at)?;
+        self.held = Some((w, h, bgra, at));
+        Ok(())
+    }
+
+    /// Writes the held frame as shown until `until`.
+    fn flush(&mut self, until: Duration) -> Result<(), String> {
+        let Some((w, h, bgra, at)) = self.held.take() else {
+            return Ok(());
+        };
+        let span = until.saturating_sub(at).max(Duration::from_millis(1));
         let (ew, eh) = (w & !1, h & !1);
         if self.mp4.is_none() {
             let mp4 = Mp4::new(Mp4Cfg {
@@ -419,11 +444,13 @@ impl CamFile {
 
     pub(crate) fn discard(self) {
         let path = self.path.clone();
-        let _ = self.finish();
+        let _ = self.finish(Duration::ZERO);
         let _ = std::fs::remove_file(path);
     }
 
-    pub(crate) fn finish(self) -> Result<(), String> {
+    /// `end`: the length of the recording.
+    pub(crate) fn finish(mut self, end: Duration) -> Result<(), String> {
+        self.flush(end)?;
         self.mp4.map_or(Ok(()), |(m, _, _)| m.finish().map_err(err))
     }
 }
@@ -501,7 +528,7 @@ mod live {
         let Some((_, link)) = list.first() else {
             return;
         };
-        let cam = Webcam::start(link).expect("start");
+        let cam = Webcam::start(link, SMALL).expect("start");
         std::thread::sleep(Duration::from_secs(2));
         let frame = cam.shared.frame.lock().unwrap().take();
         println!(

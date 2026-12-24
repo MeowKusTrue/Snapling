@@ -80,6 +80,26 @@ impl Edit {
         piece.is_some()
     }
 
+    /// Moves the start to `at`, before the end; `false` when nothing would stay.
+    pub fn set_in(&mut self, at: f64) -> bool {
+        self.trim(at.min(self.out_s - 0.1).max(0.0), self.out_s)
+    }
+
+    /// Moves the end to `at`, after the start; `false` when nothing would stay.
+    pub fn set_out(&mut self, at: f64) -> bool {
+        self.trim(self.in_s, at.max(self.in_s + 0.1).min(self.duration))
+    }
+
+    fn trim(&mut self, from: f64, to: f64) -> bool {
+        let was = std::mem::replace(&mut self.in_s, from);
+        let end = std::mem::replace(&mut self.out_s, to);
+        let stays = self.keep_ranges().iter().any(|r| r.1 - r.0 > 0.05);
+        if !stays {
+            (self.in_s, self.out_s) = (was, end);
+        }
+        stays
+    }
+
     /// Where playback goes from `at` in `dt` seconds: removed parts are jumped over; `false` once
     /// the end of the last kept range is reached.
     pub fn advance(&self, at: f64, dt: f64) -> (f64, bool) {
@@ -175,6 +195,18 @@ mod tests {
         assert_eq!(e.keep_ranges(), [(0.0, 5.0), (8.0, 20.0)]);
         assert!(e.remove_piece(9.0) && !e.remove_piece(6.0));
         assert_eq!(e.keep_ranges(), [(0.0, 5.0), (12.0, 20.0)]);
+    }
+
+    #[test]
+    fn trims_that_keep_nothing_are_refused() {
+        let mut e = edit(0.0, 20.0, &[(5.0, 20.0)]);
+        assert!(!e.set_in(6.0));
+        assert_eq!(e.in_s, 0.0);
+        assert!(e.set_in(2.0) && e.set_out(4.0));
+        assert_eq!(e.keep_ranges(), [(2.0, 4.0)]);
+        let mut e = edit(0.0, 20.0, &[(0.0, 5.0)]);
+        assert!(!e.set_out(3.0));
+        assert_eq!(e.keep_ranges(), [(5.0, 20.0)]);
     }
 
     #[test]

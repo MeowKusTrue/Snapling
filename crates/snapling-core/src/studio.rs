@@ -1,7 +1,9 @@
-//! Studio: the cursor log beside a recording, zoom segments, the smoothed cursor path and the look.
+//! Studio: the cursor log beside a recording, zoom segments, the smoothed cursor path.
 
+pub use crate::look::{Bg, Look};
 use crate::zoom::{Camera, View};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Shape {
@@ -84,6 +86,38 @@ pub fn marks_path(video: &Path) -> PathBuf {
     let mut s = video.as_os_str().to_owned();
     s.push(".marks");
     PathBuf::from(s)
+}
+
+/// The unfinished studio work on `video`.
+pub fn work_path(video: &Path) -> PathBuf {
+    let mut s = video.as_os_str().to_owned();
+    s.push(".studio.json");
+    PathBuf::from(s)
+}
+
+/// The camera recorded beside `video`.
+pub fn cam_path(video: &Path) -> PathBuf {
+    video.with_extension("webcam.mp4")
+}
+
+/// Everything kept beside `video` that exists and has no use without it.
+pub fn side_files(video: &Path) -> Vec<PathBuf> {
+    if !video
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+    {
+        return Vec::new();
+    }
+    [
+        sidecar(video),
+        marks_path(video),
+        work_path(video),
+        work_path(video).with_extension("json.bad"),
+        cam_path(video),
+    ]
+    .into_iter()
+    .filter(|p| p != video && p.is_file())
+    .collect()
 }
 
 pub fn marks_to_text(ms: &[u32]) -> String {
@@ -205,6 +239,7 @@ impl Track {
             shape: self.samples.iter().map(|s| s.shape).collect(),
             t,
             lead: if smooth { 2.0 / OMEGA } else { 0.0 },
+            follows: Mutex::default(),
         }
     }
 }
@@ -240,9 +275,85 @@ pub struct Motion {
     shape: Vec<Shape>,
     /// How far the spring trails; positions are read that much ahead.
     lead: f32,
+    follows: Mutex<Vec<([f32; 5], Arc<Follow>)>>,
 }
 
+/// The centre of a crop, `PLAN_FPS` times a second: at full view and at the zoom level.
+type Follow = [Vec<(f32, f32)>; 2];
+
+/// Speed of the crop after the cursor, and the share of the crop where the cursor does not move it.
+const FOLLOW: f32 = 7.0;
+const FOLLOW_DEAD: f32 = 0.35;
+
 impl Motion {
+    fn follow_path(&self, area: (f32, f32), crop: (f32, f32)) -> Vec<(f32, f32)> {
+        let (hw, hh) = (crop.0 / 2.0, crop.1 / 2.0);
+        let inside = |c: (f32, f32)| (c.0.min(area.0 - hw).max(hw), c.1.min(area.1 - hh).max(hh));
+        let push = |c: f32, to: f32, dead: f32| (c - to - dead).max(0.0) + (c - to + dead).min(0.0);
+        let h = 1.0 / PLAN_FPS as f32;
+        let step = |at: &mut f32, vel: &mut f32, to: f32| {
+            *vel += (FOLLOW * FOLLOW * (to - *at) - 2.0 * FOLLOW * *vel) * h;
+            *at += *vel * h;
+        };
+        let mut to = inside(self.at(0.0));
+        let (mut at, mut vel) = (to, (0.0, 0.0));
+        let seconds = self.t.last().map_or(0.0, |t| t.min(36_000.0)) + 2.0;
+        (0..=(seconds / h) as u32)
+            .map(|i| {
+                let c = self.at(i as f32 * h);
+                to.0 += push(c.0, to.0, hw * FOLLOW_DEAD);
+                to.1 += push(c.1, to.1, hh * FOLLOW_DEAD);
+                to = inside(to);
+                step(&mut at.0, &mut vel.0, to.0);
+                step(&mut at.1, &mut vel.1, to.1);
+                at
+            })
+            .collect()
+    }
+
+    /// Where the centre of a crop following the cursor is at `t`: `crop` is its size at full view,
+    /// `zoom` how much smaller it is now, up to `level`. `None` without a cursor.
+    pub fn follow(
+        &self,
+        area: (f32, f32),
+        crop: (f32, f32),
+        level: f32,
+        t: f64,
+        zoom: f32,
+    ) -> Option<(f32, f32)> {
+        if self.p.is_empty() {
+            return None;
+        }
+        let level = level.max(1.01);
+        let key = [area.0, area.1, crop.0, crop.1, level];
+        let paths = {
+            let mut kept = self.follows.lock().unwrap_or_else(|e| e.into_inner());
+            let found = kept.iter().find(|f| f.0 == key).map(|f| f.1.clone());
+            found.unwrap_or_else(|| {
+                let new = Arc::new([
+                    self.follow_path(area, crop),
+                    self.follow_path(area, (crop.0 / level, crop.1 / level)),
+                ]);
+                if kept.len() >= 4 {
+                    kept.remove(0);
+                }
+                kept.push((key, new.clone()));
+                new
+            })
+        };
+        let f = (t.max(0.0) + 2.0 / f64::from(FOLLOW)) * PLAN_FPS;
+        let (i, k) = (f as usize, f.fract() as f32);
+        let l = |a: f32, b: f32, k: f32| a + (b - a) * k;
+        let at = |p: &[(f32, f32)]| {
+            let last = p.len() - 1;
+            let (a, b) = (p[i.min(last)], p[(i + 1).min(last)]);
+            (l(a.0, b.0, k), l(a.1, b.1, k))
+        };
+        let (wide, near) = (at(&paths[0]), at(&paths[1]));
+        let u = ((zoom - 1.0) / (level - 1.0)).clamp(0.0, 1.0);
+        Some((l(wide.0, near.0, u), l(wide.1, near.1, u)))
+    }
+
     fn index(&self, t: f32) -> usize {
         self.t.partition_point(|&s| s <= t).saturating_sub(1)
     }
@@ -393,114 +504,6 @@ impl Plan {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Bg {
-    None,
-    Gradient(usize),
-    Solid([u8; 3]),
-}
-
-/// Start and end colour of the built-in backgrounds, corner to corner.
-pub const GRADIENTS: [([u8; 3], [u8; 3]); 6] = [
-    ([79, 70, 229], [236, 72, 153]),
-    ([14, 165, 233], [99, 102, 241]),
-    ([45, 212, 191], [21, 94, 117]),
-    ([251, 146, 60], [244, 63, 94]),
-    ([51, 65, 85], [15, 23, 42]),
-    ([250, 204, 21], [234, 88, 12]),
-];
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Look {
-    pub bg: Bg,
-    /// Empty margin around the picture, % of each side, 0..20.
-    pub pad: f32,
-    /// Corner radius in pixels of a 1080-high picture.
-    pub radius: f32,
-    pub shadow: bool,
-    /// 1..3 times the cursor of the screen.
-    pub cursor: f32,
-    pub smooth: bool,
-    pub ripple: bool,
-    pub zoom: bool,
-    pub level: f32,
-}
-
-impl Default for Look {
-    fn default() -> Self {
-        Self {
-            bg: Bg::Gradient(0),
-            pad: 6.0,
-            radius: 14.0,
-            shadow: true,
-            cursor: 1.5,
-            smooth: true,
-            ripple: true,
-            zoom: true,
-            level: 2.0,
-        }
-    }
-}
-
-impl Look {
-    /// The numbers and flags, for keeping between launches.
-    pub fn to_vec(self) -> Vec<f32> {
-        let (kind, value) = match self.bg {
-            Bg::None => (0.0, 0),
-            Bg::Gradient(i) => (1.0, i as u32),
-            Bg::Solid([r, g, b]) => (2.0, u32::from_be_bytes([0, r, g, b])),
-        };
-        let flag = |b: bool| f32::from(u8::from(b));
-        vec![
-            kind,
-            value as f32,
-            self.pad,
-            self.radius,
-            flag(self.shadow),
-            self.cursor,
-            flag(self.smooth),
-            flag(self.ripple),
-            flag(self.zoom),
-            self.level,
-        ]
-    }
-
-    pub fn from_vec(v: &[f32]) -> Option<Self> {
-        let &[
-            kind,
-            value,
-            pad,
-            radius,
-            shadow,
-            cursor,
-            smooth,
-            ripple,
-            zoom,
-            level,
-        ] = v
-        else {
-            return None;
-        };
-        let value = value as u32;
-        let [_, r, g, b] = value.to_be_bytes();
-        Some(Self {
-            bg: match kind as u32 {
-                0 => Bg::None,
-                1 => Bg::Gradient((value as usize).min(GRADIENTS.len() - 1)),
-                _ => Bg::Solid([r, g, b]),
-            },
-            pad: pad.clamp(0.0, 20.0),
-            radius: radius.clamp(0.0, 48.0),
-            shadow: shadow != 0.0,
-            cursor: cursor.clamp(1.0, 3.0),
-            smooth: smooth != 0.0,
-            ripple: ripple != 0.0,
-            zoom: zoom != 0.0,
-            level: level.clamp(1.25, 4.0),
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -548,20 +551,6 @@ mod tests {
         let scale = |head: &str| Track::parse(head).unwrap().scale;
         assert_eq!(scale("snapling-cursor 1 10 10 150\n"), 1.5);
         assert_eq!(scale("snapling-cursor 1 10 10 9000\n"), 4.0);
-    }
-
-    #[test]
-    fn look_round_trips() {
-        for bg in [Bg::None, Bg::Gradient(3), Bg::Solid([255, 1, 254])] {
-            let look = Look {
-                bg,
-                pad: 7.3,
-                shadow: false,
-                ..Look::default()
-            };
-            assert_eq!(Look::from_vec(&look.to_vec()), Some(look));
-        }
-        assert_eq!(Look::from_vec(&[]), None);
     }
 
     #[test]
@@ -710,6 +699,32 @@ mod tests {
         assert_eq!(m.shape(0.02), Shape::Hand);
         assert_eq!(m.shape(5.0), Shape::Hidden);
         assert_eq!(Track::default().motion(true).at(1.0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn crop_rests_near_the_cursor_and_stays_inside() {
+        let t = Track {
+            samples: (0..300)
+                .map(|i| {
+                    s(
+                        i * 16,
+                        if i < 100 { 960 } else { 1800 },
+                        540,
+                        0,
+                        Shape::Arrow,
+                    )
+                })
+                .collect(),
+            ..track()
+        };
+        let m = t.motion(true);
+        let at = |t, zoom| m.follow((1920.0, 1080.0), (607.5, 1080.0), 2.0, t, zoom);
+        assert_eq!(at(0.5, 1.0), Some((960.0, 540.0)));
+        assert!((at(4.0, 1.0).unwrap().0 - 1616.25).abs() < 1.0);
+        assert!((at(4.0, 2.0).unwrap().0 - 1746.8).abs() < 1.0);
+        assert_eq!(at(1.7, 1.0), at(1.7, 1.0));
+        let none = Track::default().motion(true);
+        assert_eq!(none.follow((9.0, 9.0), (5.0, 9.0), 2.0, 0.0, 1.0), None);
     }
 
     #[test]

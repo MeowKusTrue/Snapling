@@ -34,10 +34,29 @@ pub(crate) struct CursorLog {
     head: Track,
 }
 
+/// Leaves out the presses that begin on the recording pill, until they are released.
+#[derive(Default)]
+struct Presses {
+    down: u8,
+    muted: u8,
+}
+
+impl Presses {
+    /// The held and tapped buttons that count; `on_pill` is asked when a button goes down.
+    fn pass(&mut self, down: u8, tapped: u8, on_pill: impl FnOnce() -> bool) -> (u8, u8) {
+        let fresh = down & !self.down;
+        let ours = (fresh | tapped) != 0 && on_pill();
+        self.muted = (self.muted | if ours { fresh } else { 0 }) & down;
+        self.down = down;
+        (down & !self.muted, if ours { 0 } else { tapped })
+    }
+}
+
 fn sample(
     origin: (i32, i32),
     size: (i32, i32),
     shapes: &[Option<HCURSOR>; 3],
+    presses: &mut Presses,
 ) -> Option<(i32, i32, u8, u8, Shape)> {
     let mut p = POINT::default();
     unsafe { GetCursorPos(&mut p) }.ok()?;
@@ -48,9 +67,7 @@ fn sample(
         buttons |= u8::from(key < 0) << i;
         tapped |= u8::from(key >= 0 && key & 1 != 0) << i;
     }
-    if crate::rec_ui::over_pill(p) {
-        (buttons, tapped) = (0, 0);
-    }
+    (buttons, tapped) = presses.pass(buttons, tapped, || crate::rec_ui::over_pill(p));
     let mut ci = CURSORINFO {
         cbSize: size_of::<CURSORINFO>() as u32,
         ..Default::default()
@@ -104,8 +121,9 @@ fn run(flags: &Flags, origin: (i32, i32), video: &Path, head: &Track) -> Vec<Sam
     let (mut held, mut since, mut next) = (Duration::ZERO, None::<Instant>, begin);
     let mut out = Vec::new();
     let (mut saved, mut flushed) = (0, begin);
+    let mut presses = Presses::default();
     // Forgets the presses from before the start.
-    sample(origin, size, &shapes);
+    sample(origin, size, &shapes, &mut presses);
     while !flags.stop.load(Ordering::Relaxed) {
         if flags.paused.load(Ordering::Relaxed) {
             since.get_or_insert_with(Instant::now);
@@ -115,9 +133,9 @@ fn run(flags: &Flags, origin: (i32, i32), video: &Path, head: &Track) -> Vec<Sam
         }
         if let Some(from) = since.take() {
             held += from.elapsed();
-            sample(origin, size, &shapes);
+            sample(origin, size, &shapes, &mut presses);
         }
-        if let Some((x, y, buttons, tapped, shape)) = sample(origin, size, &shapes) {
+        if let Some((x, y, buttons, tapped, shape)) = sample(origin, size, &shapes, &mut presses) {
             let mut s = Sample {
                 t_ms: begin.elapsed().saturating_sub(held).as_millis() as u32,
                 x,
@@ -177,7 +195,7 @@ impl CursorLog {
         self.thread.take().map(|t| t.join().unwrap_or_default())
     }
 
-    /// Stops and writes the whole log.
+    /// Stops and writes the whole log; the one kept so far stays when that fails.
     pub(crate) fn finish(mut self) -> Result<(), String> {
         let samples = self.end().unwrap_or_default();
         if samples.is_empty() {
@@ -185,7 +203,14 @@ impl CursorLog {
             return Err("no cursor samples".into());
         }
         self.head.samples = samples;
-        self.head.save(&self.video).map_err(|e| e.to_string())
+        let path = sidecar(&self.video);
+        let part = path.with_extension("cursor.tmp");
+        std::fs::write(&part, self.head.to_text())
+            .and_then(|()| std::fs::rename(&part, &path))
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&part);
+                e.to_string()
+            })
     }
 }
 
@@ -195,5 +220,22 @@ impl Drop for CursorLog {
         if self.end().is_some() {
             let _ = std::fs::remove_file(sidecar(&self.video));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pill_presses_are_muted_until_released() {
+        let mut p = Presses::default();
+        assert_eq!(p.pass(1, 0, || true), (0, 0));
+        assert_eq!(p.pass(1, 0, || false), (0, 0), "left the pill while held");
+        assert_eq!(p.pass(0, 0, || false), (0, 0));
+        assert_eq!(p.pass(1, 0, || false), (1, 0));
+        assert_eq!(p.pass(1, 0, || true), (1, 0), "a drag across the pill");
+        assert_eq!(p.pass(0, 1, || true), (0, 0));
+        assert_eq!(p.pass(0, 1, || false), (0, 1));
     }
 }

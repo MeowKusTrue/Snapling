@@ -173,6 +173,7 @@ pub struct History {
     broken: HashSet<String>,
     secs: HashMap<String, f64>,
     studio: HashMap<String, bool>,
+    cuttable: HashMap<String, bool>,
     ask: Sender<String>,
     got: Receiver<Picture>,
     cancel: Cancel,
@@ -230,6 +231,7 @@ impl History {
             broken: HashSet::new(),
             secs: HashMap::new(),
             studio: HashMap::new(),
+            cuttable: HashMap::new(),
             ask,
             got,
             cancel,
@@ -513,8 +515,14 @@ impl History {
         })
     }
 
-    fn can_cut(e: &Entry) -> bool {
-        cfg!(windows) && is_mp4(&e.path) && Path::new(&e.path).exists()
+    fn can_cut(&mut self, e: &Entry) -> bool {
+        if !cfg!(windows) || !is_mp4(&e.path) {
+            return false;
+        }
+        *self
+            .cuttable
+            .entry(e.path.clone())
+            .or_insert_with(|| Path::new(&e.path).exists())
     }
 
     /// Play mark, length and studio tag over the picture of a recording.
@@ -639,7 +647,7 @@ impl History {
         }
         let half = (w - 8.0) / 2.0;
         if Self::is_recording(e) {
-            if Self::can_cut(e) {
+            if self.cuttable.get(&e.path) == Some(&true) {
                 let label = if self.studio.get(&e.path) == Some(&true) {
                     t("Открыть студию")
                 } else {
@@ -723,7 +731,7 @@ impl History {
         let rows = if e.path.is_empty() {
             1.0
         } else if Self::is_recording(&e) {
-            if Self::can_cut(&e) { 3.0 } else { 2.0 }
+            if self.can_cut(&e) { 3.0 } else { 2.0 }
         } else {
             3.0
         };

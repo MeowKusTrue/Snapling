@@ -628,7 +628,10 @@ pub fn draw_menu(
                     fill(pm, *b, 10.0 * s, if on { over } else { tint(9) });
                     let line = if on { accent } else { edge };
                     outline(pm, *b, 10.0 * s, line, s.max(1.0));
+                    // Without a key the glyph and the name stand in the middle.
+                    let down = if keys.is_empty() { 11.0 * s } else { 0.0 };
                     let [tx, ty, tw, _] = *b;
+                    let ty = ty + down;
                     let cx = tx + tw / 2.0;
                     icon(
                         pm,

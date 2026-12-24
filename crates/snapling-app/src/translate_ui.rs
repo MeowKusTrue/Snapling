@@ -130,7 +130,7 @@ fn worker(
                             .iter_mut()
                             .find(|(n, _)| *n == name)
                             .expect("just loaded");
-                        text = m.translate(&text)?;
+                        text = m.translate(&text, &|| false)?;
                     }
                     Ok(text)
                 })();

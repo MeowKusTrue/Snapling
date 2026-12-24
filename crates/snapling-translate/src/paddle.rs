@@ -1,13 +1,14 @@
 //! PP-OCR on ONNX Runtime (PaddleOCR, Apache-2.0, ONNX export by monkt): a small text detector
 //! and the East Slavic recognizer, which reads Russian and English on one line.
-//! Sessions live for one call, so the tray process does not keep the models in memory.
+//! Sessions stay loaded for a short while after a call, see [`crate::keep`].
 
-use crate::{Progress, err, fetch_file, session};
+use crate::keep::Keep;
+use crate::{Progress, Stop, err, fetch_file, go_on, session};
 use ort::session::Session;
 use ort::value::Tensor;
 use snapling_core::i18n::t;
 use snapling_core::ocr::{enlarge, resize, scale};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const FOLDER: &str = "paddleocr";
 pub const REPO: &str = "monkt/paddleocr-onnx";
@@ -288,7 +289,7 @@ fn columns(rows: &[Row]) -> Vec<String> {
 
 /// Recognized lines joined with `\n`; empty when there is no text. Blocks: call off the UI thread.
 pub fn recognize(models: &Path, bgra: &[u8], width: u32, height: u32) -> Result<String, String> {
-    Ok(lines(read_all(models, bgra, width, height)?.0))
+    Ok(lines(read_all(models, bgra, width, height, &|| false)?.0))
 }
 
 /// Text and box `[x, y, w, h]` of every line, in the shot's own pixels. Blocks: call off the UI thread.
@@ -297,8 +298,9 @@ pub fn recognize_boxes(
     bgra: &[u8],
     width: u32,
     height: u32,
+    stop: Stop,
 ) -> Result<Vec<(String, [u32; 4])>, String> {
-    let (found, k) = read_all(models, bgra, width, height)?;
+    let (found, k) = read_all(models, bgra, width, height, stop)?;
     Ok(found
         .into_iter()
         .map(|(b, s)| {
@@ -310,30 +312,60 @@ pub fn recognize_boxes(
         .collect())
 }
 
+struct Reader {
+    root: PathBuf,
+    dict: Vec<String>,
+    det: Session,
+    rec: Session,
+}
+
+static READER: Keep<Reader> = Keep::new();
+
+impl Reader {
+    fn load(root: PathBuf) -> Result<Self, String> {
+        let dict = std::fs::read_to_string(root.join(FILES[2].0)).map_err(err)?;
+        Ok(Self {
+            dict: dict.lines().map(str::to_string).collect(),
+            det: session(&root.join(FILES[0].0))?,
+            rec: session(&root.join(FILES[1].0))?,
+            root,
+        })
+    }
+}
+
 fn read_all(
     models: &Path,
     bgra: &[u8],
     width: u32,
     height: u32,
+    stop: Stop,
 ) -> Result<(Vec<(Area, String)>, u32), String> {
     if !installed(models) {
         return Err(t("Модель распознавания не установлена").into());
     }
     let root = models.join(FOLDER);
-    let dict = std::fs::read_to_string(root.join(FILES[2].0)).map_err(err)?;
-    let dict: Vec<String> = dict.lines().map(str::to_string).collect();
-    let mut det = session(&root.join(FILES[0].0))?;
-    let mut rec = session(&root.join(FILES[1].0))?;
+    go_on(stop)?;
     let k = scale(width, height, DET_LIMIT);
     let (big, w, h) = enlarge(bgra, width, height, k);
-    let mut found = Vec::new();
-    for b in detect(&mut det, &big, w, h)? {
-        let (text, score) = read_line(&mut rec, &dict, &big, w, b)?;
-        if score >= LINE_THRESHOLD && !text.trim().is_empty() {
-            found.push((b, text));
-        }
-    }
-    Ok((found, k))
+    READER.with(
+        stop,
+        || Reader::load(root.clone()),
+        |r| {
+            if r.root != root {
+                *r = Reader::load(root.clone())?;
+            }
+            go_on(stop)?;
+            let mut found = Vec::new();
+            for b in detect(&mut r.det, &big, w, h)? {
+                go_on(stop)?;
+                let (text, score) = read_line(&mut r.rec, &r.dict, &big, w, b)?;
+                if score >= LINE_THRESHOLD && !text.trim().is_empty() {
+                    found.push((b, text));
+                }
+            }
+            Ok((found, k))
+        },
+    )
 }
 
 #[cfg(test)]

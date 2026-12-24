@@ -12,7 +12,8 @@ use snapling_core::annotate::Element;
 use snapling_core::selection::Point;
 use std::num::NonZeroU32;
 use std::rc::Rc;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -22,8 +23,9 @@ use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 const DOUBLE_CLICK_MS: u128 = 400;
 
 /// Reads a finished selection: translated lines or why there are none, and whether a QR code
-/// is in it.
-pub type LookupFn = fn(&[u8], u32, u32, bool) -> (Result<Vec<Element>, String>, bool);
+/// is in it. The last argument tells when the reply is not needed any more.
+pub type LookupFn =
+    fn(&[u8], u32, u32, bool, &dyn Fn() -> bool) -> (Result<Vec<Element>, String>, bool);
 
 struct Reply(u64, Result<Vec<Element>, String>, bool);
 
@@ -38,6 +40,8 @@ struct App {
     last_click: Option<std::time::Instant>,
     done: Option<Step>,
     worker: Option<mpsc::Sender<snapling_scene::session::Lookup>>,
+    /// Number of the request still waited for; 0: none.
+    wanted: Arc<AtomicU64>,
 }
 
 fn pointer(p: Pointer) -> CursorIcon {
@@ -84,7 +88,10 @@ impl App {
             self.done = Some(step);
             event_loop.exit();
         } else {
-            if let (Some(lookup), Some(worker)) = (self.session.take_lookup(), &self.worker) {
+            let lookup = self.session.take_lookup();
+            self.wanted
+                .store(self.session.lookup_seq(), Ordering::Relaxed);
+            if let (Some(lookup), Some(worker)) = (lookup, &self.worker) {
                 let _ = worker.send(lookup);
             }
             if let Some(w) = &self.window {
@@ -263,7 +270,9 @@ pub fn run(shot: Shot, opts: Options, lookup: Option<LookupFn>) -> Result<Ended,
     let event_loop = EventLoop::<Reply>::with_user_event()
         .build()
         .map_err(|e| e.to_string())?;
+    let wanted = Arc::new(AtomicU64::new(0));
     let worker = lookup.map(|read| {
+        let wanted = wanted.clone();
         let (tx, rx) = mpsc::channel::<snapling_scene::session::Lookup>();
         let proxy = event_loop.create_proxy();
         std::thread::spawn(move || {
@@ -271,7 +280,9 @@ pub fn run(shot: Shot, opts: Options, lookup: Option<LookupFn>) -> Result<Ended,
                 while let Ok(newer) = rx.try_recv() {
                     job = newer;
                 }
-                let (lines, qr) = read(&job.bgra, job.width, job.height, job.translate);
+                let stale = || wanted.load(Ordering::Relaxed) != job.seq;
+                let (w, h) = (job.width, job.height);
+                let (lines, qr) = read(&job.bgra, w, h, job.translate, &stale);
                 if proxy.send_event(Reply(job.seq, lines, qr)).is_err() {
                     break;
                 }
@@ -291,8 +302,11 @@ pub fn run(shot: Shot, opts: Options, lookup: Option<LookupFn>) -> Result<Ended,
         last_click: None,
         done: None,
         worker,
+        wanted,
     };
-    event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
+    let ran = event_loop.run_app(&mut app).map_err(|e| e.to_string());
+    app.wanted.store(0, Ordering::Relaxed);
+    ran?;
     let prefs = app.session.prefs();
     let result = match app.done {
         Some(Step::Done(out)) => app.session.result(out).map(|img| (img, out)),

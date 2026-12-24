@@ -772,7 +772,7 @@ pub fn editor_hooks() -> crate::editor::Hooks {
             let target = Config::load_or_create(&crate::ui::config_path())
                 .map(|c| c.translate.target)
                 .unwrap_or_default();
-            snapling_translate::translate_lines(&models_dir(), lines, &target)
+            snapling_translate::translate_lines(&models_dir(), lines, &target, &|| false)
         },
         lines: |bgra, width, height| {
             let models = models_dir();
@@ -780,8 +780,9 @@ pub fn editor_hooks() -> crate::editor::Hooks {
                 let progress = snapling_translate::Progress::default();
                 paddle::download(&models, &proxies(), &progress)?;
             }
-            paddle::recognize_boxes(&models, bgra, width, height)
+            paddle::recognize_boxes(&models, bgra, width, height, &|| false)
         },
+        models: models_dir(),
         warn: unix::warn,
     }
 }

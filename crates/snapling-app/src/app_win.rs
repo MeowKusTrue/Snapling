@@ -97,7 +97,7 @@ fn private_frames(src: &Path) -> usize {
             for p in px.as_chunks_mut::<4>().0 {
                 p.swap(0, 2);
             }
-            engine::recognize_boxes(&models, &px, w, h)
+            engine::recognize_boxes(&models, &px, w, h, &|| false)
                 .is_ok_and(|l| !snapling_core::private::find(&l).is_empty())
         })
         .count()
@@ -1281,7 +1281,7 @@ pub fn editor_hooks() -> crate::editor::Hooks {
             let target = Config::load_or_create(&crate::ui::config_path())
                 .map(|c| c.translate.target)
                 .unwrap_or_default();
-            snapling_translate::translate_lines(&models_dir(), lines, &target)
+            snapling_translate::translate_lines(&models_dir(), lines, &target, &|| false)
         },
         lines: |bgra, width, height| {
             use snapling_translate::paddle as engine;
@@ -1290,8 +1290,9 @@ pub fn editor_hooks() -> crate::editor::Hooks {
                 let progress = snapling_translate::Progress::default();
                 engine::download(&models, &proxies(), &progress)?;
             }
-            engine::recognize_boxes(&models, bgra, width, height)
+            engine::recognize_boxes(&models, bgra, width, height, &|| false)
         },
+        models: models_dir(),
         warn: snapling_win::warn_wait,
     }
 }

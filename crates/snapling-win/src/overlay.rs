@@ -54,6 +54,8 @@ struct State {
     chain_seq: u64,
     /// Ticket of the newest selection read, unique across openings.
     lookup_ticket: u64,
+    /// The session's number of that read.
+    lookup_seq: u64,
     prefs: Prefs,
     on_done: Option<Done>,
 }
@@ -62,12 +64,15 @@ const WM_UIA: u32 = 0x8000 + 1;
 const WM_LOOKUP: u32 = 0x8000 + 2;
 
 /// Reads a selection: translated lines in its coordinates or why there are none, and whether it
-/// holds a QR code.
-pub type LookupFn = fn(&[u8], u32, u32, bool) -> (Result<Vec<Element>, String>, bool);
+/// holds a QR code. The last argument tells when the reply is not needed any more.
+pub type LookupFn =
+    fn(&[u8], u32, u32, bool, &dyn Fn() -> bool) -> (Result<Vec<Element>, String>, bool);
 static LOOKUP: std::sync::OnceLock<LookupFn> = std::sync::OnceLock::new();
 /// The newest reply: ticket, session request, lines, QR found.
 type Looked = (u64, u64, Result<Vec<Element>, String>, bool);
 static LOOKED: std::sync::Mutex<Option<Looked>> = std::sync::Mutex::new(None);
+/// Ticket the open overlay waits for; 0: none.
+static WANTED: AtomicU64 = AtomicU64::new(0);
 static WORKER: std::sync::OnceLock<Sender<(isize, u64, Lookup)>> = std::sync::OnceLock::new();
 /// Unique across overlay openings, so a late worker reply cannot enter a new session.
 static NEXT_UIA_REQUEST: AtomicU64 = AtomicU64::new(1);
@@ -138,11 +143,17 @@ fn pump(s: &mut State) {
         };
         UIA.with(|u| u.borrow().as_ref().map(|tx| tx.send(req)));
     }
-    if let Some(look) = s.session.take_lookup()
+    let look = s.session.take_lookup();
+    if s.lookup_seq != s.session.lookup_seq() {
+        s.lookup_seq = s.session.lookup_seq();
+        WANTED.store(0, Ordering::Relaxed);
+    }
+    if let Some(look) = look
         && let Some(read) = LOOKUP.get().copied()
     {
         let ticket = NEXT_UIA_REQUEST.fetch_add(1, Ordering::Relaxed);
         s.lookup_ticket = ticket;
+        WANTED.store(ticket, Ordering::Relaxed);
         let hwnd = HWND_OVERLAY.get().0 as isize;
         let tx = WORKER.get_or_init(|| {
             let (tx, rx) = std::sync::mpsc::channel::<(isize, u64, Lookup)>();
@@ -152,7 +163,12 @@ fn pump(s: &mut State) {
                         req = newer;
                     }
                     let (hwnd, ticket, look) = req;
-                    let (lines, qr) = read(&look.bgra, look.width, look.height, look.translate);
+                    let stale = || WANTED.load(Ordering::Relaxed) != ticket;
+                    if stale() {
+                        continue;
+                    }
+                    let (w, h) = (look.width, look.height);
+                    let (lines, qr) = read(&look.bgra, w, h, look.translate, &stale);
                     if let Ok(mut slot) = LOOKED.lock() {
                         *slot = Some((ticket, look.seq, lines, qr));
                     }
@@ -327,6 +343,7 @@ pub fn show(
             windows,
             chain_seq: 0,
             lookup_ticket: 0,
+            lookup_seq: 0,
             on_done: Some(Box::new(on_done)),
         })
     });
@@ -367,6 +384,7 @@ fn lost_focus(hwnd: HWND) {
 }
 
 fn finish(hwnd: HWND, out: Option<Outcome>) {
+    WANTED.store(0, Ordering::Relaxed);
     RETAKEN.set(0);
     let Some(mut s) = STATE.with(|st| st.borrow_mut().take()) else {
         return;

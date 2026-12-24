@@ -651,6 +651,12 @@ impl Session {
         }
     }
 
+    /// Number of the newest request; it also moves on when the selection is dropped, and a
+    /// reply to an older one is not needed.
+    pub fn lookup_seq(&self) -> u64 {
+        self.lookup_seq
+    }
+
     /// A new finished selection (or mode) to read; `None` while nothing changed.
     pub fn take_lookup(&mut self) -> Option<Lookup> {
         let ready = self.sel.confirmed() && !self.sel.is_dragging() && self.pen.live.is_none();
@@ -707,9 +713,6 @@ impl Session {
         self.note = None;
         match found {
             _ if !translate => {}
-            Ok(patches) if patches.is_empty() => {
-                self.note = Some(t("Нечего переводить").into());
-            }
             Ok(mut patches) => {
                 let (dx, dy) = (r.left.max(0) as f32, r.top.max(0) as f32);
                 for e in &mut patches {

@@ -35,6 +35,7 @@ pub struct Hooks {
     pub lines: fn(&[u8], u32, u32) -> Lines,
     /// Offline translation of each line into the language from the settings; blocks.
     pub translate: fn(&[String]) -> Result<Vec<String>, String>,
+    pub models: PathBuf,
     pub warn: fn(&str),
 }
 
@@ -75,6 +76,7 @@ pub(crate) fn lookup_selection(
     w: u32,
     h: u32,
     translate: bool,
+    stop: snapling_translate::Stop,
 ) -> (Result<Vec<Element>, String>, bool) {
     let long = w.max(h);
     let qr = if long > 2560 {
@@ -96,12 +98,38 @@ pub(crate) fn lookup_selection(
         snapling_core::qr::decode_quick(bgra, w, h)
     }
     .is_ok_and(|found| !found.is_empty());
-    if !translate {
+    if !translate || stop() {
         return (Ok(Vec::new()), qr);
     }
-    let hooks = crate::hooks();
-    match place_lines(bgra, w, h, hooks.lines, hooks.translate) {
-        Ok(placed) => (Ok(placed_elements(placed)), qr),
+    let models = crate::hooks().models;
+    // Never downloaded by itself: nobody pressed anything.
+    if !snapling_translate::paddle::installed(&models) {
+        let e = t("Скачай модель PaddleOCR: Настройки → Текст и перевод").to_string();
+        return (Err(e), qr);
+    }
+    let target = Config::load_or_create(&ui::config_path())
+        .map(|c| c.translate.target)
+        .unwrap_or_default();
+    let t0 = std::time::Instant::now();
+    let read =
+        |px: &[u8], w, h| snapling_translate::paddle::recognize_boxes(&models, px, w, h, stop);
+    let to_wanted = |lines: &[String]| {
+        if snapling_translate::foreign(lines, &target) {
+            snapling_translate::translate_lines(&models, lines, &target, stop)
+        } else {
+            Ok(lines.to_vec())
+        }
+    };
+    match place_lines(bgra, w, h, read, to_wanted) {
+        Ok(placed) => {
+            tracing::info!(
+                "live translate: {} in {} ms",
+                placed.len(),
+                t0.elapsed().as_millis()
+            );
+            (Ok(placed_elements(placed)), qr)
+        }
+        Err(e) if stop() => (Err(e), qr),
         Err(e) => {
             tracing::warn!("live translate: {e}");
             (Err(e), qr)
@@ -114,8 +142,8 @@ pub(crate) fn place_lines(
     bgra: &[u8],
     w: u32,
     h: u32,
-    lines: fn(&[u8], u32, u32) -> Lines,
-    translate: fn(&[String]) -> Result<Vec<String>, String>,
+    lines: impl Fn(&[u8], u32, u32) -> Lines,
+    translate: impl Fn(&[String]) -> Result<Vec<String>, String>,
 ) -> Result<Vec<Placed>, String> {
     let found: Vec<(String, [u32; 4])> = lines(bgra, w, h)?
         .into_iter()
@@ -2658,10 +2686,10 @@ mod live {
             &bgra,
             w,
             h,
-            |px, w, h| snapling_translate::paddle::recognize_boxes(&models(), px, w, h),
+            |px, w, h| snapling_translate::paddle::recognize_boxes(&models(), px, w, h, &|| false),
             |texts| {
                 println!("{texts:#?}");
-                snapling_translate::translate_lines(&models(), texts, "ru")
+                snapling_translate::translate_lines(&models(), texts, "ru", &|| false)
             },
         )
         .unwrap();

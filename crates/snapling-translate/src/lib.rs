@@ -1,6 +1,7 @@
 //! Offline ru↔en translation: OPUS-MT (Helsinki-NLP, CC-BY-4.0) exported to ONNX by Xenova,
 //! run with ONNX Runtime. Greedy decoding without a KV cache: fine for OCR-sized texts.
 
+mod keep;
 mod models;
 pub mod music;
 pub mod paddle;
@@ -173,6 +174,35 @@ fn plan(lines: &[String], target: &str) -> Vec<Option<(Lang, Lang)>> {
         .collect()
 }
 
+/// Asked during long work; `true`: nobody needs the result any more, the work ends with an error.
+pub type Stop<'a> = &'a dyn Fn() -> bool;
+
+pub(crate) fn go_on(stop: Stop) -> Result<(), String> {
+    if stop() {
+        Err("stopped".into())
+    } else {
+        Ok(())
+    }
+}
+
+/// Loaded models and paragraphs already translated, by the pair and the text. In memory only.
+struct Translator {
+    models: Vec<(PathBuf, Model)>,
+    known: std::collections::HashMap<(Lang, Lang, String), String>,
+}
+
+static TRANSLATOR: keep::Keep<Translator> = keep::Keep::new();
+const KNOWN: usize = 1000;
+
+/// Some text is not in the wanted language yet: live translation leaves the rest alone.
+pub fn foreign(lines: &[String], target: &str) -> bool {
+    let wanted = LANGS.iter().find(|l| l.0 == target).map_or("ru", |l| l.0);
+    lines
+        .iter()
+        .filter_map(|l| line_lang(l))
+        .any(|l| l != wanted)
+}
+
 /// Each paragraph translated on its own with the offline models, so it can go back where it
 /// was; one that needs no translation comes back as it is.
 /// `target`: the wanted language from the settings. Blocks: call off the UI thread.
@@ -180,49 +210,83 @@ pub fn translate_lines(
     models: &Path,
     lines: &[String],
     target: &str,
+    stop: Stop,
 ) -> Result<Vec<String>, String> {
-    let mut loaded: Vec<(String, Model)> = Vec::new();
-    let mut out = lines.to_vec();
-    let (mut done, mut failed) = (0, None);
-    for ((text, source), way) in out.iter_mut().zip(lines).zip(plan(lines, target)) {
-        let Some((from, to)) = way else {
-            continue;
-        };
-        let path = route(from, to);
-        if path.is_empty() {
-            failed.get_or_insert_with(|| {
-                tf(
-                    "Нет офлайн-перевода {a} → {b}",
-                    &[("a", &lang_name(from)), ("b", &lang_name(to))],
-                )
-            });
-            continue;
-        }
-        if path.iter().any(|d| !d.installed(models)) {
-            failed = Some(t("Скачай модель перевода в окне «Текст и перевод»").into());
-            continue;
-        }
-        for d in path {
-            let name = d.model();
-            if !loaded.iter().any(|(n, _)| *n == name) {
-                loaded.push((name.clone(), Model::load(models, d)?));
+    let fresh = || {
+        Ok(Translator {
+            models: Vec::new(),
+            known: std::collections::HashMap::new(),
+        })
+    };
+    TRANSLATOR.with(stop, fresh, |kept| kept.lines(models, lines, target, stop))
+}
+
+impl Translator {
+    fn lines(
+        &mut self,
+        models: &Path,
+        lines: &[String],
+        target: &str,
+        stop: Stop,
+    ) -> Result<Vec<String>, String> {
+        let mut out = lines.to_vec();
+        let (mut done, mut failed) = (0, None);
+        for ((text, source), way) in out.iter_mut().zip(lines).zip(plan(lines, target)) {
+            let Some((from, to)) = way else {
+                continue;
+            };
+            let path = route(from, to);
+            if path.is_empty() {
+                failed.get_or_insert_with(|| {
+                    tf(
+                        "Нет офлайн-перевода {a} → {b}",
+                        &[("a", &lang_name(from)), ("b", &lang_name(to))],
+                    )
+                });
+                continue;
             }
-            let (_, m) = loaded
-                .iter_mut()
-                .find(|(n, _)| *n == name)
-                .expect("just loaded");
-            *text = m.translate(text)?;
+            if path.iter().any(|d| !d.installed(models)) {
+                failed = Some(t("Скачай модель перевода в окне «Текст и перевод»").into());
+                continue;
+            }
+            done += 1;
+            let key = (from, to, source.clone());
+            if let Some(known) = self.known.get(&key) {
+                text.clone_from(known);
+                continue;
+            }
+            for d in path {
+                let root = models.join(d.model());
+                if !self.models.iter().any(|(r, _)| *r == root) {
+                    if self.models.len() >= 2 {
+                        self.models.remove(0);
+                    }
+                    go_on(stop)?;
+                    self.models.push((root.clone(), Model::load(models, d)?));
+                }
+                let (_, m) = self
+                    .models
+                    .iter_mut()
+                    .find(|(r, _)| *r == root)
+                    .expect("just loaded");
+                *text = m.translate(text, stop)?;
+            }
+            // The model ends labels with a full stop of its own.
+            if !source.trim_end().ends_with(['.', '…'])
+                && text.ends_with('.')
+                && !text.ends_with("..")
+            {
+                text.pop();
+            }
+            if self.known.len() >= KNOWN {
+                self.known.clear();
+            }
+            self.known.insert(key, text.clone());
         }
-        // The model ends labels with a full stop of its own.
-        if !source.trim_end().ends_with(['.', '…']) && text.ends_with('.') && !text.ends_with("..")
-        {
-            text.pop();
+        match failed {
+            Some(e) if done == 0 => Err(e),
+            _ => Ok(out),
         }
-        done += 1;
-    }
-    match failed {
-        Some(e) if done == 0 => Err(e),
-        _ => Ok(out),
     }
 }
 
@@ -1181,7 +1245,7 @@ impl Model {
         })
     }
 
-    pub fn translate(&mut self, text: &str) -> Result<String, String> {
+    pub fn translate(&mut self, text: &str, stop: Stop) -> Result<String, String> {
         let mut out = Vec::new();
         for s in segments(text) {
             let mut done = Vec::new();
@@ -1191,7 +1255,7 @@ impl Model {
                     continue;
                 }
                 for chunk in chunks(&piece, CHUNK) {
-                    done.push(self.sentence(chunk)?);
+                    done.push(self.sentence(chunk, stop)?);
                 }
             }
             out.push(done.join(" "));
@@ -1199,7 +1263,8 @@ impl Model {
         Ok(out.join("\n"))
     }
 
-    fn sentence(&mut self, text: &str) -> Result<String, String> {
+    fn sentence(&mut self, text: &str, stop: Stop) -> Result<String, String> {
+        go_on(stop)?;
         let enc = self.tok.encode(text, true).map_err(err)?;
         let ids: Vec<i64> = enc
             .get_ids()
@@ -1225,6 +1290,7 @@ impl Model {
         let mut out_ids = vec![self.pad];
         let max = (n * 2 + 16).min(512);
         while out_ids.len() < max {
+            go_on(stop)?;
             let t = out_ids.len();
             let out = self
                 .dec
@@ -1271,6 +1337,17 @@ mod tests {
             text.contains("2") && text.contains("3") && text.contains("1.0"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn the_wanted_language_is_left_alone() {
+        let lines = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(!foreign(&lines(&["Привет, мир", "Сохранить", "42"]), "ru"));
+        assert!(!foreign(&lines(&["Save the file"]), "en"));
+        assert!(!foreign(&[], "ru"));
+        assert!(foreign(&lines(&["Привет, мир", "Save the file"]), "ru"));
+        assert!(foreign(&lines(&["Привет"]), "en"));
+        assert!(foreign(&lines(&["Привіт, як справи? Її"]), "ru"));
     }
 
     #[test]
@@ -1579,7 +1656,10 @@ Cancel",
             let t0 = std::time::Instant::now();
             for d in route(from, to) {
                 download(&models, d, &[], &Progress::default()).unwrap();
-                text = Model::load(&models, d).unwrap().translate(&text).unwrap();
+                text = Model::load(&models, d)
+                    .unwrap()
+                    .translate(&text, &|| false)
+                    .unwrap();
             }
             println!("{from}-{to} {:?}: {text}", t0.elapsed());
             assert!(!text.is_empty());
@@ -1589,13 +1669,38 @@ Cancel",
 
 #[cfg(test)]
 mod place_tests {
+    /// What keeping the models and the translations saves:
+    /// `SNAP_MODELS=<models dir> cargo test --release -p snapling-translate kept_models -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn kept_models_live() {
+        let dir = std::path::PathBuf::from(std::env::var("SNAP_MODELS").expect("SNAP_MODELS"));
+        let time = |name: &str, work: &dyn Fn()| {
+            let t0 = std::time::Instant::now();
+            work();
+            println!("{name}: {:?}", t0.elapsed());
+        };
+        let blank = vec![255; 800 * 400 * 4];
+        let read = || {
+            super::paddle::recognize_boxes(&dir, &blank, 800, 400, &|| false).unwrap();
+        };
+        time("read, models loaded", &read);
+        time("read, models kept", &read);
+        let translate = |text: &str| {
+            super::translate_lines(&dir, &[text.to_string()], "ru", &|| false).unwrap();
+        };
+        time("text, model loaded", &|| translate("Save the file now"));
+        time("text, model kept", &|| translate("Open the file now"));
+        time("text, known", &|| translate("Open the file now"));
+    }
+
     /// `SNAP_MODELS=<models dir> cargo test -p snapling-translate translate_lines -- --ignored`
     #[test]
     #[ignore]
     fn translate_lines_keeps_one_result_per_line() {
         let dir = std::path::PathBuf::from(std::env::var("SNAP_MODELS").expect("SNAP_MODELS"));
         let lines = ["Save file".to_string(), "Open settings".to_string()];
-        let got = super::translate_lines(&dir, &lines, "ru").unwrap();
+        let got = super::translate_lines(&dir, &lines, "ru", &|| false).unwrap();
         println!("{got:?}");
         assert_eq!(got.len(), 2);
         assert!(

@@ -2669,15 +2669,14 @@ impl Settings {
                 });
                 divider(ui);
             }
-            if paddle_on {
-                let hint = model_state(installed, paddle::DOWNLOAD_MB);
-                row(ui, t("Модель PaddleOCR"), &hint, |ui| {
-                    if let Some(remove) = self.model_button(ui, paddle::FOLDER, installed) {
-                        action = Some((None, remove));
-                    }
-                });
-                divider(ui);
-            }
+            // Live translation reads with it, whatever reads the text.
+            let hint = model_state(installed, paddle::DOWNLOAD_MB);
+            row(ui, t("Модель PaddleOCR"), &hint, |ui| {
+                if let Some(remove) = self.model_button(ui, paddle::FOLDER, installed) {
+                    action = Some((None, remove));
+                }
+            });
+            divider(ui);
             let title = t("Показывать окно с текстом");
             let hint = t("После распознавания. Текст в любом случае попадает в буфер.");
             let v = &mut self.cfg.ocr.panel;

@@ -130,8 +130,7 @@ impl App {
 impl ApplicationHandler<Reply> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, Reply(seq, lines, qr): Reply) {
         if self.session.set_lookup(seq, lines, qr) {
-            let step = self.session.take_ready().map_or(Step::Stay, Step::Done);
-            self.finish(step, event_loop);
+            self.finish(Step::Stay, event_loop);
         }
     }
 

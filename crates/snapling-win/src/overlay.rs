@@ -674,12 +674,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         }
         WM_LOOKUP => {
             if apply_lookup() {
-                match with(|s| s.session.take_ready()).flatten() {
-                    Some(out) => {
-                        step(hwnd, Step::Done(out));
-                    }
-                    None => invalidate(hwnd, true),
-                }
+                invalidate(hwnd, true);
             }
         }
         WM_UIA => {

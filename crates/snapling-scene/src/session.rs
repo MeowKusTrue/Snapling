@@ -15,8 +15,6 @@ use crate::{
     dim_into,
 };
 
-/// A second Copy this much later is meant: no translation.
-const AGAIN: Duration = Duration::from_secs(1);
 const DIM_SELECT: u32 = 108;
 const DIM_PAINT: u32 = 56;
 
@@ -193,12 +191,8 @@ pub struct Session {
     /// Selection and mode last sent to be read, and the number of that request.
     looked: Option<(Rect, bool)>,
     lookup_seq: u64,
-    /// The last request that got its reply.
-    answered: Option<(Rect, bool)>,
     /// Said next to the selection while it is translated, or why it was not.
     note: Option<String>,
-    /// Copy or Save asked for before the translation arrived.
-    waiting: Option<(Outcome, Instant)>,
     /// The selection holds a QR code.
     qr: bool,
     opts: Options,
@@ -280,9 +274,7 @@ impl Session {
             translate: opts.translate,
             looked: None,
             lookup_seq: 0,
-            answered: None,
             note: None,
-            waiting: None,
             qr: false,
             shot,
             opts,
@@ -669,7 +661,6 @@ impl Session {
         }
         self.looked = key;
         self.lookup_seq += 1;
-        self.answered = None;
         self.note = None;
         self.qr = false;
         self.set_patches(Vec::new());
@@ -713,7 +704,6 @@ impl Session {
             return false;
         };
         self.qr = qr;
-        self.answered = self.looked;
         self.note = None;
         match found {
             _ if !translate => {}
@@ -735,47 +725,6 @@ impl Session {
         }
         self.repaint_all = true;
         true
-    }
-
-    /// The finished selection still waits for its translation.
-    fn translating(&self) -> bool {
-        let rect = self.sel.rect();
-        let Some(r) = rect.filter(|_| self.translate && self.sel.confirmed()) else {
-            return false;
-        };
-        let seen = clip(r, self.bounds());
-        seen.width >= 8 && seen.height >= 8 && self.answered != Some((r, true))
-    }
-
-    /// Holds Copy and Save back until the translation is there; asked again, takes the
-    /// picture as it is. Double clicks and a key held down come quicker and only wait on.
-    fn hold(&mut self, step: Step) -> Step {
-        match step {
-            Step::Done(out @ (Outcome::Copy | Outcome::Save)) if self.translating() => {
-                let now = Instant::now();
-                if let Some((held, at)) = self.waiting
-                    && held == out
-                    && now.duration_since(at) >= AGAIN
-                {
-                    self.waiting = None;
-                    return Step::Done(out);
-                }
-                self.waiting = Some((out, now));
-                self.note = Some(t("Распознаю и перевожу… Ещё раз — без перевода").into());
-                self.repaint_all = true;
-                Step::Stay
-            }
-            step => step,
-        }
-    }
-
-    /// What was held back and can be done now; ask after [`Self::set_lookup`].
-    pub fn take_ready(&mut self) -> Option<Outcome> {
-        if self.translating() {
-            None
-        } else {
-            self.waiting.take().map(|w| w.0)
-        }
     }
 
     fn set_patches(&mut self, patches: Vec<Element>) {
@@ -804,7 +753,6 @@ impl Session {
                     Button::Place => {
                         self.translate = !self.translate;
                         if !self.translate {
-                            self.waiting = None;
                             self.note = None;
                             self.set_patches(Vec::new());
                         }
@@ -861,14 +809,9 @@ impl Session {
 
     pub fn press(&mut self, p: Point, mods: Mods) -> Step {
         self.mouse = p;
-        let held = self.waiting.take();
         self.update_hover(p);
         if let Some(c) = crate::button_at(&self.layout, p) {
-            let step = self.control(c);
-            if matches!(step, Step::Done(_)) {
-                self.waiting = held;
-            }
-            return self.hold(step);
+            return self.control(c);
         }
         if let Some(g) = self.layout.grip.filter(|g| g.contains(p)) {
             self.rail_grab = Some(Point {
@@ -985,7 +928,7 @@ impl Session {
         };
         let instant = self.opts.instant.then_some(Outcome::Copy);
         match self.opts.auto.or(instant).filter(|_| selected) {
-            Some(out) => self.hold(Step::Done(out)),
+            Some(out) => Step::Done(out),
             None => Step::Stay,
         }
     }
@@ -999,7 +942,6 @@ impl Session {
         self.lasso.clear();
         self.stroke.clear();
         self.armed = false;
-        self.waiting = None;
         self.rail_open = false;
         self.update_hover(self.mouse);
         Step::Stay
@@ -1014,7 +956,7 @@ impl Session {
             return self.press(p, mods);
         }
         if self.sel.hit(p, 0) == Hit::Inside {
-            self.hold(Step::Done(Outcome::Copy))
+            Step::Done(Outcome::Copy)
         } else {
             Step::Stay
         }
@@ -1071,9 +1013,30 @@ impl Session {
         }
     }
 
+    /// Copy and Save take what is on the screen at once: a drag still held ends here, and a
+    /// translation still being made is not waited for.
     pub fn key(&mut self, key: Key, mods: Mods) -> Step {
-        let step = self.key_step(key, mods);
-        self.hold(step)
+        let copy = mods.ctrl && matches!(key, Key::Char('c' | 'C'));
+        let take = copy || key == Key::Enter || mods.ctrl && matches!(key, Key::Char('s' | 'S'));
+        if take && self.pen.typing.is_none() {
+            if self.armed || self.pen.live.is_some() || !self.stroke.is_empty() {
+                let step = self.release();
+                if step != Step::Stay {
+                    return step;
+                }
+            }
+            // Ctrl+C is for the picture, the color has C alone: what a click would pick.
+            let bare = self.sel.rect().is_none() && self.pen.history.doc.elements.is_empty();
+            if copy
+                && !mods.shift
+                && !self.pen.picker
+                && bare
+                && let Some(r) = self.chain.current()
+            {
+                self.sel.set_rect(r);
+            }
+        }
+        self.key_step(key, mods)
     }
 
     /// Enter or Ctrl+C with drawings and nothing selected: the monitor under the cursor.
@@ -1092,7 +1055,6 @@ impl Session {
         let step = if mods.shift { 10 } else { 1 };
         let drawn = self.sel.rect().is_none() && !self.pen.history.doc.elements.is_empty();
         match key {
-            Key::Escape if self.waiting.take().is_some() => Step::Stay,
             Key::Escape if self.pen.tool.take().is_some() => Step::Stay,
             Key::Escape => Step::Cancel,
             Key::Enter if confirmed => Step::Done(Outcome::Copy),
@@ -1365,47 +1327,36 @@ mod tests {
     }
 
     #[test]
-    fn enter_waits_for_the_translation() {
-        let opts = Options {
-            translate: true,
-            ..Options::default()
+    fn copy_never_waits() {
+        let ctrl = Mods { ctrl: true, ..NONE };
+        let copy = Step::Done(Outcome::Copy);
+        let start = |translate| {
+            session(Options {
+                translate,
+                loupe: true,
+                ..Options::default()
+            })
         };
-        let mut s = session(opts);
+        // The translation is still being made.
+        let mut s = start(true);
         drag(&mut s, pt(20, 30), pt(120, 80));
-        let look = s.take_lookup().expect("read");
-        assert_eq!(s.key(Key::Enter, NONE), Step::Stay);
-        assert_eq!(s.take_ready(), None);
-        assert!(s.set_lookup(look.seq, Ok(Vec::new()), false));
-        assert_eq!(s.take_ready(), Some(Outcome::Copy));
-    }
-
-    #[test]
-    fn a_failed_translation_does_not_swallow_the_copy() {
-        let mut s = session(Options {
-            translate: true,
-            ..Options::default()
-        });
-        drag(&mut s, pt(20, 30), pt(120, 80));
-        let look = s.take_lookup().expect("read");
-        assert_eq!(
-            s.key(Key::Char('c'), Mods { ctrl: true, ..NONE }),
-            Step::Stay
-        );
-        assert!(s.set_lookup(look.seq, Err("no model".into()), false));
-        assert_eq!(s.take_ready(), Some(Outcome::Copy));
-    }
-
-    #[test]
-    fn a_second_enter_copies_without_the_translation() {
-        let mut s = session(Options {
-            translate: true,
-            ..Options::default()
-        });
-        drag(&mut s, pt(20, 30), pt(120, 80));
-        assert_eq!(s.key(Key::Enter, NONE), Step::Stay);
-        assert_eq!(s.key(Key::Enter, NONE), Step::Stay, "a key held down");
-        s.waiting.as_mut().unwrap().1 -= AGAIN;
-        assert_eq!(s.key(Key::Enter, NONE), Step::Done(Outcome::Copy));
+        assert!(s.take_lookup().is_some());
+        assert_eq!(s.key(Key::Char('c'), ctrl), copy);
+        // The button of the mouse is still down: the picture, not the color under it.
+        for key in [(Key::Char('c'), ctrl), (Key::Enter, NONE)] {
+            let mut s = start(false);
+            s.press(pt(20, 30), NONE);
+            s.moved(pt(120, 80), NONE);
+            assert_eq!(s.key(key.0, key.1), copy);
+            let r = s.sel.rect().expect("selected");
+            assert_eq!((r.left, r.top, r.width, r.height), (20, 30, 100, 50));
+            assert_eq!(s.release(), Step::Stay);
+        }
+        // Nothing selected yet: what is lit up under the cursor.
+        let mut s = start(false);
+        s.moved(pt(50, 50), NONE);
+        assert_eq!(s.key(Key::Char('c'), ctrl), copy);
+        assert!(s.result(Outcome::Copy).is_some());
     }
 
     #[test]

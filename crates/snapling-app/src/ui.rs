@@ -287,7 +287,7 @@ pub fn init(cc: &eframe::CreationContext<'_>) {
 
 /// Debug builds: plays the file `SNAP_MOUSE` as mouse input, one line a frame: `m x y` moves,
 /// `d` presses, `u` releases, `s dy` scrolls, `w` waits. The file is emptied when taken, so more can follow.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, windows))]
 pub fn scripted_mouse(ctx: &egui::Context, raw: &mut egui::RawInput) {
     use std::collections::VecDeque;
     static LEFT: std::sync::Mutex<(VecDeque<String>, egui::Pos2)> =

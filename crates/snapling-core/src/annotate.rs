@@ -574,6 +574,21 @@ fn square(a: Pt, p: Pt) -> Pt {
     }
 }
 
+/// `patch` meets something that hides: its translated words move and could come out beside it.
+pub fn under_cover<'a>(patch: &Element, drawn: impl IntoIterator<Item = &'a Element>) -> bool {
+    let (a, b) = bounds(patch);
+    drawn.into_iter().any(|e| {
+        let (c, d) = bounds(e);
+        matches!(
+            e.kind,
+            Kind::Redact(..) | Kind::Blur(..) | Kind::Pixelate(..)
+        ) && a.x < d.x
+            && c.x < b.x
+            && a.y < d.y
+            && c.y < b.y
+    })
+}
+
 /// Corners of the box around the element's points, widened by its stroke.
 pub fn bounds(e: &Element) -> (Pt, Pt) {
     let (pts, pad): (Vec<Pt>, f32) = match &e.kind {
@@ -1378,20 +1393,114 @@ pub fn patch_px(text: &str, w: f32, h: f32) -> f32 {
     }
 }
 
+/// `text` holds the lines of the box from the top, one per `\n`; empty ones keep the step.
 fn patch_text(pm: &mut PixmapMut<'_>, a: Pt, b: Pt, text: &str, ink: [u8; 3]) {
     let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
     let (w, h) = ((a.x - b.x).abs(), (a.y - b.y).abs());
-    let px = patch_px(text, w, h);
-    let (_, th) = text_size(text, px);
-    let at = Pt {
-        x: x0 + w * 0.01,
-        y: y0 + (h - th) / 2.0,
+    let slot = h / text.split('\n').count() as f32;
+    let widest = text
+        .split('\n')
+        .max_by(|a, b| text_size(a, 100.0).0.total_cmp(&text_size(b, 100.0).0))
+        .unwrap_or(text);
+    let px = patch_px(widest, w, slot);
+    for (i, line) in text.split('\n').enumerate() {
+        let (_, th) = text_size(line, px);
+        let at = Pt {
+            x: x0 + w * 0.01,
+            y: y0 + i as f32 * slot + (slot - th) / 2.0,
+        };
+        let Some(path) = with_family("", |fonts| text_path_fonts(fonts, line, at, px)) else {
+            continue;
+        };
+        let id = Transform::identity();
+        pm.fill_path(&path, &paint(ink, 255), FillRule::Winding, id, None);
+    }
+}
+
+/// Text and size of a patch over a paragraph of `n` lines in a `w` × `h` box, at one font size:
+/// wrapped in the box, else growing right up to `max_w` or down up to `max_h`, and only then
+/// shrinking.
+pub fn patch_layout(
+    text: &str,
+    [w, h]: [f32; 2],
+    [max_w, max_h]: [f32; 2],
+    n: usize,
+) -> (String, f32, f32) {
+    let step = h / n.max(1) as f32;
+    let full = (step * 0.78).max(6.0);
+    let mut px = full;
+    loop {
+        let pitch = step * px / full;
+        for (wide, tall) in [(w, h), (max_w, h), (w, max_h)] {
+            let fits = text
+                .split(' ')
+                .all(|word| text_size(word, px).0 <= wide * 0.98);
+            let lines = wrap_text("", text, px, wide * 0.98);
+            let count = lines.split('\n').count();
+            let need = count as f32 * pitch;
+            // At the smallest size whatever does not fit goes down.
+            if (fits && need <= tall + 0.5) || px <= 6.0 {
+                let height = if count == 1 { h } else { h.max(need) };
+                let slots = if n <= 1 && count == 1 {
+                    1
+                } else {
+                    ((height / pitch + 0.25) as usize).max(count)
+                };
+                let used = lines
+                    .split('\n')
+                    .map(|l| text_size(l, px).0)
+                    .fold(0.0, f32::max);
+                let width = (used / 0.98).min(wide).max(w);
+                return (lines + &"\n".repeat(slots - count), width, height);
+            }
+        }
+        px = (px * 0.92).max(6.0);
+    }
+}
+
+/// How far the box `[x, y, w, h]` of a BGRA picture can grow over plain background:
+/// `[width, height]`, each with the other side as it is.
+pub fn free_space(bgra: &[u8], w: u32, h: u32, b: [u32; 4], bg: [u8; 3]) -> [u32; 2] {
+    let plain = |x: u32, y: u32| {
+        let i = (y as usize * w as usize + x as usize) * 4;
+        let diff: u32 = (0..3)
+            .map(|c| u32::from(bgra[i + 2 - c].abs_diff(bg[c])))
+            .sum();
+        diff <= 24
     };
-    let Some(path) = with_family("", |fonts| text_path_fonts(fonts, text, at, px)) else {
-        return;
-    };
-    let id = Transform::identity();
-    pm.fill_path(&path, &paint(ink, 255), FillRule::Winding, id, None);
+    let [x, y, bw, bh] = b;
+    let (x1, y1) = ((x + bw).min(w), (y + bh).min(h));
+    let mut right = x1;
+    while right < w && (y..y1).all(|j| plain(right, j)) {
+        right += 1;
+    }
+    let mut bottom = y1;
+    while bottom < h && (x..x1).all(|i| plain(i, bottom)) {
+        bottom += 1;
+    }
+    // Two pixels short of whatever stopped it.
+    [
+        right.saturating_sub(x + 2).max(bw),
+        bottom.saturating_sub(y + 2).max(bh),
+    ]
+}
+
+/// Translated patches stand in for the picture's own text, so they lie under everything the
+/// user drew. All backgrounds first: a grown box never covers a neighbour's words.
+pub fn draw_patches<'a>(
+    pm: &mut PixmapMut<'_>,
+    elements: impl IntoIterator<Item = &'a Element> + Clone,
+) {
+    for e in elements.clone() {
+        if let Kind::Patch(a, b, ..) = &e.kind {
+            redact(pm, *a, *b, e.color);
+        }
+    }
+    for e in elements {
+        if let Kind::Patch(a, b, text, ink) = &e.kind {
+            patch_text(pm, *a, *b, text, *ink);
+        }
+    }
 }
 
 fn redact(pm: &mut PixmapMut<'_>, a: Pt, b: Pt, color: [u8; 3]) {
@@ -1510,9 +1619,12 @@ pub fn pixmap_from_bgra(bgra: &[u8], w: u32, h: u32) -> Option<Pixmap> {
 /// Base + all elements, uncropped (the editor shows the crop as a dimmed frame).
 pub fn compose(base: &Pixmap, doc: &Doc) -> Pixmap {
     let mut pm = doc.image(base).clone();
+    draw_patches(&mut pm.as_mut(), &doc.elements);
     spotlight(&mut pm, &doc.elements);
     for e in &doc.elements {
-        draw(&mut pm.as_mut(), e);
+        if !matches!(e.kind, Kind::Patch(..)) {
+            draw(&mut pm.as_mut(), e);
+        }
     }
     pm
 }
@@ -1955,6 +2067,21 @@ mod tests {
         assert_eq!(ink, [200, 20, 30]);
         let (bg, ink) = patch_colors(&vec![255; (w * h * 4) as usize], w, h, [0, 0, 40, 20]);
         assert_eq!((bg, ink), ([255, 255, 255], [0, 0, 0]));
+    }
+
+    #[test]
+    fn a_redaction_covers_the_translation_added_after_it() {
+        let patch = Kind::Patch(p(0.0, 0.0), p(60.0, 20.0), "secret".into(), [0, 0, 0]);
+        let doc = Doc {
+            elements: vec![el(Kind::Redact(p(10.0, 0.0), p(40.0, 20.0))), el(patch)],
+            ..Doc::default()
+        };
+        let pm = compose(&base(), &doc);
+        for x in 10..40 {
+            for y in 0..20 {
+                assert_eq!(px(&pm, x, y), [255, 59, 48, 255], "{x} {y}");
+            }
+        }
     }
 
     #[test]

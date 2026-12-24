@@ -214,14 +214,76 @@ fn lines(mut found: Vec<(Area, String)>) -> String {
             _ => rows.push(vec![item]),
         }
     }
-    rows.iter_mut()
-        .map(|row| {
-            row.sort_by_key(|(b, _)| b.x);
-            let parts: Vec<&str> = row.iter().map(|(_, s)| s.trim()).collect();
-            parts.join(" ")
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    for row in &mut rows {
+        row.sort_by_key(|(b, _)| b.x);
+    }
+    columns(&rows).join("\n")
+}
+
+type Row = Vec<(Area, String)>;
+
+/// A wide gap between two long stretches of a row: text columns, not the cells of a table.
+fn gutter(row: &Row) -> Option<(u32, u32)> {
+    let right = |b: &Area| b.x + b.w;
+    row.windows(2).find_map(|pair| {
+        let (a, b) = (pair[0].0, pair[1].0);
+        let h = a.h.max(b.h);
+        let left = right(&a).saturating_sub(row[0].0.x);
+        let rest = right(&row[row.len() - 1].0).saturating_sub(b.x);
+        let wide = b.x >= right(&a) + h * 3 / 2 && left >= h * 10 && rest >= h * 10;
+        wide.then(|| (right(&a), b.x))
+    })
+}
+
+/// Rows as lines of text; where one gap repeats in three rows or more, column by column.
+fn columns(rows: &[Row]) -> Vec<String> {
+    let line = |row: &Row| {
+        let parts: Vec<&str> = row.iter().map(|(_, s)| s.trim()).collect();
+        parts.join(" ")
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < rows.len() {
+        let Some(mut gap) = gutter(&rows[i]) else {
+            out.push(line(&rows[i]));
+            i += 1;
+            continue;
+        };
+        let (mut j, mut both) = (i + 1, 1);
+        while j < rows.len() {
+            match gutter(&rows[j]) {
+                Some(next) if next.0 < gap.1 && gap.0 < next.1 => {
+                    gap = (gap.0.max(next.0), gap.1.min(next.1));
+                    both += 1;
+                }
+                _ if rows[j]
+                    .iter()
+                    .all(|(b, _)| b.x + b.w <= gap.1 || b.x >= gap.0) => {}
+                _ => break,
+            }
+            j += 1;
+        }
+        if both < 3 {
+            out.extend(rows[i..j].iter().map(line));
+        } else {
+            let mid = (gap.0 + gap.1) / 2;
+            for first in [true, false] {
+                let side: Vec<Row> = rows[i..j]
+                    .iter()
+                    .map(|row| {
+                        row.iter()
+                            .filter(|(b, _)| (b.x < mid) == first)
+                            .cloned()
+                            .collect::<Row>()
+                    })
+                    .filter(|row| !row.is_empty())
+                    .collect();
+                out.extend(columns(&side));
+            }
+        }
+        i = j;
+    }
+    out
 }
 
 /// Recognized lines joined with `\n`; empty when there is no text. Blocks: call off the UI thread.
@@ -316,6 +378,19 @@ mod tests {
             (area(0, 40), "снизу".to_string()),
         ];
         assert_eq!(lines(found), "привет мир\nснизу");
+    }
+
+    #[test]
+    fn columns_are_read_one_after_another_and_tables_by_rows() {
+        let item = |x, y, w, s: &str| (Area { x, y, w, h: 20 }, s.to_string());
+        let text: Vec<_> = (0..3)
+            .flat_map(|i| [item(0, i * 30, 300, "l"), item(400, i * 30, 300, "r")])
+            .collect();
+        assert_eq!(lines(text), "l\nl\nl\nr\nr\nr");
+        let table: Vec<_> = (0..3)
+            .flat_map(|i| [item(0, i * 30, 60, "a"), item(400, i * 30, 60, "b")])
+            .collect();
+        assert_eq!(lines(table), "a b\na b\na b");
     }
 
     fn distance(a: &str, b: &str) -> usize {

@@ -58,8 +58,9 @@ def tokens(src):
 
 def code_part(path):
     src = open(path, encoding='utf-8').read()
-    cut = src.find('#[cfg(test)]')
-    return src if cut < 0 else src[:cut]
+    # Test modules may sit in the middle; one ends at the brace in the first column.
+    test = r'^#\[cfg\((?:all\()?test\b[^\n]*\n(?:#\[[^\n]*\n)*(?:pub(?:\([^)]*\))?\s+)?mod\b.*?^\}'
+    return re.sub(test, '', src, flags=re.M | re.S)
 
 
 def strings():

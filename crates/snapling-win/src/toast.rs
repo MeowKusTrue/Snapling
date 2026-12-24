@@ -14,8 +14,11 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromPoint, SelectObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetCursorPos, GetWindowRect, HWND_TOPMOST, IDC_ARROW,
     KillTimer, LoadCursorW, MA_NOACTIVATE, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
@@ -212,6 +215,13 @@ pub fn show(img: Option<Image>, kind: ToastKind, title: String, sub: String, on_
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = KillTimer(Some(hwnd), 1);
         let _ = KillTimer(Some(hwnd), 2);
+    }
+    arm(hwnd, kind);
+}
+
+/// Starts the timer of `kind` over.
+fn arm(hwnd: HWND, kind: ToastKind) {
+    unsafe {
         match kind {
             ToastKind::Error { .. } => {}
             ToastKind::Progress { .. } => {
@@ -224,6 +234,17 @@ pub fn show(img: Option<Image>, kind: ToastKind, title: String, sub: String, on_
                 SetTimer(Some(hwnd), 1, LIFE_MS.load(Ordering::Relaxed), None);
             }
         }
+    }
+}
+
+fn set_hover(hwnd: HWND, hover: Option<ToastAction>) {
+    let changed = STATE.with(|s| {
+        s.borrow_mut()
+            .as_mut()
+            .is_some_and(|s| std::mem::replace(&mut s.hover, hover) != hover)
+    });
+    if changed {
+        render(hwnd);
     }
 }
 
@@ -479,14 +500,20 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
         }
         WM_MOUSEMOVE => {
-            let hover = action_at(lp);
-            let changed = STATE.with(|s| {
-                s.borrow_mut()
-                    .as_mut()
-                    .is_some_and(|s| std::mem::replace(&mut s.hover, hover) != hover)
-            });
-            if changed {
-                render(hwnd);
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            let _ = unsafe { TrackMouseEvent(&mut track) };
+            set_hover(hwnd, action_at(lp));
+        }
+        // The full life again after the pointer leaves.
+        WM_MOUSELEAVE => {
+            set_hover(hwnd, None);
+            if let Some(kind) = STATE.with(|s| s.borrow().as_ref().map(|s| s.kind)) {
+                arm(hwnd, kind);
             }
         }
         WM_TIMER if wp.0 == 2 => poll_progress(hwnd),

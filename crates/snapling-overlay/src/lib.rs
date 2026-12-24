@@ -21,10 +21,11 @@ use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 const DOUBLE_CLICK_MS: u128 = 400;
 
-/// Reads a finished selection: translated lines and whether a QR code is in it.
-pub type LookupFn = fn(&[u8], u32, u32, bool) -> (Vec<Element>, bool);
+/// Reads a finished selection: translated lines or why there are none, and whether a QR code
+/// is in it.
+pub type LookupFn = fn(&[u8], u32, u32, bool) -> (Result<Vec<Element>, String>, bool);
 
-struct Reply(u64, Vec<Element>, bool);
+struct Reply(u64, Result<Vec<Element>, String>, bool);
 
 struct App {
     session: Session,
@@ -129,7 +130,8 @@ impl App {
 impl ApplicationHandler<Reply> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, Reply(seq, lines, qr): Reply) {
         if self.session.set_lookup(seq, lines, qr) {
-            self.finish(Step::Stay, event_loop);
+            let step = self.session.take_ready().map_or(Step::Stay, Step::Done);
+            self.finish(step, event_loop);
         }
     }
 
@@ -195,7 +197,7 @@ impl ApplicationHandler<Reply> for App {
                         self.last_click = Some(now);
                         let p = self.session.mouse();
                         if double {
-                            self.session.double_click(p)
+                            self.session.double_click(p, self.mods)
                         } else {
                             self.session.press(p, self.mods)
                         }

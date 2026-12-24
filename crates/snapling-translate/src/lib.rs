@@ -42,11 +42,20 @@ pub fn lang_name(code: &str) -> &'static str {
 /// Language by its alphabet. Latin scripts look alike, so they all read as English.
 pub fn detect(text: &str) -> Lang {
     let (mut cyr, mut uk, mut lat, mut han, mut kana, mut hangul) = (0, 0, 0, 0, 0, 0);
+    let (mut i, mut ru) = (0, false);
     for c in text.chars() {
         match c {
-            'і' | 'ї' | 'є' | 'ґ' | 'І' | 'Ї' | 'Є' | 'Ґ' => {
+            'і' | 'І' => {
+                cyr += 1;
+                i += 1;
+            }
+            'ї' | 'є' | 'ґ' | 'Ї' | 'Є' | 'Ґ' => {
                 cyr += 1;
                 uk += 1;
+            }
+            'ы' | 'э' | 'ъ' | 'ё' | 'Ы' | 'Э' | 'Ъ' | 'Ё' => {
+                cyr += 1;
+                ru = true;
             }
             '\u{400}'..='\u{4FF}' => cyr += 1,
             'a'..='z' | 'A'..='Z' => lat += 1,
@@ -55,6 +64,10 @@ pub fn detect(text: &str) -> Lang {
             '\u{4E00}'..='\u{9FFF}' => han += 1,
             _ => {}
         }
+    }
+    // One «і» in a longer text is a typo or an OCR slip, not Ukrainian.
+    if !ru && (i >= 2 || cyr < 12) {
+        uk += i;
     }
     let top = [cyr, lat, han + kana, hangul]
         .into_iter()
@@ -96,60 +109,296 @@ pub fn route(from: &str, to: &str) -> Vec<&'static Direction> {
     }
 }
 
-/// OCR lines → sentences-ish: a line is glued to the next one when it does not end a
-/// sentence and the next starts lowercase (a wrapped sentence), otherwise kept apart
-/// (menus, labels).
-/// Each OCR line translated on its own with the offline models, so it can go back where it was.
+/// Not to be translated: a link, an address, a path, a version or a date in digits.
+fn literal(word: &str) -> bool {
+    let w = word.trim_matches(|c| "()[]<>{}\"'«»,;.".contains(c));
+    w.contains("://")
+        || w.starts_with("www.")
+        || w.split_once('@')
+            .is_some_and(|(a, b)| !a.is_empty() && b.contains('.'))
+        || w.contains('\\')
+        || ["/", "~/", "./"]
+            .iter()
+            .any(|p| w.len() > p.len() && w.starts_with(p))
+        || w.matches('/').count() >= 2
+        || w.get(1..3) == Some(":/")
+        || w.matches('.').count() >= 2
+            && w.trim_start_matches(['v', 'V'])
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b'.')
+}
+
+/// Runs of words, the literal ones apart from the rest.
+fn pieces(text: &str) -> Vec<(bool, String)> {
+    let mut out: Vec<(bool, String)> = Vec::new();
+    for word in text.split_whitespace() {
+        let kept = literal(word);
+        match out.last_mut() {
+            Some((k, run)) if *k == kept => {
+                run.push(' ');
+                run.push_str(word);
+            }
+            _ => out.push((kept, word.to_string())),
+        }
+    }
+    out
+}
+
+/// Language of the words to translate; `None`: there are none.
+fn line_lang(text: &str) -> Option<Lang> {
+    let words: Vec<String> = pieces(text)
+        .into_iter()
+        .filter_map(|(kept, s)| (!kept).then_some(s))
+        .collect();
+    let words = words.join(" ");
+    words
+        .chars()
+        .any(char::is_alphabetic)
+        .then(|| detect(&words))
+}
+
+/// Which paragraphs to translate and into what. Those already in the wanted language stay,
+/// unless all of them are.
+fn plan(lines: &[String], target: &str) -> Vec<Option<(Lang, Lang)>> {
+    let wanted = LANGS.iter().find(|l| l.0 == target).map_or("ru", |l| l.0);
+    let langs: Vec<Option<Lang>> = lines.iter().map(|l| line_lang(l)).collect();
+    let foreign = langs.iter().flatten().any(|&l| l != wanted);
+    langs
+        .into_iter()
+        .map(|from| {
+            from.filter(|&f| !(foreign && f == wanted))
+                .map(|f| (f, target_for(f, wanted)))
+        })
+        .collect()
+}
+
+/// Each paragraph translated on its own with the offline models, so it can go back where it
+/// was; one that needs no translation comes back as it is.
 /// `target`: the wanted language from the settings. Blocks: call off the UI thread.
 pub fn translate_lines(
     models: &Path,
     lines: &[String],
     target: &str,
 ) -> Result<Vec<String>, String> {
-    let from = detect(&lines.join("\n"));
-    let to = target_for(from, target);
-    let path = route(from, to);
-    if path.is_empty() {
-        return Err(tf(
-            "Нет офлайн-перевода {a} → {b}",
-            &[("a", &lang_name(from)), ("b", &lang_name(to))],
-        ));
-    }
-    if path.iter().any(|d| !d.installed(models)) {
-        return Err(t("Скачай модель перевода в окне «Текст и перевод»").into());
-    }
-    let mut steps = path
-        .iter()
-        .map(|d| Model::load(models, d))
-        .collect::<Result<Vec<_>, _>>()?;
-    lines
-        .iter()
-        .map(|line| {
-            steps
+    let mut loaded: Vec<(String, Model)> = Vec::new();
+    let mut out = lines.to_vec();
+    let (mut done, mut failed) = (0, None);
+    for ((text, source), way) in out.iter_mut().zip(lines).zip(plan(lines, target)) {
+        let Some((from, to)) = way else {
+            continue;
+        };
+        let path = route(from, to);
+        if path.is_empty() {
+            failed.get_or_insert_with(|| {
+                tf(
+                    "Нет офлайн-перевода {a} → {b}",
+                    &[("a", &lang_name(from)), ("b", &lang_name(to))],
+                )
+            });
+            continue;
+        }
+        if path.iter().any(|d| !d.installed(models)) {
+            failed = Some(t("Скачай модель перевода в окне «Текст и перевод»").into());
+            continue;
+        }
+        for d in path {
+            let name = d.model();
+            if !loaded.iter().any(|(n, _)| *n == name) {
+                loaded.push((name.clone(), Model::load(models, d)?));
+            }
+            let (_, m) = loaded
                 .iter_mut()
-                .try_fold(line.clone(), |text, m| m.translate(&text))
-        })
-        .collect()
+                .find(|(n, _)| *n == name)
+                .expect("just loaded");
+            *text = m.translate(text)?;
+        }
+        // The model ends labels with a full stop of its own.
+        if !source.trim_end().ends_with(['.', '…']) && text.ends_with('.') && !text.ends_with("..")
+        {
+            text.pop();
+        }
+        done += 1;
+    }
+    match failed {
+        Some(e) if done == 0 => Err(e),
+        _ => Ok(out),
+    }
 }
 
+/// Starts a list item: a bullet or a number.
+fn list_item(line: &str) -> bool {
+    if line.starts_with(['•', '▪', '◦', '‣']) {
+        return true;
+    }
+    // OCR reads a small bullet as a full stop.
+    if let Some(rest) = line.strip_prefix(['.', '·'])
+        && rest.starts_with(|c: char| c == ' ' || c.is_uppercase())
+    {
+        return true;
+    }
+    let Some((head, _)) = line.split_once(' ') else {
+        return false;
+    };
+    matches!(head, "·" | "*" | "-" | "–" | "—")
+        || head.strip_suffix(['.', ')']).is_some_and(|n| {
+            (1..=3).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit())
+                || n.chars().count() == 1 && head.ends_with(')')
+        })
+}
+
+/// A hyphen at the break that belongs to the word: «кто-то», «из-за», «по-русски».
+fn compound(head: &str, line: &str) -> bool {
+    let a = head
+        .rsplit(|c: char| !c.is_alphabetic())
+        .next()
+        .unwrap_or("")
+        .to_lowercase();
+    let b: String = line
+        .chars()
+        .take_while(|c| c.is_alphabetic())
+        .collect::<String>()
+        .to_lowercase();
+    const ASKING: &str = "кто что где как когда куда откуда какой какая какое какие какого какому \
+                          каким каком каких какую чей чья чьё чьи почему зачем сколько кого кому \
+                          чего чему кем чем";
+    match b.as_str() {
+        // Digits before the hyphen: a range.
+        _ if a.is_empty() => true,
+        "то" | "либо" | "нибудь" => ASKING.split_whitespace().any(|w| w == a),
+        "таки" => true,
+        "за" | "под" => a == "из",
+        _ if a == "по" => {
+            b.ends_with("ски")
+                || b.ends_with("цки")
+                || [
+                    "моему",
+                    "твоему",
+                    "своему",
+                    "нашему",
+                    "вашему",
+                    "новому",
+                    "другому",
+                ]
+                .contains(&b.as_str())
+        }
+        _ => (a == "во" || a == "в") && (b.ends_with("ых") || b.ends_with("их")),
+    }
+}
+
+/// Appends a wrapped line to `prev`, mending a word hyphenated at the break.
+pub fn join_wrapped(prev: &mut String, line: &str) {
+    match prev.strip_suffix('-') {
+        Some(head) if head.ends_with(char::is_alphanumeric) => {
+            // A capital after the hyphen: «Нью-Йорк», «Wi-Fi».
+            if !compound(head, line) && !line.starts_with(char::is_uppercase) {
+                prev.pop();
+            }
+        }
+        _ => prev.push(' '),
+    }
+    prev.push_str(line);
+}
+
+/// The whole text as one line.
+pub fn one_line(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if out.is_empty() {
+            out = line;
+        } else if !line.is_empty() {
+            join_wrapped(&mut out, &line);
+        }
+    }
+    out
+}
+
+/// OCR lines → sentences-ish: a line is glued to the next one when it does not end a
+/// sentence and the next starts lowercase (a wrapped sentence), otherwise kept apart
+/// (menus, labels, list items).
 pub fn segments(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let glue = out.last().is_some_and(|prev| {
             !prev.ends_with(['.', '!', '?', ':', ';', '…'])
+                && !list_item(line)
                 && line.chars().next().is_some_and(char::is_lowercase)
         });
         match out.last_mut() {
-            Some(prev) if glue => {
-                if prev.ends_with('-') {
-                    prev.pop();
-                } else {
-                    prev.push(' ');
-                }
-                prev.push_str(line);
-            }
+            Some(prev) if glue => join_wrapped(prev, line),
             _ => out.push(line.to_string()),
         }
+    }
+    out
+}
+
+/// Line `i` goes on the paragraph made of `para`.
+fn continues(lines: &[(String, [u32; 4])], para: &[usize], i: usize) -> bool {
+    let rect = |i: usize| lines[i].1.map(|v| v as f32);
+    let last = para[para.len() - 1];
+    let ([x, y, w, h], [px, py, pw, ph]) = (rect(i), rect(last));
+    let (prev, text) = (lines[last].0.trim(), lines[i].0.trim());
+    let gap = y - (py + ph);
+    let even = para.len() < 2 || {
+        let before = rect(para[para.len() - 2])[1];
+        ((y - py) - (py - before)).abs() <= ph * 0.35
+    };
+    // A full line wraps into the next one; buttons and menu items are short.
+    let word = text.split_whitespace().next().unwrap_or("").chars().count() as f32;
+    let word = w * word / text.chars().count().max(1) as f32;
+    let widest = para.iter().map(|&i| rect(i)[2]).fold(w, f32::max);
+    // The next word had no room left: separate rows of a list end anywhere.
+    let full = pw >= ph * 12.0 && w <= pw * 1.15 && pw + word >= widest;
+    let wraps = !prev.ends_with(['.', '!', '?', ':', ';', '…'])
+        && (text.starts_with(char::is_lowercase) || full);
+    h < ph * 1.3
+        && ph < h * 1.3
+        && (x - px).abs() <= ph * 0.6
+        && gap > -ph * 0.5
+        && gap <= ph.max(h)
+        && even
+        && !list_item(text)
+        && wraps
+}
+
+/// OCR lines with boxes `[x, y, w, h]` → paragraphs as indices of lines, top to bottom.
+/// Columns stay apart: their left edges differ.
+pub fn paragraphs(lines: &[(String, [u32; 4])]) -> Vec<Vec<usize>> {
+    let mut order: Vec<usize> = (0..lines.len()).collect();
+    order.sort_by_key(|&i| (lines[i].1[1], lines[i].1[0]));
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    for i in order {
+        match out.iter().rposition(|p| continues(lines, p, i)) {
+            Some(k) => out[k].push(i),
+            None => out.push(vec![i]),
+        }
+    }
+    out
+}
+
+/// The encoder takes 500 tokens: longer text goes in pieces of this many characters.
+const CHUNK: usize = 400;
+
+/// Cuts at the last sentence end that fits, else at a space.
+fn chunks(text: &str, max: usize) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = text.trim();
+    while let Some((cut, _)) = rest.char_indices().nth(max) {
+        let head = &rest[..cut];
+        let sentence = head.char_indices().rev().find_map(|(i, c)| {
+            let end = i + c.len_utf8();
+            let stop = "。！？".contains(c) || ".!?…".contains(c) && rest[end..].starts_with(' ');
+            stop.then_some(end)
+        });
+        let end = sentence
+            .or_else(|| head.rfind(char::is_whitespace))
+            .filter(|&e| e > 0)
+            .unwrap_or(cut);
+        out.push(rest[..end].trim_end());
+        rest = rest[end..].trim_start();
+    }
+    if !rest.is_empty() {
+        out.push(rest);
     }
     out
 }
@@ -880,7 +1129,17 @@ impl Model {
     pub fn translate(&mut self, text: &str) -> Result<String, String> {
         let mut out = Vec::new();
         for s in segments(text) {
-            out.push(self.sentence(&s)?);
+            let mut done = Vec::new();
+            for (kept, piece) in pieces(&s) {
+                if kept || !piece.chars().any(char::is_alphabetic) {
+                    done.push(piece);
+                    continue;
+                }
+                for chunk in chunks(&piece, CHUNK) {
+                    done.push(self.sentence(chunk)?);
+                }
+            }
+            out.push(done.join(" "));
         }
         Ok(out.join("\n"))
     }
@@ -1116,6 +1375,61 @@ mod tests {
                 "Правка"
             ]
         );
+    }
+
+    #[test]
+    fn long_text_is_cut_without_loss() {
+        let text = "Первое предложение. ".repeat(60) + &"слово ".repeat(200);
+        let cut = chunks(&text, CHUNK);
+        assert!(cut.iter().all(|c| c.chars().count() <= CHUNK), "{cut:?}");
+        assert_eq!(cut.join(" "), text.trim());
+        assert!(cut[0].ends_with('.'));
+    }
+
+    #[test]
+    fn hyphens_of_compounds_stay() {
+        assert_eq!(
+            one_line("кто-\nто из-\nза авто-\nмата"),
+            "кто-то из-за автомата"
+        );
+        assert_eq!(one_line("по-\nрусски мес-\nто"), "по-русски место");
+        assert_eq!(segments("• один\n• два").len(), 2);
+    }
+
+    #[test]
+    fn wrapped_lines_make_a_paragraph_and_menus_do_not() {
+        let line = |s: &str, x, y, w| (s.to_string(), [x, y, w, 20]);
+        let lines = [
+            line("This is a long line of running text", 10, 10, 320),
+            line("that goes on here", 10, 34, 160),
+            line("File", 500, 10, 40),
+            line("Edit", 500, 34, 40),
+        ];
+        assert_eq!(paragraphs(&lines), [vec![0, 1], vec![2], vec![3]]);
+        // Boxes hug the letters: the gap comes out as tall as the line.
+        let tight = [
+            ("The first column tells".to_string(), [261, 316, 173, 16]),
+            ("about the weather. It".to_string(), [261, 345, 174, 15]),
+            (".Open the settings".to_string(), [261, 374, 173, 16]),
+        ];
+        assert_eq!(paragraphs(&tight), [vec![0, 1], vec![2]]);
+        assert!(literal("2.4.1,") && literal("v1.8.0") && !literal("2.4"));
+        let chat = [
+            line("The first message is a rather long one", 10, 10, 330),
+            line("Then a second one, shorter", 10, 34, 250),
+            line("A reply came later", 10, 58, 240),
+        ];
+        assert_eq!(paragraphs(&chat).last(), Some(&vec![2]));
+    }
+
+    #[test]
+    fn each_paragraph_has_its_own_language() {
+        let lines = ["Настройки", "Save file", "https://example.com/a", "42"].map(str::to_string);
+        assert_eq!(plan(&lines, "ru"), [None, Some(("en", "ru")), None, None]);
+        assert_eq!(plan(&lines[..1], "ru"), [Some(("ru", "en"))]);
+        assert_eq!(detect("Настройки пріложения"), "ru");
+        assert_eq!(detect("Привіт"), "uk");
+        assert_eq!(one_line("Нью-\nЙорк"), "Нью-Йорк");
     }
 
     #[test]

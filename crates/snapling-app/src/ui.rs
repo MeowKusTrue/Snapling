@@ -962,18 +962,32 @@ pub fn segmented_w(
         })
         .collect();
     let text: f32 = galleys.iter().map(|g| g.size().x).sum();
-    let inner = width.map_or(text + 28.0 * items.len() as f32, |w| w - 6.0);
-    let extra = (inner - text) / items.len() as f32;
-    let (rect, whole) = ui.allocate_exact_size(vec2(inner + 6.0, height + 6.0), Sense::hover());
+    // Too narrow: first less padding, then more lines.
+    let n = items.len() as f32;
+    let room = ui.available_width() - 6.0;
+    let wrap = width.is_none() && text + 8.0 * n > room;
+    let inner = width.map_or((text + 28.0 * n).min(room), |w| w - 6.0);
+    let extra = if wrap { 20.0 } else { (inner - text) / n };
+    let (mut x, mut y, mut widest) = (0.0, 0.0, 0.0_f32);
+    let cells: Vec<Rect> = galleys
+        .iter()
+        .map(|g| {
+            let w = g.size().x + extra;
+            if wrap && x > 0.0 && x + w > room {
+                (x, y) = (0.0, y + height);
+            }
+            let cell = Rect::from_min_size(Pos2::new(x, y), vec2(w, height));
+            x += w;
+            widest = widest.max(x);
+            cell
+        })
+        .collect();
+    let size = vec2(if wrap { widest } else { inner } + 6.0, y + height + 6.0);
+    let (rect, whole) = ui.allocate_exact_size(size, Sense::hover());
     ui.painter().rect_filled(rect, 10.0, p.well);
     let mut picked = None;
-    let mut x = rect.left() + 3.0;
-    for (i, g) in galleys.into_iter().enumerate() {
-        let cell = Rect::from_min_size(
-            Pos2::new(x, rect.top() + 3.0),
-            vec2(g.size().x + extra, height),
-        );
-        x = cell.right();
+    for (i, (g, cell)) in galleys.into_iter().zip(cells).enumerate() {
+        let cell = cell.translate(rect.min.to_vec2() + vec2(3.0, 3.0));
         let r = ui.interact(cell, whole.id.with(i), Sense::click());
         if i == selected {
             ui.painter().rect_filled(cell, 8.0, p.ghost);

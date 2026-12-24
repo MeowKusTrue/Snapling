@@ -8,6 +8,7 @@ use snapling_core::config::{Config, Online};
 use snapling_core::i18n::{t, tf};
 use snapling_translate::Progress;
 use snapling_translate::{Direction, LANGS, Lang, Model, detect, lang_name, route, target_for};
+use snapling_translate::{one_line, segments};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -161,7 +162,10 @@ struct Window {
     text_only: bool,
     /// Models this pair lacks: the pane asks to download them.
     need: Vec<&'static Direction>,
-    fetching: bool,
+    /// Id of the model download, apart from `pending`: translating does not lose it.
+    fetch_id: Option<u64>,
+    /// The source language was chosen by hand.
+    from_picked: bool,
     /// The missing model was fetched once without asking; a second miss shows the button.
     auto_fetched: bool,
     fetched: Arc<Progress>,
@@ -194,11 +198,14 @@ impl Window {
     fn text_changed(&mut self) {
         self.spelling.clear();
         self.spell_status.clear();
-        if !self.fetching {
-            self.pending = None;
-        }
+        self.status.clear();
+        self.pending = None;
         self.translation.clear();
         self.show_spelling = false;
+        if !self.from_picked {
+            self.from = detect(&self.original);
+            self.to = target_for(self.from, &self.hooks.target);
+        }
     }
 
     fn check_spelling(&mut self, ctx: &egui::Context) {
@@ -290,9 +297,8 @@ impl Window {
                     }
                 }
                 self.spell_source = self.original.clone();
-                if !self.fetching {
-                    self.pending = None;
-                }
+                self.pending = None;
+                self.status.clear();
                 self.translation.clear();
                 self.spell_status =
                     t("Исправление применено. Можно перевести текст заново.").into();
@@ -309,6 +315,7 @@ impl Window {
         let (models, proxy) = (hooks.models.clone(), hooks.get_proxy);
         std::thread::spawn(move || worker(models, proxy, wrx, wtx, ctx));
         let from = detect(&original);
+        let mode = hooks.online;
         let mut w = Self {
             recognized_original: original.clone(),
             spell_source: String::new(),
@@ -323,7 +330,8 @@ impl Window {
             from,
             to: target_for(from, &hooks.target),
             need: Vec::new(),
-            fetching: false,
+            fetch_id: None,
+            from_picked: false,
             auto_fetched: false,
             fetched: Arc::default(),
             original,
@@ -338,13 +346,18 @@ impl Window {
             status: String::new(),
             via_online: false,
             pending_online: false,
-            mode: Online::Off,
+            mode,
             key_input: None,
             confirm: false,
             consented: false,
         };
         if !text_only {
-            w.request(None);
+            // An online service gets the text only on a press.
+            if mode == Online::Off {
+                w.request(None);
+            } else {
+                w.status = tf("Ctrl+Enter — перевести в {0}", &[("0", &mode.name())]);
+            }
         }
         w
     }
@@ -382,14 +395,19 @@ impl Window {
             Some((service, _)) => tf("Отправляю в {0}…", &[("0", &service.name())]),
             None => t("Перевожу офлайн…").into(),
         };
-        let job = Job::Text(self.next_id, self.from, self.to, self.original.clone(), key);
+        // The offline model glues wrapped lines itself; a service gets them glued.
+        let text = if key.is_some() {
+            segments(&self.original).join("\n")
+        } else {
+            self.original.clone()
+        };
+        let job = Job::Text(self.next_id, self.from, self.to, text, key);
         let _ = self.tx.send(job);
     }
 
     fn fetch(&mut self) {
         self.next_id += 1;
-        self.pending = Some(self.next_id);
-        self.fetching = true;
+        self.fetch_id = Some(self.next_id);
         self.status = t("Скачиваю модель…").into();
         self.fetched = Arc::default();
         self.fetched
@@ -480,7 +498,10 @@ impl Window {
                 .color(ui::pal(ctx).muted),
             );
             let r = ui.add(egui::TextEdit::singleline(key).password(true));
-            r.request_focus();
+            // Asking on every frame would hide the Enter that leaves the field.
+            if !r.has_focus() && !r.lost_focus() {
+                r.request_focus();
+            }
             ui.horizontal(|ui| {
                 save = ui::primary(ui, t("Сохранить"), None, ui::BTN_S).clicked()
                     || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
@@ -534,17 +555,24 @@ impl Window {
 
     fn poll(&mut self) {
         while let Ok((id, res)) = self.rx.try_recv() {
-            if Some(id) != self.pending {
-                continue;
-            }
-            self.pending = None;
-            if std::mem::take(&mut self.fetching) {
+            if Some(id) == self.fetch_id {
+                self.fetch_id = None;
                 match res {
-                    Ok(_) => self.request(None),
+                    Ok(_) if self.mode == Online::Off => self.request(None),
+                    Ok(_) => {
+                        self.need.clear();
+                        if self.pending.is_none() {
+                            self.status.clear();
+                        }
+                    }
                     Err(e) => self.status = tf("Не удалось скачать модель: {e}", &[("e", &e)]),
                 }
                 continue;
             }
+            if Some(id) != self.pending {
+                continue;
+            }
+            self.pending = None;
             match res {
                 Ok(t) => {
                     self.translation = t;
@@ -565,6 +593,7 @@ impl Window {
 impl Window {
     fn swap(&mut self) {
         std::mem::swap(&mut self.from, &mut self.to);
+        self.from_picked = true;
         self.redo();
     }
 
@@ -589,8 +618,7 @@ impl Window {
 
     /// Lines joined with spaces: OCR keeps the layout's line breaks.
     fn one_line(&mut self) {
-        let joined: Vec<&str> = self.original.split_whitespace().collect();
-        self.original = joined.join(" ");
+        self.original = one_line(&self.original);
         self.text_changed();
     }
 
@@ -753,7 +781,7 @@ impl eframe::App for Window {
                     });
                     if go {
                         self.text_only = false;
-                        self.request(None);
+                        self.redo();
                     }
                     return;
                 }
@@ -770,7 +798,9 @@ impl eframe::App for Window {
                     let a = Self::lang_combo(ui, "from", &mut self.from, w);
                     let b = ui::ghost_icon(ui, icon::ARROWS_LEFT_RIGHT, 36.0, t("Поменять языки"));
                     let c = Self::lang_combo(ui, "to", &mut self.to, w);
+                    self.from_picked |= a;
                     if c {
+                        self.hooks.target = self.to.to_string();
                         let path = ui::config_path();
                         let _ = Config::update(&path, "translate", "target", self.to);
                     }
@@ -792,7 +822,8 @@ impl eframe::App for Window {
                         ui.set_height(h - 24.0);
                         egui::ScrollArea::vertical().show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            if !self.need.is_empty() && self.fetching {
+                            let fetching = self.fetch_id.is_some();
+                            if !self.need.is_empty() && fetching {
                                 let mb: u32 = self.need.iter().map(|d| d.mb).sum();
                                 ui.add_space(ui.available_height() / 3.0);
                                 ui.vertical_centered(|ui| {
@@ -813,7 +844,7 @@ impl eframe::App for Window {
                                      всё работает без интернета. Или выбери онлайн-сервис выше.",
                                     &[("0", &mb)],
                                 ));
-                                let (label, free) = if self.fetching {
+                                let (label, free) = if fetching {
                                     (t("Скачиваю…"), false)
                                 } else {
                                     (t("Скачать"), true)
@@ -823,7 +854,7 @@ impl eframe::App for Window {
                                 if r.inner.clicked() {
                                     self.fetch();
                                 }
-                                if self.fetching {
+                                if fetching {
                                     ui.add_space(8.0);
                                     ui::download_bar(ui, &self.fetched);
                                 }
@@ -862,7 +893,7 @@ impl eframe::App for Window {
                 });
             });
         if run && !self.text_only {
-            self.request(None);
+            self.redo();
         }
         self.key_row(&ctx);
         self.confirm_modal(&ctx);

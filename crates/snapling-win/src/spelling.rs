@@ -18,8 +18,9 @@ pub fn check(text: &str) -> Result<Vec<Suggestion>, String> {
     }
     let _apartment = Apartment;
     check_inner(text).map_err(|e| {
-        format!(
-            "Словарь Windows: {e}. Проверь установленные языки ru-RU и en-US в параметрах Windows."
+        snapling_core::i18n::tf(
+            "Словарь Windows: {e}. Проверь установленные языки ru-RU и en-US в параметрах Windows.",
+            &[("e", &e)],
         )
     })
 }

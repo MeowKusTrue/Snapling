@@ -116,8 +116,10 @@ pub fn layout(sc: &Scene<'_>) -> Layout {
                 w,
                 h,
             );
-            out.bounds = union(out.bounds, inflate(bar, blur));
-            out.hint_bar = Some(bar);
+            if out.toolbar.is_none_or(|t| t.intersect(bar).is_none()) {
+                out.bounds = union(out.bounds, inflate(bar, blur));
+                out.hint_bar = Some(bar);
+            }
         }
     }
     if let Some(l) = &sc.loupe {

@@ -458,6 +458,35 @@ impl Store {
     }
 }
 
+/// A device list asked in a thread: the last answer stays while the next one is on the way.
+#[derive(Default)]
+struct Polled<T> {
+    value: Option<(T, std::time::Instant)>,
+    rx: Option<std::sync::mpsc::Receiver<T>>,
+}
+
+impl<T: Send + 'static> Polled<T> {
+    fn refresh(
+        &mut self,
+        ctx: &egui::Context,
+        stale: bool,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) {
+        if let Some(v) = self.rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.value = Some((v, std::time::Instant::now()));
+            self.rx = None;
+        } else if stale && self.rx.is_none() {
+            let (tx, rx) = channel();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(work());
+                ctx.request_repaint();
+            });
+            self.rx = Some(rx);
+        }
+    }
+}
+
 struct Settings {
     ctx: egui::Context,
     /// Made on the first visit: it starts threads and reads the whole history.
@@ -466,6 +495,12 @@ struct Settings {
     store: Store,
     hooks: Hooks,
     tab: Tab,
+    /// Picks that hide text fields: applied after the page, so those still save on lost focus.
+    next_tab: Option<Tab>,
+    next_online: Option<(Online, &'static str)>,
+    next_host: Option<(UploadHost, &'static str)>,
+    /// A widget had keyboard focus last frame: Esc only drops it.
+    had_focus: bool,
     /// The settings panel is out over the gallery.
     panel_open: bool,
     /// Opens after the first frame, so a window started on settings slides them in too.
@@ -487,8 +522,8 @@ struct Settings {
     /// Programs offered for `[privacy] hide_apps`; read again each time the list opens.
     window_apps: Option<Vec<String>>,
     /// Cameras, listed once when the options first show.
-    webcams: Option<(Vec<(String, String)>, std::time::Instant)>,
-    audio_devs: Option<(Devices, Devices, std::time::Instant)>,
+    webcams: Polled<Vec<(String, String)>>,
+    audio_devs: Polled<(Devices, Devices)>,
     #[cfg(windows)]
     meter: Option<Meter>,
     /// Row of the model being downloaded and its result.
@@ -623,8 +658,12 @@ impl Settings {
             secret: (UploadHost::Off, false, String::new()),
             audio_apps: None,
             window_apps: None,
-            webcams: None,
-            audio_devs: None,
+            webcams: Polled::default(),
+            audio_devs: Polled::default(),
+            next_tab: None,
+            next_online: None,
+            next_host: None,
+            had_focus: false,
             #[cfg(windows)]
             meter: None,
             hooks,
@@ -735,7 +774,6 @@ impl Settings {
 
     fn nav(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing.y = 2.0;
-        ui.add_space(40.0);
         let muted = ui::pal(ui.ctx()).muted;
         for (i, (tab, glyph, label)) in TABS.into_iter().enumerate() {
             if let Some((_, group)) = NAV_GROUPS.iter().find(|g| g.0 == i) {
@@ -747,9 +785,7 @@ impl Settings {
                 ui.add_space(4.0);
             }
             if Self::nav_row(ui, glyph, t(label), self.tab == tab) {
-                self.tab = tab;
-                ui::state_set_str("settings_tab_key", &format!("{tab:?}"));
-                self.stop_recording();
+                self.next_tab = Some(tab);
             }
         }
     }
@@ -761,6 +797,15 @@ impl Settings {
             self.meter = None;
         }
         let width = ui.max_rect().width();
+        if !self.store.error.is_empty() {
+            // Side margins keep the text clear of the close button.
+            Frame::new()
+                .inner_margin(Margin::symmetric(56, 12))
+                .show(ui, |ui| {
+                    let e = RichText::new(&self.store.error).size(ui::TEXT_S);
+                    ui::wrapped(ui, e.color(p.warn));
+                });
+        }
         egui::ScrollArea::vertical()
             .max_width(width)
             .show(ui, |ui| {
@@ -782,12 +827,28 @@ impl Settings {
                             Tab::Privacy => self.privacy(ui),
                             Tab::About => self.about(ui),
                         }
-                        if !self.store.error.is_empty() {
-                            let e = &self.store.error;
-                            ui.label(RichText::new(e).size(ui::TEXT_S).color(p.warn));
-                        }
                     });
             });
+        self.apply_picks(ui.ctx());
+    }
+
+    fn apply_picks(&mut self, ctx: &egui::Context) {
+        if let Some(tab) = self.next_tab.take() {
+            self.tab = tab;
+            ui::state_set_str("settings_tab_key", &format!("{tab:?}"));
+            self.stop_recording();
+            ctx.request_repaint();
+        }
+        if let Some((v, key)) = self.next_online.take() {
+            self.cfg.translate.online = v;
+            self.store.set("translate", "online", key);
+            ctx.request_repaint();
+        }
+        if let Some((v, key)) = self.next_host.take() {
+            self.cfg.upload.host = v;
+            self.store.set("upload", "host", key);
+            ctx.request_repaint();
+        }
     }
 
     /// The panel over the gallery, sliding in from the side of the settings.
@@ -847,7 +908,10 @@ impl Settings {
                         ui.scope_builder(egui::UiBuilder::new().max_rect(nav), |ui| {
                             Frame::new().inner_margin(10).show(ui, |ui| {
                                 ui.set_width(nav_w - 20.0);
-                                self.nav(ui);
+                                ui.add_space(40.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("nav")
+                                    .show(ui, |ui| self.nav(ui));
                             });
                         });
                         ui.scope_builder(egui::UiBuilder::new().max_rect(page), |ui| {
@@ -1726,6 +1790,10 @@ impl Settings {
                     if let Some(i) = segmented(ui, &["GIF", "MP4"], now, 30.0) {
                         rec.format = [RecordFormat::Gif, RecordFormat::Mp4][i];
                         store.set("record", "format", rec.format.extension());
+                        if rec.format == RecordFormat::Gif && rec.fps > 30 {
+                            rec.fps = 30;
+                            store.set("record", "fps", 30_i64);
+                        }
                     }
                 });
                 divider(ui);
@@ -1813,7 +1881,11 @@ impl Settings {
                         ui,
                         store,
                         t("Курсор мыши в видео"),
-                        "",
+                        if studio {
+                            t("Настраивается в студии")
+                        } else {
+                            ""
+                        },
                         &mut rec.cursor,
                         ("record", "cursor"),
                     );
@@ -1862,15 +1934,15 @@ impl Settings {
             });
         }
         if tab == Tab::Audio && cfg!(windows) {
-            if devs
+            let stale = devs
+                .value
                 .as_ref()
-                .is_none_or(|d| d.2.elapsed() > std::time::Duration::from_secs(3))
-            {
-                *devs = Some((devs_hook(true), devs_hook(false), std::time::Instant::now()));
-            }
+                .is_none_or(|d| d.1.elapsed() > std::time::Duration::from_secs(3));
+            devs.refresh(ui.ctx(), stale, move || (devs_hook(true), devs_hook(false)));
             let (outs, ins) = devs
+                .value
                 .as_ref()
-                .map_or((&[][..], &[][..]), |d| (&d.0[..], &d.1[..]));
+                .map_or((&[][..], &[][..]), |d| (&d.0.0[..], &d.0.1[..]));
             caption(ui, t("Устройства"));
             card(ui, |ui| {
                 let hint = t("Не влияет на звук отдельной программы: он берётся напрямую у неё.");
@@ -2019,7 +2091,11 @@ impl Settings {
                         ui,
                         store,
                         t("Подсветка кликов"),
-                        t("Кольцо вокруг курсора при нажатии кнопки мыши."),
+                        if studio {
+                            t("Настраивается в студии")
+                        } else {
+                            t("Кольцо вокруг курсора при нажатии кнопки мыши.")
+                        },
                         &mut rec.clicks,
                         ("record", "clicks"),
                     );
@@ -2072,7 +2148,11 @@ impl Settings {
                         ui,
                         store,
                         t("Веб-камера"),
-                        t("Картинка с камеры в углу кадра. Камера включается только на время записи."),
+                        if studio {
+                            t("Настраивается в студии")
+                        } else {
+                            t("Картинка с камеры в углу кадра. Камера включается только на время записи.")
+                        },
                         &mut rec.webcam,
                         ("record", "webcam"),
                     );
@@ -2087,17 +2167,21 @@ impl Settings {
                     ("record", "webcam_file"),
                 );
                 if rec.webcam || rec.webcam_file {
-                    if cams.as_ref().is_none_or(|c| {
+                    let stale = cams.value.as_ref().is_none_or(|c| {
                         c.0.is_empty() && c.1.elapsed() > std::time::Duration::from_secs(3)
-                    }) {
-                        *cams = Some((cams_hook(), std::time::Instant::now()));
-                    }
-                    let list = cams.as_ref().map_or(&[][..], |c| c.0.as_slice());
+                    });
+                    cams.refresh(ui.ctx(), stale, cams_hook);
+                    let asked = cams.value.is_some();
+                    let list = cams.value.as_ref().map_or(&[][..], |c| c.0.as_slice());
                     divider(ui);
                     {
                         row(ui, t("Камера"), "", |ui| {
                             if list.is_empty() {
-                                ui.weak(t("Камера не найдена"));
+                                ui.weak(if asked {
+                                    t("Камера не найдена")
+                                } else {
+                                    t("Ищу…")
+                                });
                                 return;
                             }
                             let shown = list
@@ -2720,8 +2804,7 @@ impl Settings {
                         })
                         .response;
                     if r.interact(Sense::click()).clicked() && !on {
-                        self.cfg.translate.online = v;
-                        self.store.set("translate", "online", key);
+                        self.next_online = Some((v, key));
                     }
                 }
             });
@@ -2961,8 +3044,7 @@ impl Settings {
                 let items = [t("Выключено"), "Imgur", t("Свой сервер")];
                 let now = hosts.iter().position(|h| *h == up.host).unwrap_or(0);
                 if let Some(i) = segmented(ui, &items, now, 30.0) {
-                    up.host = hosts[i];
-                    store.set("upload", "host", ["off", "imgur", "custom"][i]);
+                    self.next_host = Some((hosts[i], ["off", "imgur", "custom"][i]));
                 }
             });
             if up.host == UploadHost::Custom {
@@ -3333,7 +3415,12 @@ impl eframe::App for Settings {
         }
         self.poll_recording(&ctx);
         self.poll_jobs();
-        if self.recording.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        // egui drops focus and closes lists on Esc by itself; the window stays for that press.
+        if self.recording.is_none()
+            && !self.had_focus
+            && !egui::Popup::is_any_open(&ctx)
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        {
             let big = self.gallery.as_ref().is_some_and(History::is_big);
             if self.panel_open {
                 self.close_panel();
@@ -3366,15 +3453,16 @@ impl eframe::App for Settings {
                             });
                     });
                 });
+            self.had_focus = ctx.memory(|m| m.focused().is_some());
             return;
         }
         ui::title_bar(ui, "Snapling");
-        let (hooks, ctx2) = (self.hooks.gallery, self.ctx.clone());
+        let (hooks, open, ctx2) = (self.hooks.gallery, self.hooks.open, self.ctx.clone());
         let active = !self.panel_open;
         let left = self.cfg.ui.panel_side == PanelSide::Left;
         let gallery = self
             .gallery
-            .get_or_insert_with(|| History::new(hooks(), ctx2));
+            .get_or_insert_with(|| History::new(hooks(), open, ctx2));
         egui::CentralPanel::default()
             .frame(Frame::new().fill(p.bg))
             .show(ui, |ui| gallery.show(ui, active, left));
@@ -3391,6 +3479,7 @@ impl eframe::App for Settings {
         }
         self.panel(&ctx);
         self.panel_open |= std::mem::take(&mut self.panel_opening);
+        self.had_focus = ctx.memory(|m| m.focused().is_some());
     }
 }
 

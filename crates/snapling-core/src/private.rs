@@ -25,6 +25,20 @@ pub fn find(lines: &[(String, [u32; 4])]) -> Vec<[f32; 4]> {
     out
 }
 
+/// Translation moves words around: a box touching a translated patch covers all of it.
+/// Both as `[x, y, w, h]`.
+pub fn cover(boxes: &mut Vec<[f32; 4]>, patches: &[[f32; 4]]) {
+    let touches = |a: &[f32; 4], b: &[f32; 4]| {
+        a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+    };
+    let hit: Vec<[f32; 4]> = patches
+        .iter()
+        .filter(|p| boxes.iter().any(|b| touches(b, p)))
+        .copied()
+        .collect();
+    boxes.extend(hit);
+}
+
 fn spans(c: &[char]) -> Vec<Span> {
     let mut v = Vec::new();
     let toks = tokens(c);

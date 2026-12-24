@@ -6,6 +6,7 @@ use snapling_core::annotate::{
     self, BlurStyle, DrawStyle, Element, Head, History, Kind, Pt, StepStyle,
 };
 use snapling_core::color::ColorFormat;
+use snapling_core::i18n::t;
 use snapling_core::selection::{Corner, Hit, HoverChain, MIN_SELECTION_PX, Point, Rect, Selection};
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,8 @@ use crate::{
     dim_into,
 };
 
+/// A second Copy this much later is meant: no translation.
+const AGAIN: Duration = Duration::from_secs(1);
 const DIM_SELECT: u32 = 108;
 const DIM_PAINT: u32 = 56;
 
@@ -190,6 +193,12 @@ pub struct Session {
     /// Selection and mode last sent to be read, and the number of that request.
     looked: Option<(Rect, bool)>,
     lookup_seq: u64,
+    /// The last request that got its reply.
+    answered: Option<(Rect, bool)>,
+    /// Said next to the selection while it is translated, or why it was not.
+    note: Option<String>,
+    /// Copy or Save asked for before the translation arrived.
+    waiting: Option<(Outcome, Instant)>,
     /// The selection holds a QR code.
     qr: bool,
     opts: Options,
@@ -271,6 +280,9 @@ impl Session {
             translate: opts.translate,
             looked: None,
             lookup_seq: 0,
+            answered: None,
+            note: None,
+            waiting: None,
             qr: false,
             shot,
             opts,
@@ -503,7 +515,17 @@ impl Session {
         let (w, h) = (self.shot.width, self.shot.height);
         let all = self.bounds();
         let sc = self.scene();
-        let lay = crate::layout(&sc);
+        let mut lay = crate::layout(&sc);
+        let (mon, scale) = (sc.monitor, sc.scale);
+        let note = self
+            .note
+            .as_deref()
+            .zip(lay.size_pill.as_ref().map(|p| p.0))
+            .map(|(n, size)| crate::draw::note_pill(n, size, mon, scale));
+        if let Some((pill, _)) = &note {
+            let around = crate::inflate(*pill, (24.0 * scale).ceil() as i32);
+            lay.bounds = crate::union(lay.bounds, around);
+        }
         let area = lay
             .bounds
             .and_then(|b| crate::union(Some(dirty), b))
@@ -520,6 +542,9 @@ impl Session {
                 crate::paint_region(&mut pm, from, pts);
             }
             crate::draw(&mut pm, &sc, &lay);
+            if let Some((pill, said)) = &note {
+                crate::draw::draw_note(&mut pm, *pill, said, scale);
+            }
         }
         self.layout = lay;
         area
@@ -534,8 +559,12 @@ impl Session {
         self.annot.copy_from_slice(&self.shot.bgra);
         let (w, h) = (self.shot.width, self.shot.height);
         if let Some(mut pm) = tiny_skia::PixmapMut::from_bytes(&mut self.annot, w, h) {
-            let patches = if patches { &self.patches[..] } else { &[] };
-            for e in self.pen.history.doc.elements.iter().chain(patches) {
+            // Patches lie under the drawings, so what hides stays on top of them.
+            if patches {
+                let under: Vec<Element> = self.patches.iter().map(crate::draw::in_bgra).collect();
+                annotate::draw_patches(&mut pm, &under);
+            }
+            for e in &self.pen.history.doc.elements {
                 crate::draw_element(&mut pm, e);
             }
         }
@@ -640,6 +669,8 @@ impl Session {
         }
         self.looked = key;
         self.lookup_seq += 1;
+        self.answered = None;
+        self.note = None;
         self.qr = false;
         self.set_patches(Vec::new());
         let r = clip(
@@ -654,6 +685,10 @@ impl Session {
         if r.width < 8 || r.height < 8 {
             return None;
         }
+        self.note = self
+            .translate
+            .then(|| t("Распознаю и перевожу…").to_string());
+        self.repaint_all = true;
         let row = self.shot.width as usize * 4;
         let mut bgra = Vec::with_capacity(r.width as usize * r.height as usize * 4);
         for y in r.top..r.bottom() {
@@ -670,7 +705,7 @@ impl Session {
     }
 
     /// What the window read for request `seq`: translated lines in selection coordinates.
-    pub fn set_lookup(&mut self, seq: u64, mut patches: Vec<Element>, qr: bool) -> bool {
+    pub fn set_lookup(&mut self, seq: u64, found: Result<Vec<Element>, String>, qr: bool) -> bool {
         if seq != self.lookup_seq {
             return false;
         }
@@ -678,15 +713,71 @@ impl Session {
             return false;
         };
         self.qr = qr;
-        if translate {
-            let (dx, dy) = (r.left.max(0) as f32, r.top.max(0) as f32);
-            for e in &mut patches {
-                annotate::translate(&mut e.kind, dx, dy);
+        self.answered = self.looked;
+        self.note = None;
+        match found {
+            _ if !translate => {}
+            Ok(patches) if patches.is_empty() => {
+                self.note = Some(t("Нечего переводить").into());
             }
-            self.set_patches(patches);
+            Ok(mut patches) => {
+                let (dx, dy) = (r.left.max(0) as f32, r.top.max(0) as f32);
+                for e in &mut patches {
+                    annotate::translate(&mut e.kind, dx, dy);
+                }
+                let drawn = &self.pen.history.doc.elements;
+                patches.retain(|p| !annotate::under_cover(p, drawn));
+                self.set_patches(patches);
+            }
+            Err(e) => {
+                self.note = Some(e);
+                // Nothing to wait for: the next press takes the picture as it is.
+                self.waiting = None;
+            }
         }
         self.repaint_all = true;
         true
+    }
+
+    /// The finished selection still waits for its translation.
+    fn translating(&self) -> bool {
+        let rect = self.sel.rect();
+        let Some(r) = rect.filter(|_| self.translate && self.sel.confirmed()) else {
+            return false;
+        };
+        let seen = clip(r, self.bounds());
+        seen.width >= 8 && seen.height >= 8 && self.answered != Some((r, true))
+    }
+
+    /// Holds Copy and Save back until the translation is there; asked again, takes the
+    /// picture as it is. Double clicks and a key held down come quicker and only wait on.
+    fn hold(&mut self, step: Step) -> Step {
+        match step {
+            Step::Done(out @ (Outcome::Copy | Outcome::Save)) if self.translating() => {
+                let now = Instant::now();
+                if let Some((held, at)) = self.waiting
+                    && held == out
+                    && now.duration_since(at) >= AGAIN
+                {
+                    self.waiting = None;
+                    return Step::Done(out);
+                }
+                self.waiting = Some((out, now));
+                self.note = Some(t("Распознаю и перевожу… Ещё раз — без перевода").into());
+                self.repaint_all = true;
+                Step::Stay
+            }
+            step => step,
+        }
+    }
+
+    /// What was held back and can be done now; ask after [`Self::set_lookup`].
+    pub fn take_ready(&mut self) -> Option<Outcome> {
+        if self.translating() {
+            None
+        } else {
+            self.waiting.take().map(|w| w.0)
+        }
     }
 
     fn set_patches(&mut self, patches: Vec<Element>) {
@@ -715,6 +806,8 @@ impl Session {
                     Button::Place => {
                         self.translate = !self.translate;
                         if !self.translate {
+                            self.waiting = None;
+                            self.note = None;
                             self.set_patches(Vec::new());
                         }
                         Step::Stay
@@ -750,8 +843,11 @@ impl Session {
                 self.pen.style.font = snapling_core::fonts::neighbor(self.pen.style.font, forward);
             }
             Control::Undo | Control::Redo => {
-                self.pen.typing = None;
                 self.repaint_all = true;
+                // With the text box open this only closes it.
+                if self.pen.typing.take().is_some() {
+                    return Step::Stay;
+                }
                 let changed = if c == Control::Undo {
                     self.pen.history.undo()
                 } else {
@@ -767,9 +863,14 @@ impl Session {
 
     pub fn press(&mut self, p: Point, mods: Mods) -> Step {
         self.mouse = p;
+        let held = self.waiting.take();
         self.update_hover(p);
         if let Some(c) = crate::button_at(&self.layout, p) {
-            return self.control(c);
+            let step = self.control(c);
+            if matches!(step, Step::Done(_)) {
+                self.waiting = held;
+            }
+            return self.hold(step);
         }
         if let Some(g) = self.layout.grip.filter(|g| g.contains(p)) {
             self.rail_grab = Some(Point {
@@ -778,11 +879,15 @@ impl Session {
             });
             return Step::Stay;
         }
+        let hs = self.handle_size(p);
+        let corner = self.lasso.is_empty() && matches!(self.sel.hit(p, hs), Hit::Corner(_));
+        // A gap or the margin of a panel: nothing under it is meant.
+        if !corner && self.on_panel(p) {
+            return Step::Stay;
+        }
         if self.pen.picker && self.pen.tool.is_none() {
             return Step::Done(Outcome::Color);
         }
-        let hs = self.handle_size(p);
-        let corner = self.lasso.is_empty() && matches!(self.sel.hit(p, hs), Hit::Corner(_));
         if let Some(tool) = self.pen.tool.filter(|_| !corner) {
             self.pen_down(tool, p);
         } else if self.pen.lasso_mode && self.pen.tool.is_none() {
@@ -792,6 +897,14 @@ impl Session {
             self.sel.press(p, mods.shift, hs);
         }
         Step::Stay
+    }
+
+    fn on_panel(&self, p: Point) -> bool {
+        let lay = &self.layout;
+        [lay.toolbar, lay.strip, lay.options]
+            .iter()
+            .flatten()
+            .any(|r| r.contains(p))
     }
 
     /// Returns whether anything on screen changed.
@@ -874,7 +987,7 @@ impl Session {
         };
         let instant = self.opts.instant.then_some(Outcome::Copy);
         match self.opts.auto.or(instant).filter(|_| selected) {
-            Some(out) => Step::Done(out),
+            Some(out) => self.hold(Step::Done(out)),
             None => Step::Stay,
         }
     }
@@ -888,14 +1001,22 @@ impl Session {
         self.lasso.clear();
         self.stroke.clear();
         self.armed = false;
+        self.waiting = None;
         self.rail_open = false;
         self.update_hover(self.mouse);
         Step::Stay
     }
 
-    pub fn double_click(&mut self, p: Point) -> Step {
-        if self.pen.tool.is_none() && self.sel.hit(p, 0) == Hit::Inside {
-            Step::Done(Outcome::Copy)
+    pub fn double_click(&mut self, p: Point, mods: Mods) -> Step {
+        // A quick second click on a button or with a tool is one more press.
+        if self.pen.tool.is_some()
+            || crate::button_at(&self.layout, p).is_some()
+            || self.on_panel(p)
+        {
+            return self.press(p, mods);
+        }
+        if self.sel.hit(p, 0) == Hit::Inside {
+            self.hold(Step::Done(Outcome::Copy))
         } else {
             Step::Stay
         }
@@ -945,17 +1066,40 @@ impl Session {
         }
     }
 
+    /// Text from the clipboard into the open text box.
+    pub fn paste(&mut self, text: &str) {
+        if let Some((_, typed)) = &mut self.pen.typing {
+            typed.extend(text.chars().filter(|&c| c == '\n' || !c.is_control()));
+        }
+    }
+
     pub fn key(&mut self, key: Key, mods: Mods) -> Step {
+        let step = self.key_step(key, mods);
+        self.hold(step)
+    }
+
+    /// Enter or Ctrl+C with drawings and nothing selected: the monitor under the cursor.
+    fn copy_monitor(&mut self) -> Step {
+        let monitor = self.monitor_at(self.mouse).0;
+        self.sel.set_rect(monitor);
+        Step::Done(Outcome::Copy)
+    }
+
+    fn key_step(&mut self, key: Key, mods: Mods) -> Step {
         if self.pen.typing.is_some() {
             self.typing_key(key, mods);
             return Step::Stay;
         }
         let confirmed = self.sel.confirmed();
         let step = if mods.shift { 10 } else { 1 };
+        let drawn = self.sel.rect().is_none() && !self.pen.history.doc.elements.is_empty();
         match key {
+            Key::Escape if self.waiting.take().is_some() => Step::Stay,
             Key::Escape if self.pen.tool.take().is_some() => Step::Stay,
             Key::Escape => Step::Cancel,
             Key::Enter if confirmed => Step::Done(Outcome::Copy),
+            Key::Enter if drawn => self.copy_monitor(),
+            Key::Char('c' | 'C') if drawn && mods.ctrl => self.copy_monitor(),
             Key::Left | Key::Right | Key::Up | Key::Down if confirmed && self.lasso.is_empty() => {
                 let (dx, dy) = match key {
                     Key::Left => (-step, 0),
@@ -1193,7 +1337,7 @@ mod tests {
         let look = s.take_lookup().expect("finished selection is read");
         assert_eq!((look.width, look.height, look.translate), (100, 50, false));
         assert!(s.take_lookup().is_none(), "asked once");
-        assert!(s.set_lookup(look.seq, Vec::new(), true));
+        assert!(s.set_lookup(look.seq, Ok(Vec::new()), true));
         assert!(s.qr);
         s.key(Key::Char('t'), NONE);
         assert!(s.prefs().translate);
@@ -1210,16 +1354,99 @@ mod tests {
             size: 5.0,
         };
         assert!(
-            !s.set_lookup(look.seq + 1, vec![patch.clone()], false),
+            !s.set_lookup(look.seq + 1, Ok(vec![patch.clone()]), false),
             "stale reply"
         );
-        assert!(s.set_lookup(look.seq, vec![patch], false));
+        assert!(s.set_lookup(look.seq, Ok(vec![patch]), false));
         let placed = &s.patches;
         assert!(
             matches!(placed[..], [Element { kind: Kind::Patch(Pt { x, y }, ..), .. }] if x == 22.0 && y == 33.0)
         );
         s.key(Key::Char('t'), NONE);
         assert!(s.patches.is_empty(), "off clears the lines");
+    }
+
+    #[test]
+    fn enter_waits_for_the_translation() {
+        let opts = Options {
+            translate: true,
+            ..Options::default()
+        };
+        let mut s = session(opts);
+        drag(&mut s, pt(20, 30), pt(120, 80));
+        let look = s.take_lookup().expect("read");
+        assert_eq!(s.key(Key::Enter, NONE), Step::Stay);
+        assert_eq!(s.take_ready(), None);
+        assert!(s.set_lookup(look.seq, Ok(Vec::new()), false));
+        assert_eq!(s.take_ready(), Some(Outcome::Copy));
+    }
+
+    #[test]
+    fn a_second_enter_copies_without_the_translation() {
+        let mut s = session(Options {
+            translate: true,
+            ..Options::default()
+        });
+        drag(&mut s, pt(20, 30), pt(120, 80));
+        assert_eq!(s.key(Key::Enter, NONE), Step::Stay);
+        assert_eq!(s.key(Key::Enter, NONE), Step::Stay, "a key held down");
+        s.waiting.as_mut().unwrap().1 -= AGAIN;
+        assert_eq!(s.key(Key::Enter, NONE), Step::Done(Outcome::Copy));
+    }
+
+    #[test]
+    fn patch_letters_keep_their_color_in_bgra() {
+        let patch = Element {
+            kind: Kind::Patch(
+                Pt { x: 0.0, y: 0.0 },
+                Pt { x: 40.0, y: 20.0 },
+                "Ж".into(),
+                [255, 0, 0],
+            ),
+            color: [0, 0, 255],
+            size: 5.0,
+        };
+        let out = crate::draw::in_bgra(&patch);
+        assert_eq!(out.color, [255, 0, 0]);
+        assert!(matches!(out.kind, Kind::Patch(.., [0, 0, 255])));
+    }
+
+    #[test]
+    fn a_click_in_a_panel_gap_keeps_the_selection() {
+        let mut s = session(Options::default());
+        drag(&mut s, pt(20, 30), pt(220, 130));
+        s.render(&mut vec![0; 400 * 300 * 4]);
+        let bar = s.layout.toolbar.expect("toolbar");
+        let kept = s.sel.rect();
+        let gap = pt(bar.left + 1, bar.top + 1);
+        assert_eq!(s.press(gap, NONE), Step::Stay);
+        s.release();
+        assert_eq!(s.sel.rect(), kept);
+    }
+
+    #[test]
+    fn a_double_click_on_a_button_is_a_press_and_undo_only_closes_the_text() {
+        let shot = Shot {
+            x: 0,
+            y: 0,
+            width: 1200,
+            height: 900,
+            bgra: vec![0; 1200 * 900 * 4],
+        };
+        let opts = Options {
+            scale: 1.0,
+            ..Options::default()
+        };
+        let mut s = Session::new(shot, opts);
+        drag(&mut s, pt(300, 100), pt(700, 400));
+        s.key(Key::Char('h'), NONE);
+        drag(&mut s, pt(340, 140), pt(400, 180));
+        s.render(&mut vec![0; 1200 * 900 * 4]);
+        let undo = s.layout.buttons.iter().find(|b| b.1 == Control::Undo);
+        let r = undo.expect("undo button").0;
+        s.pen.typing = Some((Pt { x: 50.0, y: 50.0 }, "abc".into()));
+        assert_eq!(s.double_click(pt(r.left + 2, r.top + 2), NONE), Step::Stay);
+        assert!(s.pen.typing.is_none() && s.pen.history.can_undo());
     }
 
     #[test]

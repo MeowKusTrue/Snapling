@@ -12,13 +12,16 @@ pub use snapling_scene::session::{Outcome, Prefs};
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BITMAPINFO, BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, EndPaint, GdiFlush, GetMonitorInfoW, HBITMAP, HDC, InvalidateRect,
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, PAINTSTRUCT, SRCCOPY, SelectObject,
 };
+use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_CONTROL,
@@ -58,11 +61,12 @@ struct State {
 const WM_UIA: u32 = 0x8000 + 1;
 const WM_LOOKUP: u32 = 0x8000 + 2;
 
-/// Reads a selection: translated lines in its coordinates, and whether it holds a QR code.
-pub type LookupFn = fn(&[u8], u32, u32, bool) -> (Vec<Element>, bool);
+/// Reads a selection: translated lines in its coordinates or why there are none, and whether it
+/// holds a QR code.
+pub type LookupFn = fn(&[u8], u32, u32, bool) -> (Result<Vec<Element>, String>, bool);
 static LOOKUP: std::sync::OnceLock<LookupFn> = std::sync::OnceLock::new();
 /// The newest reply: ticket, session request, lines, QR found.
-type Looked = (u64, u64, Vec<Element>, bool);
+type Looked = (u64, u64, Result<Vec<Element>, String>, bool);
 static LOOKED: std::sync::Mutex<Option<Looked>> = std::sync::Mutex::new(None);
 static WORKER: std::sync::OnceLock<Sender<(isize, u64, Lookup)>> = std::sync::OnceLock::new();
 /// Unique across overlay openings, so a late worker reply cannot enter a new session.
@@ -326,6 +330,7 @@ pub fn show(
             on_done: Some(Box::new(on_done)),
         })
     });
+    RETAKEN.set(0);
     with(pump);
     unsafe {
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
@@ -338,11 +343,16 @@ pub fn show(
 }
 
 thread_local! {
+    static HIGH_HALF: Cell<u16> = const { Cell::new(0) };
     static RETAKEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Alt+Tab or Win closes the overlay; a window that pops up by itself does not.
 fn lost_focus(hwnd: HWND) {
+    // Hiding the window deactivates it too.
+    if !is_open() {
+        return;
+    }
     let held = |k: u16| unsafe { GetAsyncKeyState(k as i32) } < 0;
     let user = [VK_MENU, VK_LWIN, VK_RWIN].iter().any(|k| held(k.0));
     let tries = RETAKEN.get();
@@ -536,8 +546,38 @@ fn key_of(vk: u16) -> Option<Key> {
     }
 }
 
+/// Text on the clipboard, if any.
+fn clipboard_text(hwnd: HWND) -> Option<String> {
+    unsafe {
+        OpenClipboard(Some(hwnd)).ok()?;
+        let text = GetClipboardData(u32::from(CF_UNICODETEXT.0))
+            .ok()
+            .and_then(|data| {
+                let mem = HGLOBAL(data.0);
+                let at = GlobalLock(mem).cast::<u16>();
+                if at.is_null() {
+                    return None;
+                }
+                let all = std::slice::from_raw_parts(at, GlobalSize(mem) / 2);
+                let end = all.iter().position(|&c| c == 0).unwrap_or(all.len());
+                let text = String::from_utf16_lossy(&all[..end]);
+                let _ = GlobalUnlock(mem);
+                Some(text)
+            });
+        let _ = CloseClipboard();
+        text
+    }
+}
+
 fn key_down(hwnd: HWND, vk: u16) {
     let typing = with(|s| s.session.typing()) == Some(true);
+    if typing && vk == u16::from(b'V') && mods().ctrl {
+        if let Some(text) = clipboard_text(hwnd) {
+            with(|s| s.session.paste(&text));
+            invalidate(hwnd, false);
+        }
+        return;
+    }
     let key = key_of(vk).filter(|k| !typing || !matches!(k, Key::Char(_)));
     let Some(key) = key else { return };
     let m = mods();
@@ -560,7 +600,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     let res = handle(hwnd, msg, wp, lp);
     if matches!(
         msg,
-        WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_KEYDOWN
+        WM_LBUTTONDOWN
+            | WM_LBUTTONDBLCLK
+            | WM_MOUSEMOVE
+            | WM_LBUTTONUP
+            | WM_RBUTTONDOWN
+            | WM_MBUTTONDOWN
+            | WM_KEYDOWN
     ) {
         with(pump);
     }
@@ -575,9 +621,17 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             set_cursor();
             return LRESULT(1);
         }
-        WM_LBUTTONDOWN => {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let (p, m) = (lparam_point(lp), mods());
-            if let Some(done) = with(|s| s.session.press(p, m))
+            let double = msg == WM_LBUTTONDBLCLK;
+            let pressed = with(|s| {
+                if double {
+                    s.session.double_click(p, m)
+                } else {
+                    s.session.press(p, m)
+                }
+            });
+            if let Some(done) = pressed
                 && step(hwnd, done)
             {
                 unsafe { SetCapture(hwnd) };
@@ -601,12 +655,6 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 invalidate(hwnd, true);
             }
         }
-        WM_LBUTTONDBLCLK => {
-            let p = lparam_point(lp);
-            if let Some(done) = with(|s| s.session.double_click(p)) {
-                step(hwnd, done);
-            }
-        }
         // The first press takes the selection back, the next one closes.
         WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
             if let Some(done) = with(|s| s.session.cancel_click())
@@ -626,7 +674,12 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         }
         WM_LOOKUP => {
             if apply_lookup() {
-                invalidate(hwnd, true);
+                match with(|s| s.session.take_ready()).flatten() {
+                    Some(out) => {
+                        step(hwnd, Step::Done(out));
+                    }
+                    None => invalidate(hwnd, true),
+                }
             }
         }
         WM_UIA => {
@@ -636,7 +689,19 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         }
         WM_ACTIVATE if wp.0 & 0xFFFF == 0 => lost_focus(hwnd),
         WM_CHAR => {
-            let ch = char::from_u32(wp.0 as u32).filter(|c| !c.is_control());
+            // UTF-16: an emoji comes as two messages, the high half first.
+            let unit = wp.0 as u16;
+            if (0xD800..0xDC00).contains(&unit) {
+                HIGH_HALF.set(unit);
+                return LRESULT(0);
+            }
+            let high = HIGH_HALF.replace(0);
+            let ch = if (0xDC00..0xE000).contains(&unit) {
+                char::decode_utf16([high, unit]).next().and_then(Result::ok)
+            } else {
+                char::from_u32(u32::from(unit))
+            };
+            let ch = ch.filter(|c| !c.is_control());
             let typed = ch.and_then(|c| {
                 with(|s| {
                     let on = s.session.typing();

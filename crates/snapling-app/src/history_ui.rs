@@ -15,6 +15,7 @@ use std::f32::consts::FRAC_PI_2;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 type Cancel = Arc<Mutex<HashSet<String>>>;
 
@@ -160,8 +161,20 @@ pub enum Wish {
     About,
 }
 
+fn modified(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
 pub struct History {
     hooks: Hooks,
+    /// Opens a file in the system's own program.
+    open: fn(&Path),
+    /// Last look at the history file, its time then, and whether the window had focus.
+    checked: Instant,
+    stamp: Option<SystemTime>,
+    focused: bool,
+    /// File time behind each preview.
+    mtimes: HashMap<String, Option<SystemTime>>,
     /// Newest first.
     entries: Vec<Entry>,
     query: String,
@@ -208,7 +221,7 @@ enum Act {
 }
 
 impl History {
-    pub fn new(hooks: Hooks, ctx: egui::Context) -> Self {
+    pub fn new(hooks: Hooks, open: fn(&Path), ctx: egui::Context) -> Self {
         let (ask, wrx) = channel();
         let (wtx, got) = channel();
         let worker = ctx.clone();
@@ -218,9 +231,15 @@ impl History {
         let (ask_full, wrx) = channel();
         let (wtx, got_full) = channel();
         std::thread::spawn(move || pictures(wrx, wtx, None, ctx, Cancel::default()));
+        let stamp = modified(&hooks.file);
         let mut entries = history::load(&hooks.file);
         entries.reverse();
         Self {
+            open,
+            checked: Instant::now(),
+            stamp,
+            focused: true,
+            mtimes: HashMap::new(),
             now: (hooks.now)(),
             hooks,
             entries,
@@ -251,6 +270,68 @@ impl History {
         }
     }
 
+    /// Rereads on focus and when the file changes, looked at once a second while drawn.
+    fn refresh(&mut self, ctx: &egui::Context) {
+        let focused = ctx.input(|i| i.viewport().focused != Some(false));
+        let was = std::mem::replace(&mut self.focused, focused);
+        let gained = focused && !was;
+        ctx.request_repaint_after(Duration::from_secs(1));
+        if !gained && self.checked.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.checked = Instant::now();
+        self.now = (self.hooks.now)();
+        let stamp = modified(&self.hooks.file);
+        if gained || stamp != self.stamp {
+            self.stamp = stamp;
+            self.reload();
+        }
+    }
+
+    /// The selection and the top row of the grid stay on their entries.
+    fn reload(&mut self) {
+        let same = |a: &Entry, b: &Entry| a.time == b.time && a.path == b.path && a.kind == b.kind;
+        let step = CARD_H + GAP;
+        let row = (self.scroll.0 / step) as usize;
+        let top = (self.scroll.0 > 0.0)
+            .then(|| self.visible().get(row * self.columns).map(|v| v.0))
+            .flatten()
+            .map(|i| self.entries[i].clone());
+        let selected = self.selected.map(|i| self.entries[i].clone());
+        self.entries = history::load(&self.hooks.file);
+        self.entries.reverse();
+        self.selected = selected.and_then(|s| self.entries.iter().position(|e| same(e, &s)));
+        self.big &= self.selected.is_some();
+        let at = top.and_then(|top| {
+            self.visible()
+                .iter()
+                .position(|v| same(&self.entries[v.0], &top))
+        });
+        if let Some(new) = at.map(|at| at / self.columns)
+            && new != row
+        {
+            self.scroll_to = Some(self.scroll.0 + (new as f32 - row as f32) * step);
+        }
+        let changed: Vec<String> = self
+            .mtimes
+            .iter()
+            .filter(|(p, m)| modified(Path::new(p)) != **m)
+            .map(|(p, _)| p.clone())
+            .collect();
+        for p in &changed {
+            self.mtimes.remove(p);
+            self.tex.remove(p);
+            self.pending.remove(p);
+            self.broken.remove(p);
+            self.secs.remove(p);
+            if self.full.as_ref().is_some_and(|f| f.0 == *p) {
+                self.full = None;
+            }
+        }
+        self.studio.clear();
+        self.cuttable.clear();
+    }
+
     /// Entries passing the search and the period, with the text line that matched.
     fn visible(&self) -> Vec<(usize, String)> {
         let max_days = [None, Some(0), Some(6)][self.period];
@@ -275,6 +356,8 @@ impl History {
                 c.remove(path);
             }
             self.pending.insert(path.to_string());
+            self.mtimes
+                .insert(path.to_string(), modified(Path::new(path)));
             self.tex.insert(path.to_string(), None);
             let _ = self.ask.send(path.to_string());
         }
@@ -356,6 +439,15 @@ impl History {
                 self.selected = Some(i);
                 let e = &self.entries[i];
                 self.big = !e.path.is_empty() && !Self::is_recording(e);
+                if !e.path.is_empty() && Self::is_recording(e) {
+                    let path = Path::new(&e.path);
+                    self.status = if path.exists() {
+                        (self.open)(path);
+                        String::new()
+                    } else {
+                        t("Файл не найден").into()
+                    };
+                }
                 return;
             }
             Act::Copy(i) => {
@@ -419,6 +511,11 @@ impl History {
         e.kind == "record"
     }
 
+    /// Has a picture for the big view.
+    fn is_picture(e: &Entry) -> bool {
+        !e.path.is_empty() && !Self::is_recording(e)
+    }
+
     fn title(e: &Entry) -> String {
         if !e.app.is_empty() {
             return e.app.clone();
@@ -446,15 +543,41 @@ impl History {
         parts.join(" · ")
     }
 
-    /// Arrows and Enter over the visible shots.
+    /// Arrows, Enter, Delete and Ctrl+C over the visible shots.
     fn keys(&mut self, ctx: &egui::Context, visible: &[(usize, String)]) -> Option<Act> {
         if ctx.egui_wants_keyboard_input() || visible.is_empty() {
             return None;
         }
-        let at = visible
+        // The big view walks over pictures only, like its ‹ › buttons.
+        let shown: Vec<usize> = visible
             .iter()
-            .position(|v| Some(v.0) == self.selected)
+            .map(|v| v.0)
+            .filter(|&i| !self.big || Self::is_picture(&self.entries[i]))
+            .collect();
+        let at = shown
+            .iter()
+            .position(|&i| Some(i) == self.selected)
             .unwrap_or(0);
+        let index = *shown.get(at)?;
+        if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
+            return Some(Act::Copy(index));
+        }
+        let delete = ctx.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key {
+                        key: Key::Delete,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            })
+        });
+        if delete && self.selected == Some(index) {
+            return Some(Act::Remove(index));
+        }
         let step = |k: Key| ctx.input(|i| i.key_pressed(k));
         let down = if self.big { 1 } else { self.columns };
         let to = if step(Key::ArrowRight) {
@@ -466,12 +589,13 @@ impl History {
         } else if step(Key::ArrowUp) {
             at.saturating_sub(down)
         } else if step(Key::Enter) {
-            return Some(Act::Big(visible[at].0));
+            return Some(Act::Big(index));
         } else {
             return None;
         };
-        let to = to.min(visible.len() - 1);
-        let row = (to / self.columns.max(1)) as f32;
+        let to = shown[to.min(shown.len() - 1)];
+        let cell = visible.iter().position(|v| v.0 == to).unwrap_or(0);
+        let row = (cell / self.columns.max(1)) as f32;
         let (top, bottom) = (row * (CARD_H + GAP), (row + 1.0) * (CARD_H + GAP));
         let (offset, height) = self.scroll;
         if top < offset {
@@ -479,7 +603,7 @@ impl History {
         } else if bottom > offset + height {
             self.scroll_to = Some(bottom - height);
         }
-        Some(Act::Select(visible[to].0))
+        Some(Act::Select(to))
     }
 
     /// A skeleton while the picture loads; a recording or a lost file shows what it is.
@@ -647,6 +771,9 @@ impl History {
         }
         let half = (w - 8.0) / 2.0;
         if Self::is_recording(e) {
+            if !e.path.is_empty() && ui::tone(ui, t("Открыть"), Some(w), 38.0).clicked() {
+                *act = Some(Act::Big(index));
+            }
             if self.cuttable.get(&e.path) == Some(&true) {
                 let label = if self.studio.get(&e.path) == Some(&true) {
                     t("Открыть студию")
@@ -731,7 +858,7 @@ impl History {
         let rows = if e.path.is_empty() {
             1.0
         } else if Self::is_recording(&e) {
-            if self.can_cut(&e) { 3.0 } else { 2.0 }
+            if self.can_cut(&e) { 4.0 } else { 3.0 }
         } else {
             3.0
         };
@@ -806,6 +933,18 @@ impl History {
                     });
                 });
             });
+        if !self.status.is_empty() {
+            egui::Panel::bottom("big-foot")
+                .show_separator_line(false)
+                .frame(
+                    Frame::new()
+                        .fill(p.well)
+                        .inner_margin(Margin::symmetric(20, 6)),
+                )
+                .show(ui, |ui| {
+                    ui.label(RichText::new(&self.status).size(ui::TEXT_XS).color(p.muted));
+                });
+        }
         egui::CentralPanel::default()
             .frame(Frame::new().fill(p.well).inner_margin(12))
             .show(ui, |ui| {
@@ -851,6 +990,7 @@ impl History {
     /// `panel_left`: the settings panel comes from the left, its icons go there.
     pub fn show(&mut self, ui: &mut egui::Ui, active: bool, panel_left: bool) {
         let ctx = ui.ctx().clone();
+        self.refresh(&ctx);
         self.poll(&ctx);
         if active && self.big && ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.big = false;
@@ -872,10 +1012,7 @@ impl History {
             let shots: Vec<usize> = visible
                 .iter()
                 .map(|v| v.0)
-                .filter(|i| {
-                    let e = &self.entries[*i];
-                    !e.path.is_empty() && !Self::is_recording(e)
-                })
+                .filter(|i| Self::is_picture(&self.entries[*i]))
                 .collect();
             let at = shots.iter().position(|s| *s == i).unwrap_or(0);
             let near = [

@@ -167,19 +167,27 @@ fn from_snapling(hwnd: HWND) -> bool {
             .ends_with("snapling.exe")
 }
 
-/// Brings an open Snapling window to the front; `false` when none is on screen.
-pub fn focus_app_window() -> bool {
+/// Brings an open Snapling window to the front, or the window of process `pid`; `false` when
+/// none is on screen.
+pub fn focus_app_window(pid: Option<u32>) -> bool {
     use windows::Win32::Foundation::{LPARAM, TRUE};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowTextW, IsIconic, IsWindowVisible, SW_RESTORE, SetForegroundWindow,
-        ShowWindow,
+        EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        SW_RESTORE, SetForegroundWindow, ShowWindow,
     };
     use windows::core::BOOL;
-    extern "system" fn check(hwnd: HWND, found: LPARAM) -> BOOL {
-        let mut title = [0u16; 16];
-        let len = unsafe { GetWindowTextW(hwnd, &mut title) } as usize;
-        let ours = String::from_utf16_lossy(&title[..len]) == "Snapling";
-        if !ours || !unsafe { IsWindowVisible(hwnd) }.as_bool() || !from_snapling(hwnd) {
+    extern "system" fn check(hwnd: HWND, state: LPARAM) -> BOOL {
+        let (want, found) = unsafe { &mut *(state.0 as *mut (Option<u32>, bool)) };
+        let ours = if let Some(want) = want {
+            let mut pid = 0;
+            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+            pid == *want
+        } else {
+            let mut title = [0u16; 16];
+            let len = unsafe { GetWindowTextW(hwnd, &mut title) } as usize;
+            String::from_utf16_lossy(&title[..len]) == "Snapling" && from_snapling(hwnd)
+        };
+        if !ours || !unsafe { IsWindowVisible(hwnd) }.as_bool() {
             return TRUE;
         }
         unsafe {
@@ -187,13 +195,13 @@ pub fn focus_app_window() -> bool {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
             let _ = SetForegroundWindow(hwnd);
-            *(found.0 as *mut bool) = true;
         }
+        *found = true;
         BOOL(0)
     }
-    let mut found = false;
-    let _ = unsafe { EnumWindows(Some(check), LPARAM((&raw mut found) as isize)) };
-    found
+    let mut state = (pid, false);
+    let _ = unsafe { EnumWindows(Some(check), LPARAM((&raw mut state) as isize)) };
+    state.1
 }
 
 pub const WM_SHOW: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 22;
@@ -1293,7 +1301,16 @@ fn put_clipboard(blocks: &[(u32, HGLOBAL)]) -> Result<(), String> {
                 let _ = GlobalFree(Some(*mem));
             }
         };
-        if let Err(e) = OpenClipboard(None) {
+        // Clipboard managers and RDP hold it for a moment after each change.
+        let mut opened = OpenClipboard(None);
+        for _ in 0..8 {
+            if opened.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            opened = OpenClipboard(None);
+        }
+        if let Err(e) = opened {
             free(0);
             return Err(format!("OpenClipboard: {e}"));
         }

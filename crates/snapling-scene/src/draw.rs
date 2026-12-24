@@ -535,12 +535,41 @@ pub fn button_at(lay: &Layout, p: Point) -> Option<Control> {
         .map(|(_, c)| *c)
 }
 
-/// An annotation in the BGRA buffer: same element with its color channels swapped.
+/// The element for a BGRA buffer: its colors with the channels swapped.
+pub(crate) fn in_bgra(e: &annotate::Element) -> annotate::Element {
+    let swap = |[r0, g0, b0]: [u8; 3]| [b0, g0, r0];
+    let mut out = e.clone();
+    out.color = swap(out.color);
+    if let annotate::Kind::Patch(.., ink) = &mut out.kind {
+        *ink = swap(*ink);
+    }
+    out
+}
+
+/// An annotation in the BGRA buffer.
 pub fn draw_element(pm: &mut PixmapMut<'_>, e: &annotate::Element) {
-    let [r0, g0, b0] = e.color;
-    let swapped = annotate::Element {
-        color: [b0, g0, r0],
-        ..e.clone()
-    };
-    annotate::draw(pm, &swapped);
+    annotate::draw(pm, &in_bgra(e));
+}
+
+/// Where the state of the translation is said: next to the size pill, under it without room.
+pub(crate) fn note_pill(note: &str, size: Rect, mon: Rect, s: f32) -> (Rect, String) {
+    let f = fonts();
+    let px = 11.0 * s;
+    let max = (mon.width as f32 - 32.0 * s).min(420.0 * s);
+    let shown = clip_text(&f.regular, note, max, px);
+    let w = text_w(&f.regular, &shown, px) + 16.0 * s;
+    let mut x = size.right() as f32 + 6.0 * s;
+    let mut y = size.top as f32;
+    if x + w > mon.right() as f32 {
+        x = mon.right() as f32 - w;
+        y = size.bottom() as f32 + 4.0 * s;
+    }
+    (r(x, y, w, size.height as f32), shown)
+}
+
+pub(crate) fn draw_note(pm: &mut PixmapMut<'_>, pill: Rect, note: &str, s: f32) {
+    glass(pm, pill, 7.0 * s, GLASS_HINT, 20.0 * s, false);
+    let cy = pill.top as f32 + pill.height as f32 / 2.0;
+    let x = pill.left as f32 + 8.0 * s;
+    text(pm, &fonts().regular, note, x, cy, 11.0 * s, TEXT);
 }

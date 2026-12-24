@@ -61,6 +61,13 @@ pub(crate) fn placed_elements(placed: Vec<Placed>) -> Vec<Element> {
         .collect()
 }
 
+/// Patches clear of what was hidden after the picture was read: they still say it.
+fn uncovered(placed: Vec<Placed>, before: &[Element], now: &[Element]) -> Vec<Element> {
+    let mut patches = placed_elements(placed);
+    patches.retain(|p| !annotate::under_cover(p, now.iter().filter(|e| !before.contains(e))));
+    patches
+}
+
 /// What the capture overlay reads in a finished selection: translated lines and a QR code.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn lookup_selection(
@@ -68,7 +75,7 @@ pub(crate) fn lookup_selection(
     w: u32,
     h: u32,
     translate: bool,
-) -> (Vec<Element>, bool) {
+) -> (Result<Vec<Element>, String>, bool) {
     let long = w.max(h);
     let qr = if long > 2560 {
         let (nw, nh) = (
@@ -90,14 +97,14 @@ pub(crate) fn lookup_selection(
     }
     .is_ok_and(|found| !found.is_empty());
     if !translate {
-        return (Vec::new(), qr);
+        return (Ok(Vec::new()), qr);
     }
     let hooks = crate::hooks();
     match place_lines(bgra, w, h, hooks.lines, hooks.translate) {
-        Ok(placed) => (placed_elements(placed), qr),
+        Ok(placed) => (Ok(placed_elements(placed)), qr),
         Err(e) => {
             tracing::warn!("live translate: {e}");
-            (Vec::new(), qr)
+            (Err(e), qr)
         }
     }
 }
@@ -117,34 +124,63 @@ pub(crate) fn place_lines(
     if found.is_empty() {
         return Ok(Vec::new());
     }
-    let texts: Vec<String> = found.iter().map(|(s, _)| s.clone()).collect();
+    // Whole paragraphs go to the translator, not the lines they were wrapped into.
+    let groups = snapling_translate::paragraphs(&found);
+    let texts: Vec<String> = groups
+        .iter()
+        .map(|g| {
+            let mut text = found[g[0]].0.trim().to_string();
+            for &i in &g[1..] {
+                snapling_translate::join_wrapped(&mut text, found[i].0.trim());
+            }
+            text
+        })
+        .collect();
     let done = translate(&texts)?;
-    if done.len() != found.len() {
+    if done.len() != texts.len() {
         return Err(format!(
             "translation returned {} lines for {}",
             done.len(),
-            found.len()
+            texts.len()
         ));
     }
-    Ok(found
-        .into_iter()
-        .zip(done)
-        .map(|((_, b), text)| {
-            let (bg, ink) = annotate::patch_colors(bgra, w, h, b);
-            let pad = 2.0;
-            Placed {
-                area: [
-                    b[0] as f32 - pad,
-                    b[1] as f32 - pad,
-                    b[2] as f32 + pad * 2.0,
-                    b[3] as f32 + pad * 2.0,
-                ],
-                text: text.trim().to_string(),
-                bg,
-                ink,
+    let mut placed: Vec<Placed> = Vec::new();
+    for ((group, source), text) in groups.iter().zip(&texts).zip(done) {
+        if text.trim() == source {
+            continue;
+        }
+        let [mut x0, mut y0, mut x1, mut y1] = [u32::MAX, u32::MAX, 0, 0];
+        for &i in group {
+            let [x, y, w, h] = found[i].1;
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + w), y1.max(y + h));
+        }
+        let (bg, ink) = annotate::patch_colors(bgra, w, h, [x0, y0, x1 - x0, y1 - y0]);
+        let pad = 2;
+        let (x, y) = (x0.saturating_sub(pad), y0.saturating_sub(pad));
+        let size = [x1 + pad - x, y1 + pad - y];
+        let free = annotate::free_space(bgra, w, h, [x, y, size[0], size[1]], bg);
+        let size = size.map(|v| v as f32);
+        let mut room = free.map(|v| v as f32);
+        let (x, y) = (x as f32, y as f32);
+        // Patches already grown into the same empty space.
+        for p in &placed {
+            let [px, py, pw, ph] = p.area;
+            if py < y + size[1] && y < py + ph && px >= x + size[0] {
+                room[0] = room[0].min(px - x).max(size[0]);
             }
-        })
-        .collect())
+            if px < x + size[0] && x < px + pw && py >= y + size[1] {
+                room[1] = room[1].min(py - y).max(size[1]);
+            }
+        }
+        let (text, width, height) = annotate::patch_layout(text.trim(), size, room, group.len());
+        placed.push(Placed {
+            area: [x, y, width, height],
+            text,
+            bg,
+            ink,
+        });
+    }
+    Ok(placed)
 }
 
 /// The picture as a texture image, shrunk to the GPU's side limit.
@@ -325,12 +361,16 @@ struct Editor {
     /// Picked element and time of the last wheel resize: one undo step per gesture.
     wheel_at: Option<(usize, f64)>,
     status: String,
+    /// Since when the text window has been on its way; it opens on its own.
+    reading: Option<std::time::Instant>,
     /// A save running on its thread.
     saving: Option<std::thread::JoinHandle<Result<PathBuf, String>>>,
     /// «Скрыть личное»: OCR running on its thread.
     hiding: Option<std::thread::JoinHandle<Result<Vec<[f32; 4]>, String>>>,
     /// «Перевести на картинке»: OCR and translation running on their thread.
     placing: Option<std::thread::JoinHandle<Result<Vec<Placed>, String>>>,
+    /// What was drawn when the translation started: read already covered.
+    placing_over: Vec<Element>,
     /// The doc as last saved or copied; `None` after a failed save.
     saved: Option<annotate::Doc>,
     confirm_close: bool,
@@ -391,9 +431,11 @@ impl Editor {
             wheel: 0.0,
             wheel_at: None,
             status: String::new(),
+            reading: None,
             saving: None,
             hiding: None,
             placing: None,
+            placing_over: Vec::new(),
             ctx,
         }
     }
@@ -508,10 +550,24 @@ impl Editor {
         }
     }
 
-    /// The picture without annotations, for recognition.
+    /// The picture for recognition: without drawings, but what is hidden stays hidden.
     fn bare(&self) -> (Vec<u8>, u32, u32) {
+        let hidden = |e: &&Element| {
+            matches!(
+                e.kind,
+                Kind::Redact(..) | Kind::Blur(..) | Kind::Pixelate(..)
+            )
+        };
         let doc = annotate::Doc {
             base: self.history.doc.base.clone(),
+            elements: self
+                .history
+                .doc
+                .elements
+                .iter()
+                .filter(hidden)
+                .cloned()
+                .collect(),
             ..Default::default()
         };
         annotate::export(&self.base, &doc)
@@ -591,6 +647,7 @@ impl Editor {
 
     fn translate_in_place(&mut self) {
         let (bgra, w, h) = self.bare();
+        self.placing_over = self.history.doc.elements.clone();
         let (lines, translate, ctx) = (self.hooks.lines, self.hooks.translate, self.ctx.clone());
         self.placing = Some(std::thread::spawn(move || {
             let found = place_lines(&bgra, w, h, lines, translate);
@@ -609,17 +666,22 @@ impl Editor {
         }
         let found = self.placing.take().map(std::thread::JoinHandle::join);
         self.status = match found {
-            Some(Ok(Ok(placed))) if !placed.is_empty() => {
-                let count = placed.len();
-                self.history.change(|d| {
-                    d.elements.retain(|e| !matches!(e.kind, Kind::Patch(..)));
-                    d.elements.extend(placed_elements(placed));
-                });
-                self.picked = None;
-                self.dirty = true;
-                tf("Переведено строк: {n}", &[("n", &count)])
+            Some(Ok(Ok(placed))) => {
+                let patches = uncovered(placed, &self.placing_over, &self.history.doc.elements);
+                let count = patches.len();
+                if count == 0 {
+                    t("Нечего переводить").into()
+                } else {
+                    self.history.change(|d| {
+                        d.elements.retain(|e| !matches!(e.kind, Kind::Patch(..)));
+                        // First in the list: everything drawn stays above, and is picked first.
+                        d.elements.splice(0..0, patches);
+                    });
+                    self.picked = None;
+                    self.dirty = true;
+                    tf("Переведено строк: {n}", &[("n", &count)])
+                }
             }
-            Some(Ok(Ok(_))) => t("Текст не найден").into(),
             Some(Ok(Err(e))) => e,
             _ => t("Не удалось перевести").into(),
         };
@@ -634,8 +696,19 @@ impl Editor {
         }
         let found = self.hiding.take().map(std::thread::JoinHandle::join);
         self.status = match found {
-            Some(Ok(Ok(boxes))) if !boxes.is_empty() => {
+            Some(Ok(Ok(mut boxes))) if !boxes.is_empty() => {
                 let count = boxes.len();
+                let patches: Vec<[f32; 4]> = self
+                    .history
+                    .doc
+                    .elements
+                    .iter()
+                    .filter_map(|e| match e.kind {
+                        Kind::Patch(a, b, ..) => Some([a.x, a.y, b.x - a.x, b.y - a.y]),
+                        _ => None,
+                    })
+                    .collect();
+                snapling_core::private::cover(&mut boxes, &patches);
                 self.history.change(|d| {
                     for [x, y, w, h] in boxes {
                         let kind = Kind::Redact(Pt { x, y }, Pt { x: x + w, y: y + h });
@@ -899,6 +972,7 @@ impl Editor {
         let p = ui::pal(ctx);
         let compact = ctx.content_rect().width() < 1320.0;
         let (mut copy, mut save_as, mut text, mut original) = (false, false, false, false);
+        let mut save = false;
         let mut hide = false;
         let mut place = false;
         let mut style = false;
@@ -964,9 +1038,17 @@ impl Editor {
                         });
                         let tip = t("Сохранить как…");
                         save_as |= if compact {
-                            ui::ghost_icon(ui, icon::FLOPPY_DISK, 36.0, tip).clicked()
+                            ui::ghost_icon(ui, icon::FLOPPY_DISK_BACK, 36.0, tip).clicked()
                         } else {
                             ui::ghost_text(ui, tip, 36.0).clicked()
+                        };
+                        save = if compact {
+                            let tip = t("Сохранить (Ctrl+S)");
+                            ui::ghost_icon(ui, icon::FLOPPY_DISK, 36.0, tip).clicked()
+                        } else {
+                            ui::ghost_text(ui, t("Сохранить"), 36.0)
+                                .on_hover_text("Ctrl+S")
+                                .clicked()
                         };
                         let tip = t("Оформить");
                         style = if self.styling {
@@ -998,6 +1080,9 @@ impl Editor {
         if copy && self.copy() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+        if save {
+            self.save();
+        }
         if save_as {
             self.save_as();
         }
@@ -1026,9 +1111,13 @@ impl Editor {
             }
         }
         if text {
-            let (bgra, w, h) = self.export();
+            self.commit_text();
+            let mut doc = self.history.doc.clone();
+            doc.elements.retain(|e| !matches!(e.kind, Kind::Patch(..)));
+            let (bgra, w, h) = annotate::export(&self.base, &doc);
             (self.hooks.text)(&bgra, w, h);
             self.status = t("Распознаю текст…").into();
+            self.reading = Some(std::time::Instant::now());
         }
     }
 
@@ -1119,6 +1208,10 @@ impl Editor {
         let step_now = match picked.map(|e| &e.kind) {
             Some(Kind::Step(_, _, s)) => *s,
             _ => self.style.step,
+        };
+        let blur_now = match picked.map(|e| &e.kind) {
+            Some(Kind::Blur(_, b)) => *b,
+            _ => self.blur,
         };
         let font_now = match picked.map(|e| &e.kind) {
             Some(Kind::Text(_, _, f, _)) => *f,
@@ -1258,20 +1351,20 @@ impl Editor {
                         ui.add_space(16.0);
                         ui.label(RichText::new(t("Вид")).size(ui::TEXT_XS).color(p.muted));
                         let items = [t("Кубики"), t("Гаусс")];
-                        let now = usize::from(self.blur.gauss);
+                        let now = usize::from(blur_now.gauss);
                         if let Some(i) = ui::segmented_w(ui, &items, now, 30.0, Some(216.0)) {
                             new_blur = Some(BlurStyle {
                                 gauss: i == 1,
-                                ..self.blur
+                                ..blur_now
                             });
                         }
                         ui.label(RichText::new(t("Сила")).size(ui::TEXT_XS).color(p.muted));
                         let items = [t("Слабая"), t("Средняя"), t("Сильная")];
-                        let now = usize::from(self.blur.strength);
+                        let now = usize::from(blur_now.strength);
                         if let Some(i) = ui::segmented_w(ui, &items, now, 30.0, Some(216.0)) {
                             new_blur = Some(BlurStyle {
                                 strength: i as u8,
-                                ..self.blur
+                                ..blur_now
                             });
                         }
                     }
@@ -1444,6 +1537,12 @@ impl Editor {
         }
         if let Some(b) = new_blur {
             self.blur = b;
+            let path = ui::config_path();
+            let saved = Config::update(&path, "blur", "gauss", b.gauss)
+                .and_then(|()| Config::update(&path, "blur", "strength", i64::from(b.strength)));
+            if let Err(e) = saved {
+                self.status = e;
+            }
             if let Some(i) = self.picked {
                 self.history.change(|d| {
                     if let Kind::Blur(_, old) = &mut d.elements[i].kind {
@@ -1498,18 +1597,25 @@ impl Editor {
             self.zoom = None;
             self.pan = Vec2::ZERO;
         }
-        if !self.status.is_empty() {
-            egui::Area::new(egui::Id::new("status"))
-                .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -28.0))
-                .order(egui::Order::Middle)
-                .interactable(false)
-                .show(ctx, |ui| {
-                    Self::panel(ctx, 12, Margin::symmetric(14, 8)).show(ui, |ui| {
-                        let t = RichText::new(&self.status).size(ui::TEXT_S).color(p.soft);
-                        ui.add(egui::Label::new(t).extend());
-                    });
-                });
+    }
+
+    fn status_pill(&self, ctx: &egui::Context) {
+        if self.status.is_empty() {
+            return;
         }
+        let p = ui::pal(ctx);
+        egui::Area::new(egui::Id::new("status"))
+            .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -28.0))
+            .order(egui::Order::Middle)
+            .interactable(false)
+            .show(ctx, |ui| {
+                Self::panel(ctx, 12, Margin::symmetric(14, 8)).show(ui, |ui| {
+                    // A long path is cut, not run past the window.
+                    ui.set_max_width(ctx.content_rect().width() - 80.0);
+                    let t = RichText::new(&self.status).size(ui::TEXT_S).color(p.soft);
+                    ui.add(egui::Label::new(t).truncate());
+                });
+            });
     }
 
     /// Fit-to-window scale, never above one image pixel per physical pixel.
@@ -2330,6 +2436,17 @@ impl eframe::App for Editor {
         }
         ui::preview(ui.ctx());
         self.poll_save();
+        if let Some(since) = self.reading {
+            let left = std::time::Duration::from_secs(4).saturating_sub(since.elapsed());
+            if left.is_zero() {
+                self.reading = None;
+                if self.status == t("Распознаю текст…") {
+                    self.status.clear();
+                }
+            } else {
+                ui.ctx().request_repaint_after(left);
+            }
+        }
         self.poll_hide(ui.ctx());
         self.poll_place(ui.ctx());
         self.shortcuts(ui.ctx());
@@ -2355,6 +2472,7 @@ impl eframe::App for Editor {
                 .show(ui, |ui| k = self.canvas(ui));
             self.zoom_pill(&ctx, k);
         }
+        self.status_pill(&ctx);
         self.close_modal(&ctx);
     }
 
@@ -2494,4 +2612,64 @@ fn preview(
 
 fn el_empty(e: &Element) -> bool {
     matches!(&e.kind, Kind::Text(_, t, ..) if t.trim().is_empty())
+}
+
+#[cfg(all(test, windows))]
+mod live {
+    use super::*;
+
+    #[test]
+    fn text_hidden_while_translating_does_not_come_back() {
+        let secret = || {
+            vec![Placed {
+                area: [10.0, 10.0, 200.0, 20.0],
+                text: "пароль 123".into(),
+                bg: [255; 3],
+                ink: [0; 3],
+            }]
+        };
+        let cover = Element {
+            kind: Kind::Redact(Pt { x: 10.0, y: 8.0 }, Pt { x: 60.0, y: 32.0 }),
+            color: [0; 3],
+            size: 5.0,
+        };
+        let cover = std::slice::from_ref(&cover);
+        assert!(uncovered(secret(), &[], cover).is_empty());
+        // Read with the cover on: the words under it are not in the translation.
+        assert_eq!(uncovered(secret(), cover, cover).len(), 1);
+    }
+
+    fn models() -> std::path::PathBuf {
+        std::env::var("SNAP_MODELS").expect("SNAP_MODELS").into()
+    }
+
+    /// Translates the text of a picture in place:
+    /// `SNAP_MODELS=<models dir> SNAP_SRC=<png> SNAP_PREVIEW=<png> cargo test --release -p snapling-app place_lines_live -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn place_lines_live() {
+        let src = std::env::var("SNAP_SRC").expect("SNAP_SRC");
+        let (bgra, w, h) = snapling_core::storage::load_bgra(Path::new(&src)).unwrap();
+        let t0 = std::time::Instant::now();
+        let placed = place_lines(
+            &bgra,
+            w,
+            h,
+            |px, w, h| snapling_translate::paddle::recognize_boxes(&models(), px, w, h),
+            |texts| {
+                println!("{texts:#?}");
+                snapling_translate::translate_lines(&models(), texts, "ru")
+            },
+        )
+        .unwrap();
+        println!("{} blocks in {:?}", placed.len(), t0.elapsed());
+        let doc = annotate::Doc {
+            elements: placed_elements(placed),
+            ..annotate::Doc::default()
+        };
+        let base = annotate::pixmap_from_bgra(&bgra, w, h).unwrap();
+        let (out, w, h) = annotate::export(&base, &doc);
+        let png = snapling_core::storage::encode_png(&out, w, h).unwrap();
+        std::fs::write(std::env::var("SNAP_PREVIEW").expect("SNAP_PREVIEW"), png).unwrap();
+    }
 }

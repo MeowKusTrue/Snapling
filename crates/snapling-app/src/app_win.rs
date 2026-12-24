@@ -18,6 +18,7 @@ use snapling_win::replay_ui::BadgeAsk;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime};
 use tracing::{error, info, warn};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -127,6 +128,7 @@ impl Window {
         if let Some(c) = &mut self.0
             && matches!(c.try_wait(), Ok(None))
         {
+            snapling_win::focus_app_window(Some(c.id()));
             return;
         }
         let started = std::env::current_exe()
@@ -571,17 +573,22 @@ fn tray_icon(white: bool, dot: bool) -> Icon {
     Icon::from_rgba(rgba, N, N).expect("valid icon")
 }
 
-fn copy(img: &snapling_win::Image, t0: Instant) {
+/// Whether the image is on the clipboard now.
+fn copy(img: &snapling_win::Image, t0: Instant) -> bool {
     match snapling_win::copy_image(img) {
-        Ok(()) => info!(
-            "copied {}x{} in {} ms",
-            img.width,
-            img.height,
-            t0.elapsed().as_millis()
-        ),
+        Ok(()) => {
+            info!(
+                "copied {}x{} in {} ms",
+                img.width,
+                img.height,
+                t0.elapsed().as_millis()
+            );
+            true
+        }
         Err(e) => {
             error!("clipboard: {e}");
             play(Sound::Error);
+            false
         }
     }
 }
@@ -654,10 +661,7 @@ fn deliver(
     force_copy: bool,
 ) {
     play(Sound::Capture);
-    let copied = force_copy || COPY_ON_CAPTURE.get();
-    if copied {
-        copy(&img, t0);
-    }
+    let copied = (force_copy || COPY_ON_CAPTURE.get()) && copy(&img, t0);
     let auto_save = SAVE.with(|s| s.borrow().as_ref().is_some_and(|(_, c)| c.auto_save));
     let saved = Saved::default();
     if TOAST.get() && !EDITOR_ON_CAPTURE.get() && !snapling_win::fullscreen_game() {
@@ -952,6 +956,7 @@ fn translate(img: snapling_win::Image) {
         let text = match read_text(&img, &lang, paddle) {
             Ok(t) if t.trim().is_empty() => {
                 info!("translate: no text");
+                NO_TEXT.store(true, Ordering::Relaxed);
                 return play(Sound::Error);
             }
             Ok(t) => t,
@@ -1094,6 +1099,8 @@ pub fn editor_hooks() -> crate::editor::Hooks {
         text: |bgra, width, height| {
             if let Ok(cfg) = Config::load_or_create(&crate::ui::config_path()) {
                 OCR_LANG.with(|l| *l.borrow_mut() = cfg.ocr.language.trim().to_string());
+                // The editor is its own process: nothing applied the config here.
+                OCR_PADDLE.set(cfg.ocr.engine == Engine::Paddle);
             }
             translate(snapling_win::Image {
                 x: 0,
@@ -1260,6 +1267,7 @@ pub fn history_hooks() -> crate::history_ui::Hooks {
 fn capture_failed(e: String) {
     error!("capture: {e}");
     play(Sound::Error);
+    notify_error(t("Не удалось сделать снимок"), &e, false);
 }
 
 fn grab_screen() -> Result<snapling_win::Image, String> {
@@ -1272,6 +1280,8 @@ fn grab_screen() -> Result<snapling_win::Image, String> {
     if game && let Err(e) = snapling_win::dup::overlay_foreground_monitor(&mut img, tonemap) {
         warn!("game capture: {e}");
     }
+    // Last: the frames of the graphics card show the hidden windows again.
+    snapling_win::hide::cover(&mut img.bgra, img.width, img.height, (img.x, img.y));
     Ok(img)
 }
 
@@ -1279,11 +1289,10 @@ fn grab_screen() -> Result<snapling_win::Image, String> {
 fn capture_rect(screen_rect: Option<Rect>, kind: &'static str) {
     let app = snapling_win::foreground_app_name();
     let t0 = Instant::now();
-    let mut img = match grab_screen() {
+    let img = match grab_screen() {
         Ok(img) => img,
         Err(e) => return capture_failed(e),
     };
-    snapling_win::hide::cover(&mut img.bgra, img.width, img.height, (img.x, img.y));
     let Some(r) = screen_rect else {
         return deliver(img, t0, app, kind, false);
     };
@@ -1298,6 +1307,38 @@ fn capture_rect(screen_rect: Option<Rect>, kind: &'static str) {
     }
 }
 
+/// A fullscreen game gets no overlay: the action takes the whole monitor.
+fn capture_in_game(auto: Option<Outcome>) {
+    let n = match auto {
+        Some(Outcome::Record) => RECORD.get().monitor,
+        _ => snapling_win::foreground_monitor(),
+    };
+    match (auto, snapling_win::monitor_area(n)) {
+        (Some(Outcome::Record), Some(area)) => start_area(area, "screen".into()),
+        (Some(o @ (Outcome::Text | Outcome::Translate)), Some(area)) => {
+            let img = match grab_screen() {
+                Ok(img) => img,
+                Err(e) => return capture_failed(e),
+            };
+            let local = Rect {
+                left: area.left - img.x,
+                top: area.top - img.y,
+                ..area
+            };
+            match img.crop(local) {
+                Some(part) if o == Outcome::Text => recognize(part),
+                Some(part) => translate(part),
+                None => play(Sound::Error),
+            }
+        }
+        (Some(_), _) => {
+            play(Sound::Error);
+            notify_warn(t("В полноэкранной игре это не работает"), "");
+        }
+        (None, _) => capture_rect(None, "screen"),
+    }
+}
+
 /// Selection overlay; `auto` runs that action as soon as something is selected.
 fn capture_region(auto: Option<Outcome>) {
     if snapling_win::overlay::is_open() {
@@ -1305,7 +1346,7 @@ fn capture_region(auto: Option<Outcome>) {
     }
     if snapling_win::fullscreen_game() {
         info!("game mode: fullscreen app, capture without overlay");
-        return capture_rect(None, "screen");
+        return capture_in_game(auto);
     }
     let app = snapling_win::foreground_app_name();
     let t0 = Instant::now();
@@ -1344,12 +1385,24 @@ fn capture_region(auto: Option<Outcome>) {
         info!("selection {outcome:?} {}x{}", img.width, img.height);
         match outcome {
             Outcome::Copy => deliver(img, Instant::now(), app, "region", true),
+            Outcome::Save if SAVE.with(|s| s.borrow().is_none()) => {
+                play(Sound::Error);
+                snapling_win::warn(t("Сохранение отключено — проверь папку в настройках."));
+            }
             Outcome::Save => {
                 play(Sound::Capture);
                 save_async(img, app, "region", Saved::default());
             }
             Outcome::Edit => {
                 play(Sound::Capture);
+                // The editor counts the shot as saved then and closes without a question.
+                if SAVE.with(|s| s.borrow().as_ref().is_some_and(|(_, c)| c.auto_save)) {
+                    let copy = snapling_win::Image {
+                        bgra: img.bgra.clone(),
+                        ..img
+                    };
+                    save_async(copy, app.clone(), "region", Saved::default());
+                }
                 open_editor(img, app);
             }
             Outcome::Qr => {
@@ -2209,6 +2262,10 @@ fn run_action(a: Action) {
                 width: r.right - r.left,
                 height: r.bottom - r.top,
             });
+            if r.is_none() {
+                play(Sound::Error);
+                return notify_warn(t("Нет активного окна"), "");
+            }
             capture_rect(r, "window");
         }
         Action::RepeatRegion => match LAST_REGION.get() {
@@ -2307,6 +2364,9 @@ fn apply_ocr(lang: &str) {
     });
 }
 
+/// Set by the worker, said by the tray thread.
+static NO_TEXT: AtomicBool = AtomicBool::new(false);
+
 /// OCR on a worker thread, text to the clipboard and the text window.
 fn recognize(img: snapling_win::Image) {
     let lang = OCR_LANG.with(|l| l.borrow().clone());
@@ -2317,6 +2377,7 @@ fn recognize(img: snapling_win::Image) {
             Ok(text) if text.trim().is_empty() => {
                 info!("ocr: no text");
                 play(Sound::Error);
+                NO_TEXT.store(true, Ordering::Relaxed);
             }
             Ok(text) => {
                 info!(
@@ -2530,7 +2591,7 @@ pub fn run() {
     init_log();
     if !snapling_win::single_instance() {
         info!("already running: showing the window");
-        if !snapling_win::focus_app_window()
+        if !snapling_win::focus_app_window(None)
             && !snapling_win::signal_running()
             && let Ok(exe) = std::env::current_exe()
         {
@@ -2670,6 +2731,9 @@ pub fn run() {
             WM_TIMER if msg.hwnd.is_invalid() => {
                 ticks += 1;
                 offer_update();
+                if NO_TEXT.swap(false, Ordering::Relaxed) {
+                    notify_warn(t("Текст не найден"), "");
+                }
                 if is_recording()
                     && let Some(at) = snapling_win::record::take_first_frame()
                 {

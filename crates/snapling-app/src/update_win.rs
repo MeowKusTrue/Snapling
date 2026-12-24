@@ -14,9 +14,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
 
-const HOUR: Duration = Duration::from_secs(3600);
-/// The tray lives for days: it asks GitHub again this many hours later.
-const EVERY: u32 = 6;
+/// The tray lives for days: it asks GitHub again after this many seconds, by the clock, so that
+/// a computer that slept asks as soon as it wakes. GitHub allows 60 questions an hour.
+const EVERY: u64 = 30 * 60;
+/// The same after a failed look.
+const RETRY: u64 = 10 * 60;
 /// «Later» keeps quiet this long.
 const LATER: u64 = 20 * 3600;
 /// Nobody is at the computer.
@@ -124,29 +126,30 @@ pub fn start() {
         UPDATED.set(read_news(&text).filter(|n| number(&n.tag) == current()));
     }
     std::thread::spawn(|| {
-        // Hours to the next look; a failed one is repeated in an hour.
-        let mut wait = 0;
+        let mut next = 0;
         loop {
-            let failed = lock()
-                .as_ref()
-                .is_some_and(|u| matches!(u.step, Step::Failed(_)));
             // An unreadable config allows nothing.
-            if let Ok(cfg) = Config::load_or_create(&crate::ui::config_path())
+            if due(now(), next)
+                && let Ok(cfg) = Config::load_or_create(&crate::ui::config_path())
                 && cfg.ui.check_updates
-                && (failed || wait == 0)
             {
-                wait = match find(cfg.ui.update_mode) {
+                let wait = match find(cfg.ui.update_mode) {
                     Ok(()) => EVERY,
                     Err(e) => {
                         warn!("update check: {e}");
-                        1
+                        RETRY
                     }
                 };
+                next = now() + wait;
             }
-            wait = u32::saturating_sub(wait, 1);
-            std::thread::sleep(HOUR);
+            std::thread::sleep(Duration::from_secs(30));
         }
     });
+}
+
+/// A clock set back must not put the next look off for long.
+fn due(now: u64, next: u64) -> bool {
+    now >= next || next - now > EVERY
 }
 
 fn read_news(text: &str) -> Option<News> {
@@ -177,7 +180,13 @@ fn find(mode: UpdateMode) -> Result<(), String> {
     let ahead = mode != UpdateMode::Notify && release.setup.is_some() && installed();
     let mut slot = lock();
     let known = slot.as_ref().is_some_and(|u| {
-        u.release.tag == release.tag && !matches!(u.step, Step::Found | Step::Failed(_))
+        let start = ahead && !u.stopped;
+        u.release.tag == release.tag
+            && match u.step {
+                Step::Found => !start,
+                Step::Failed(_) => false,
+                _ => true,
+            }
     });
     if known {
         return Ok(());
@@ -591,7 +600,7 @@ fn card(mode: UpdateMode) -> Option<UpdateCard> {
         Step::Failed(e) if u.asked => {
             return Some(UpdateCard {
                 title: tf("Версия {v} не установлена", &[("v", &v)]),
-                sub: t("Попробую ещё раз через час").into(),
+                sub: t("Попробую ещё раз через полчаса").into(),
                 text: e.clone(),
                 buttons: vec![
                     primary(UpdateAsk::Retry, t("Повторить")),
@@ -616,5 +625,18 @@ fn updated_card(news: &News) -> UpdateCard {
         // The button leads to the rest.
         more: String::new(),
         ..with_news(&news.list)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn looks_again_by_the_clock() {
+        assert!(due(1000, 0) && due(1000, 1000));
+        assert!(!due(1000, 1000 + EVERY));
+        // Slept through it, and the clock was set a day back.
+        assert!(due(90_000, 1000 + EVERY) && due(1000, 87_400 + EVERY));
     }
 }

@@ -371,3 +371,55 @@ mod tests {
         assert!(!same_line("Yes", "No"));
     }
 }
+
+/// `SNAP_AREA=x,y,w,h cargo test -p snapling-app watch_live -- --ignored --nocapture`
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "watches the real screen"]
+fn watch_live() {
+    use snapling_win::{live_area, overlay};
+    let at: Vec<i32> = std::env::var("SNAP_AREA")
+        .expect("SNAP_AREA")
+        .split(',')
+        .map(|v| v.parse().unwrap())
+        .collect();
+    let langs = |from: &str| langs(from);
+    overlay::on_lookup(overlay::Reader {
+        read,
+        langs,
+        copy: |_| false,
+        stop_fetch,
+    });
+    overlay::set_translate(true, "ru");
+    live_area::init(|look, seen, tell, stop| {
+        let t0 = Instant::now();
+        follow(
+            look,
+            seen,
+            &|found| {
+                println!("{found:?}");
+                tell(found);
+            },
+            stop,
+        );
+        println!("look {} ms", t0.elapsed().as_millis());
+    })
+    .unwrap();
+    live_area::start(snapling_core::selection::Rect {
+        left: at[0],
+        top: at[1],
+        width: at[2],
+        height: at[3],
+    })
+    .unwrap();
+    use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW};
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(20) {
+        let mut msg = MSG::default();
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            unsafe { DispatchMessageW(&msg) };
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    live_area::close();
+}

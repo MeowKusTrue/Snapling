@@ -356,4 +356,54 @@ mod tests {
         assert!(a.force);
         assert_eq!(press(&mut a, Control::Close), Todo::Close);
     }
+
+    /// `SNAP_PREVIEW=<dir> cargo test -p snapling-scene render_area -- --ignored`
+    #[test]
+    #[ignore]
+    fn render_area() {
+        let dir = std::path::PathBuf::from(std::env::var("SNAP_PREVIEW").expect("SNAP_PREVIEW"));
+        for (name, state) in [("on", 0), ("beside", 1), ("menu", 2), ("missing", 3)] {
+            let mut a = Area::new("ru", state == 1);
+            if state == 3 {
+                a.found(Found::Missing {
+                    what: "Нужна модель: Английский → Русский".into(),
+                    mb: 105,
+                });
+            } else {
+                a.found(Found::Began {
+                    from: EN,
+                    to: RU,
+                    blocks: 1,
+                });
+                a.found(block("Моста больше нет. Пойдём по реке, пока не стемнело."));
+            }
+            if state == 2 {
+                a.press(Some(Control::Lang), |_| langs(""));
+            }
+            let (w, h) = (760u32, 300u32);
+            let mut all = tiny_skia::Pixmap::new(w, h).unwrap();
+            all.fill(tiny_skia::Color::from_rgba8(80, 90, 70, 255));
+            let mut put = |y: i32, part: tiny_skia::Pixmap| {
+                let id = Transform::identity();
+                all.draw_pixmap(20, y, part.as_ref(), &Default::default(), id, None);
+            };
+            let mut edge = tiny_skia::Pixmap::new(640, 90).unwrap();
+            draw_edge(&mut edge.as_mut(), false, 1.0);
+            a.draw_over(&mut edge.as_mut());
+            put(10, edge);
+            let mut y = 108;
+            if let Some((text, h)) = a.beside(632.0, 1.0).filter(|_| a.beside) {
+                let mut pm = tiny_skia::Pixmap::new(632, h).unwrap();
+                draw_beside(&mut pm.as_mut(), &text, 1.0);
+                put(y, pm);
+                y += h as i32 + 8;
+            }
+            let bar = a.bar(&langs(""), 900.0, 1.0);
+            let mut pm = tiny_skia::Pixmap::new(bar.width, bar.height).unwrap();
+            draw_bar(&mut pm.as_mut(), &bar, Some(Control::Pause), 1.0);
+            put(y, pm);
+            let png = snapling_core::storage::encode_png(all.data(), w, h).unwrap();
+            std::fs::write(dir.join(format!("area_{name}.png")), png).unwrap();
+        }
+    }
 }

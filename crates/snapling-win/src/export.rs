@@ -2,13 +2,17 @@
 //! decodes, the sink writer of `record` encodes. The original is never touched.
 
 use crate::gpu_rec::Dest;
+use crate::mix::{Pass, Voices};
 use crate::play::Stretch;
 use crate::record::{MediaGuard, Mp4, Mp4Cfg, audio_type, auto_bitrate, start_media};
 use snapling_core::export::{self, GIF_SECONDS};
 use snapling_core::look::Look;
+use snapling_core::mix::Mix;
 use snapling_core::ocr::resize;
 use snapling_core::record::GifWriter;
 use snapling_core::storage::unique;
+use std::collections::VecDeque;
+use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
@@ -152,6 +156,25 @@ pub(crate) fn swap_rb(px: &mut [u8]) {
     }
 }
 
+/// Numbers of the sound streams in the order of the tracks: of an MP4 or MOV Windows lists them
+/// from the last one to the first, of other files as they are.
+pub(crate) fn audio_streams(reader: &IMFSourceReader, path: &Path) -> Vec<u32> {
+    let mut found: Vec<u32> = (0..16)
+        .filter(|&i| unsafe {
+            reader
+                .GetNativeMediaType(i, 0)
+                .and_then(|t| t.GetGUID(&MF_MT_MAJOR_TYPE))
+                .is_ok_and(|g| g == MFMediaType_Audio)
+        })
+        .collect();
+    let mut head = [0; 8];
+    let read = std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head));
+    if read.is_ok() && head.ends_with(b"ftyp") {
+        found.reverse();
+    }
+    found
+}
+
 impl Source {
     /// Video as top-down BGRA at its own size, sound as 48 kHz stereo when `sound`.
     pub(crate) fn open(path: &Path, sound: bool) -> Result<Self, String> {
@@ -163,14 +186,13 @@ impl Source {
                 .SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)
                 .map_err(err)?;
             let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path), &attrs).map_err(err)?;
-            let (mut video, mut audio) = (None, None);
+            let (mut video, audio) = (None, audio_streams(&reader, path).first().copied());
             for i in 0..16u32 {
                 let Ok(ty) = reader.GetNativeMediaType(i, 0) else {
                     continue;
                 };
                 match ty.GetGUID(&MF_MT_MAJOR_TYPE) {
                     Ok(g) if g == MFMediaType_Video && video.is_none() => video = Some(i),
-                    Ok(g) if g == MFMediaType_Audio && audio.is_none() => audio = Some(i),
                     _ => {}
                 }
             }
@@ -620,10 +642,11 @@ pub fn cut(
     join: Option<&Path>,
     progress: impl Fn(f32) -> bool,
 ) -> Result<(PathBuf, u64), String> {
-    cut_fx(src, dst, ranges, speed, join, None, progress)
+    cut_fx(src, dst, ranges, speed, join, None, None, progress)
 }
 
-/// [`cut`] with every frame of `src` painted by `fx`.
+/// [`cut`] with every frame of `src` painted by `fx` and its sound made by `mix`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn cut_fx(
     src: &Path,
     dst: &Path,
@@ -631,13 +654,14 @@ pub(crate) fn cut_fx(
     speed: f64,
     join: Option<&Path>,
     fx: Option<&Fx>,
+    mix: Option<&Mix>,
     progress: impl Fn(f32) -> bool,
 ) -> Result<(PathBuf, u64), String> {
     if let Some(dir) = dst.parent() {
         sweep_parts(dir);
     }
     run(dst, false, |p| {
-        trim(src, p, ranges, speed, join, fx, progress)
+        trim(src, p, ranges, speed, join, fx, mix, progress)
     })
     .map(|r| (r.0, r.1))
 }
@@ -724,20 +748,51 @@ impl Pace {
     }
 }
 
+/// Sends the mix up to 100 ns `until` of the new video.
+fn mixed(
+    pass: &mut Pass,
+    voices: &mut Voices,
+    mix: &Mix,
+    until: i64,
+    send: &impl Fn(Decoded) -> Result<(), String>,
+) -> Result<(), String> {
+    let rate = i64::from(crate::audio::RATE);
+    let mut out = VecDeque::new();
+    while pass.at * 10_000_000 / rate < until {
+        let at = pass.at;
+        let more = pass.step(voices, mix, &mut out).is_some();
+        if let Some(e) = voices.failure() {
+            return Err(e);
+        }
+        if !more {
+            break;
+        }
+        if !out.is_empty() {
+            let f = std::mem::take(&mut out).into();
+            send(Decoded::Sound(f, (at * 10_000_000 + 5_000_000) / rate))?;
+        }
+    }
+    Ok(())
+}
+
 /// The reading side of `trim`: what goes into the new video, in order.
+#[allow(clippy::too_many_arguments)]
 fn decode(
     src: &Path,
     ranges: &[(f64, f64)],
     speed: f64,
     join: Option<&Path>,
     fx: Option<&Fx>,
+    mix: Option<&Mix>,
     pool: Pool,
     tx: &SyncSender<Decoded>,
 ) -> Result<(), String> {
     start_media()?;
     let _media = MediaGuard;
     let send = |m| tx.send(m).map_err(|_| CANCELLED.to_string());
-    let mut s = Source::open(src, true)?;
+    let mix = mix.filter(|m| !m.plain());
+    let mut own = mix.map(|m| (Voices::open(src, true), Pass::new(0.0, speed, ranges, m)));
+    let mut s = Source::open(src, mix.is_none())?;
     s.pool = pool.clone();
     let mut cam = fx
         .and_then(|f| f.cam)
@@ -748,7 +803,8 @@ fn decode(
         return Err("nothing to keep".into());
     }
     let joined = join.map(|p| Source::open(p, true)).transpose()?;
-    let sound = s.audio.is_some() || joined.as_ref().is_some_and(|j| j.audio.is_some());
+    let sound =
+        mix.is_some() || s.audio.is_some() || joined.as_ref().is_some_and(|j| j.audio.is_some());
     let len = std::fs::metadata(src).map_err(|e| e.to_string())?.len();
     let to = match fx {
         Some(f) => f.look.out_size(s.width, s.height),
@@ -810,6 +866,10 @@ fn decode(
                         span,
                     };
                     send(Decoded::Video(done, Some(shot)))?;
+                    if let (Some((voices, pass)), Some(m)) = (&mut own, mix) {
+                        mixed(pass, voices, m, (out + span).min(stop), &send)?;
+                        continue;
+                    }
                     let heard = if sound_done || s.audio_eof {
                         (out + span).min(stop)
                     } else {
@@ -832,6 +892,9 @@ fn decode(
                     }
                 }
             }
+        }
+        if let (Some((voices, pass)), Some(m)) = (&mut own, mix) {
+            mixed(pass, voices, m, stop, &send)?;
         }
         send(Decoded::Sound(Vec::new(), stop))?;
         base += end - from;
@@ -1006,6 +1069,7 @@ fn pipeline(
     speed: f64,
     join: Option<&Path>,
     fx: Option<&Fx>,
+    mix: Option<&Mix>,
     progress: &impl Fn(f32) -> bool,
     card: bool,
 ) -> Result<(), (String, bool)> {
@@ -1022,7 +1086,7 @@ fn pipeline(
     std::thread::scope(|scope| {
         let (tx, decoded) = sync_channel(2);
         let buffers = pool.clone();
-        let decoder = scope.spawn(move || decode(src, ranges, speed, join, fx, buffers, &tx));
+        let decoder = scope.spawn(move || decode(src, ranges, speed, join, fx, mix, buffers, &tx));
         let Ok(Decoded::Head(mut head)) = decoded.recv() else {
             let why = decoder.join().ok().and_then(Result::err);
             return Err(why.map_or_else(lost, |e| (e, false)));
@@ -1141,6 +1205,7 @@ fn pipeline(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn trim(
     src: &Path,
     dst: &Path,
@@ -1148,10 +1213,11 @@ fn trim(
     speed: f64,
     join: Option<&Path>,
     fx: Option<&Fx>,
+    mix: Option<&Mix>,
     progress: impl Fn(f32) -> bool,
 ) -> Result<(), String> {
     let speed = speed.max(0.1);
-    let go = |to: &Path, card| pipeline(src, to, ranges, speed, join, fx, &progress, card);
+    let go = |to: &Path, card| pipeline(src, to, ranges, speed, join, fx, mix, &progress, card);
     // A stuck encoder keeps its file open, so the card gets a name of its own.
     let first = part_of(dst);
     let mut done = go(&first, true);

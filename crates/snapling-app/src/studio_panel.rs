@@ -39,14 +39,16 @@ pub enum Tab {
     Zoom,
     Cam,
     Text,
+    Sound,
 }
 
-const TABS: [(Tab, &str, &str); 5] = [
+const TABS: [(Tab, &str, &str); 6] = [
     (Tab::Bg, icon::IMAGE, n("Фон")),
     (Tab::Cursor, icon::CURSOR, n("Курсор")),
     (Tab::Zoom, icon::MAGNIFYING_GLASS_PLUS, n("Зум")),
     (Tab::Cam, icon::USER, n("Камера")),
     (Tab::Text, icon::SUBTITLES, n("Текст")),
+    (Tab::Sound, icon::MUSIC_NOTES, n("Звук")),
 ];
 
 #[derive(Clone, Copy, PartialEq)]
@@ -332,11 +334,23 @@ pub fn rail(
     step: f64,
     width: f32,
 ) -> Response {
+    rail_in(ui, ACCENT, v, range, step, width)
+}
+
+/// The same in another colour.
+pub fn rail_in(
+    ui: &mut egui::Ui,
+    color: Color32,
+    v: &mut f32,
+    range: RangeInclusive<f32>,
+    step: f64,
+    width: f32,
+) -> Response {
     ui.scope(|ui| {
         let p = ui::pal(ui.ctx());
         let s = ui.spacing_mut();
         (s.slider_width, s.slider_rail_height, s.interact_size.y) = (width, 4.0, 16.0);
-        ui.visuals_mut().selection.bg_fill = ACCENT;
+        ui.visuals_mut().selection.bg_fill = color;
         let (a, b) = (*range.start(), *range.end());
         let r = ui.add(
             egui::Slider::new(v, range)
@@ -380,7 +394,7 @@ fn slider(
     r
 }
 
-fn switch(ui: &mut egui::Ui, title: &str, on: &mut bool) {
+pub fn switch(ui: &mut egui::Ui, title: &str, on: &mut bool) {
     let p = ui::pal(ui.ctx());
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -406,7 +420,7 @@ fn tint(ui: &mut egui::Ui, title: &str, c: &mut [u8; 3]) {
     });
 }
 
-fn hint(ui: &mut egui::Ui, text: &str) {
+pub fn hint(ui: &mut egui::Ui, text: &str) {
     let p = ui::pal(ui.ctx());
     ui::wrapped(ui, RichText::new(text).size(ui::TEXT_XS).color(p.muted));
 }
@@ -534,6 +548,7 @@ impl Panel {
                         Tab::Cursor => self.cursor(ui, s),
                         Tab::Zoom => zoom(ui, s, pick, pos),
                         Tab::Cam => cam(ui, s),
+                        Tab::Sound => crate::studio_sound::tab(ui, s),
                         Tab::Text => {
                             // Nothing to style before the speech is recognized.
                             let empty = s.words.is_empty();

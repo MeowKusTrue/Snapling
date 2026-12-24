@@ -12,6 +12,7 @@ use snapling_core::i18n::{t, tf};
 use snapling_core::storage;
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::FRAC_PI_2;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -52,6 +53,9 @@ const CARD_H: f32 = 178.0;
 const THUMB_H: f32 = 132.0;
 const CARD_W: f32 = 210.0;
 const GAP: f32 = 12.0;
+const HEAD_H: f32 = 28.0;
+/// Width of the film strip on the sides of a video picture.
+const FILM: f32 = 12.0;
 const PANEL_W: f32 = 312.0;
 const THUMB_SIDE: u32 = 480;
 /// Previews kept in the GPU, about 200 MB; the ones on screen come back on the next frame.
@@ -66,6 +70,182 @@ fn is_mp4(path: &str) -> bool {
 fn clock(secs: f64) -> String {
     let s = secs.round() as u64;
     format!("{}:{:02}", s / 60, s % 60)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Photo,
+    Video,
+    Gif,
+}
+
+fn kind_of(e: &Entry) -> Kind {
+    if e.kind != "record" {
+        Kind::Photo
+    } else if e.path.to_lowercase().ends_with(".gif") {
+        Kind::Gif
+    } else {
+        Kind::Video
+    }
+}
+
+fn kind_icon(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Photo => icon::IMAGE,
+        Kind::Video => icon::VIDEO_CAMERA,
+        Kind::Gif => icon::REPEAT,
+    }
+}
+
+/// «Сегодня», «Вчера» or «20 декабря»; the year is added when it is not this one.
+fn day_label(time: &str, now: &str) -> String {
+    match history::days_ago(time, now) {
+        Some(0) => return t("Сегодня").into(),
+        Some(1) => return t("Вчера").into(),
+        _ => {}
+    }
+    let months = [
+        t("{d} января"),
+        t("{d} февраля"),
+        t("{d} марта"),
+        t("{d} апреля"),
+        t("{d} мая"),
+        t("{d} июня"),
+        t("{d} июля"),
+        t("{d} августа"),
+        t("{d} сентября"),
+        t("{d} октября"),
+        t("{d} ноября"),
+        t("{d} декабря"),
+    ];
+    let part = |r: Range<usize>| time.get(r).and_then(|x| x.parse::<usize>().ok());
+    let (Some(m), Some(d)) = (part(5..7), part(8..10)) else {
+        return time.to_string();
+    };
+    let Some(month) = m.checked_sub(1).and_then(|m| months.get(m)) else {
+        return time.to_string();
+    };
+    let day = month.replace("{d}", &d.to_string());
+    match (time.get(0..4), now.get(0..4)) {
+        (Some(y), Some(this)) if y != this => format!("{day} {y}"),
+        _ => day,
+    }
+}
+
+/// A day header or a row of cards in the grid; `cells` index the visible list.
+struct Line {
+    y: f32,
+    head: bool,
+    cells: Range<usize>,
+}
+
+impl Line {
+    fn height(&self) -> f32 {
+        if self.head { HEAD_H } else { CARD_H + GAP }
+    }
+}
+
+/// Grid rows of the visible list by the day of each cell, and their total height.
+fn lines(days: &[&str], columns: usize) -> (Vec<Line>, f32) {
+    let (mut out, mut y, mut at) = (Vec::new(), 0.0, 0);
+    let mut push = |head, cells| {
+        let line = Line { y, head, cells };
+        y += line.height();
+        out.push(line);
+    };
+    for day in days.chunk_by(|a, b| a == b) {
+        let end = at + day.len();
+        push(true, at..end);
+        for start in (at..end).step_by(columns.max(1)) {
+            push(false, start..(start + columns.max(1)).min(end));
+        }
+        at = end;
+    }
+    let total = out.last().map_or(0.0, |l| l.y + l.height());
+    (out, total)
+}
+
+fn line_of(lines: &[Line], cell: usize) -> Option<usize> {
+    lines
+        .iter()
+        .position(|l| !l.head && l.cells.contains(&cell))
+}
+
+/// The cell one row up or down in the same column, or the nearest one of a shorter row.
+fn vertical(lines: &[Line], cell: usize, down: bool) -> usize {
+    let Some(at) = line_of(lines, cell) else {
+        return cell;
+    };
+    let column = cell - lines[at].cells.start;
+    let next = if down {
+        lines[at + 1..].iter().find(|l| !l.head)
+    } else {
+        lines[..at].iter().rev().find(|l| !l.head)
+    };
+    next.map_or(cell, |l| (l.cells.start + column).min(l.cells.end - 1))
+}
+
+fn file_size(path: &str) -> Option<String> {
+    let bytes = std::fs::metadata(path).ok()?.len();
+    Some(if bytes >= 1 << 20 {
+        tf("{n} МБ", &[("n", &(bytes >> 20))])
+    } else {
+        tf("{n} КБ", &[("n", &bytes.div_ceil(1024))])
+    })
+}
+
+/// Dark strips with holes on both sides of a video picture.
+fn film(painter: &egui::Painter, shot: Rect) {
+    let left = egui::CornerRadius {
+        nw: 9,
+        sw: 9,
+        ne: 0,
+        se: 0,
+    };
+    let right = egui::CornerRadius {
+        nw: 0,
+        sw: 0,
+        ne: 9,
+        se: 9,
+    };
+    for (x, corners) in [(shot.left(), left), (shot.right() - FILM, right)] {
+        let strip = Rect::from_min_size(pos2(x, shot.top()), vec2(FILM, shot.height()));
+        painter.rect_filled(strip, corners, egui::Color32::from_gray(10));
+        let mut y = strip.top() + 8.0;
+        while y + 7.0 < strip.bottom() {
+            let hole = Rect::from_min_size(pos2(x + 3.5, y), vec2(5.0, 7.0));
+            painter.rect_filled(hole, 1.5, egui::Color32::from_gray(75));
+            y += 15.0;
+        }
+    }
+}
+
+/// Icon and text on a small plate over a picture.
+fn badge(
+    painter: &egui::Painter,
+    at: egui::Align2,
+    pos: egui::Pos2,
+    glyph: &str,
+    text: &str,
+    fill: egui::Color32,
+    color: egui::Color32,
+) {
+    let g = painter.layout_no_wrap(glyph.into(), ui::icon_font(ui::TEXT_XS), color);
+    let label = painter.layout_no_wrap(text.into(), ui::mono(ui::TEXT_XS), color);
+    let size = vec2(
+        g.size().x + label.size().x + 16.0,
+        label.size().y.max(g.size().y) + 6.0,
+    );
+    let r = at.anchor_size(pos, size);
+    painter.rect_filled(r, 6.0, fill);
+    let x = r.left() + 6.0;
+    let glyph_w = g.size().x;
+    painter.galley(pos2(x, r.center().y - g.size().y / 2.0), g, color);
+    painter.galley(
+        pos2(x + glyph_w + 4.0, r.center().y - label.size().y / 2.0),
+        label,
+        color,
+    );
 }
 
 /// First frame of a recording as a cached preview, and its length in seconds.
@@ -154,6 +334,15 @@ fn fit(area: Rect, size: [usize; 2]) -> Rect {
     Rect::from_center_size(area.center(), vec2(w, h) * k)
 }
 
+fn studio_of(cache: &mut HashMap<String, bool>, path: &str) -> bool {
+    if !is_mp4(path) {
+        return false;
+    }
+    *cache.entry(path.to_string()).or_insert_with(|| {
+        Path::new(path).exists() && snapling_core::studio::sidecar(Path::new(path)).exists()
+    })
+}
+
 /// A header button that the page cannot serve by itself.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Wish {
@@ -179,6 +368,9 @@ pub struct History {
     entries: Vec<Entry>,
     query: String,
     period: usize,
+    /// 0 is everything, then `Kind` in order.
+    kind: usize,
+    studio_only: bool,
     now: String,
     status: String,
     tex: HashMap<String, Option<TextureHandle>>,
@@ -186,6 +378,8 @@ pub struct History {
     broken: HashSet<String>,
     secs: HashMap<String, f64>,
     studio: HashMap<String, bool>,
+    /// Sizes of the files shown in the panel.
+    sizes: HashMap<String, Option<String>>,
     cuttable: HashMap<String, bool>,
     ask: Sender<String>,
     got: Receiver<Picture>,
@@ -245,11 +439,14 @@ impl History {
             entries,
             query: String::new(),
             period: 0,
+            kind: 0,
+            studio_only: false,
             status: String::new(),
             tex: HashMap::new(),
             broken: HashSet::new(),
             secs: HashMap::new(),
             studio: HashMap::new(),
+            sizes: HashMap::new(),
             cuttable: HashMap::new(),
             ask,
             got,
@@ -291,26 +488,35 @@ impl History {
     /// The selection and the top row of the grid stay on their entries.
     fn reload(&mut self) {
         let same = |a: &Entry, b: &Entry| a.time == b.time && a.path == b.path && a.kind == b.kind;
-        let step = CARD_H + GAP;
-        let row = (self.scroll.0 / step) as usize;
+        let visible = self.visible();
         let top = (self.scroll.0 > 0.0)
-            .then(|| self.visible().get(row * self.columns).map(|v| v.0))
-            .flatten()
-            .map(|i| self.entries[i].clone());
+            .then(|| {
+                let (lines, _) = self.layout(&visible);
+                lines
+                    .iter()
+                    .find(|l| !l.head && l.y + l.height() > self.scroll.0)
+                    .map(|l| (l.y, self.entries[visible[l.cells.start].0].clone()))
+            })
+            .flatten();
         let selected = self.selected.map(|i| self.entries[i].clone());
         self.entries = history::load(&self.hooks.file);
         self.entries.reverse();
+        self.studio.retain(|_, studio| *studio);
+        self.sizes.clear();
+        self.cuttable.clear();
         self.selected = selected.and_then(|s| self.entries.iter().position(|e| same(e, &s)));
         self.big &= self.selected.is_some();
-        let at = top.and_then(|top| {
-            self.visible()
+        if let Some((old, top)) = top {
+            let visible = self.visible();
+            let (lines, _) = self.layout(&visible);
+            let new = visible
                 .iter()
                 .position(|v| same(&self.entries[v.0], &top))
-        });
-        if let Some(new) = at.map(|at| at / self.columns)
-            && new != row
-        {
-            self.scroll_to = Some(self.scroll.0 + (new as f32 - row as f32) * step);
+                .and_then(|cell| line_of(&lines, cell))
+                .map(|l| lines[l].y);
+            if let Some(new) = new.filter(|&new| new != old) {
+                self.scroll_to = Some(self.scroll.0 + new - old);
+            }
         }
         let changed: Vec<String> = self
             .mtimes
@@ -328,12 +534,37 @@ impl History {
                 self.full = None;
             }
         }
-        self.studio.clear();
-        self.cuttable.clear();
+    }
+
+    /// Entries passing every filter.
+    fn visible(&mut self) -> Vec<(usize, String)> {
+        let mut list = self.found();
+        self.narrow(&mut list);
+        list
+    }
+
+    /// The kind and studio filters, over what `found` gave.
+    fn narrow(&mut self, list: &mut Vec<(usize, String)>) {
+        let entries = &self.entries;
+        if self.kind > 0 {
+            list.retain(|v| kind_of(&entries[v.0]) as usize + 1 == self.kind);
+        }
+        if self.studio_only {
+            let cache = &mut self.studio;
+            list.retain(|v| studio_of(cache, &entries[v.0].path));
+        }
+    }
+
+    fn layout(&self, visible: &[(usize, String)]) -> (Vec<Line>, f32) {
+        let days: Vec<&str> = visible
+            .iter()
+            .map(|v| self.entries[v.0].time.get(..10).unwrap_or(""))
+            .collect();
+        lines(&days, self.columns)
     }
 
     /// Entries passing the search and the period, with the text line that matched.
-    fn visible(&self) -> Vec<(usize, String)> {
+    fn found(&self) -> Vec<(usize, String)> {
         let max_days = [None, Some(0), Some(6)][self.period];
         self.entries
             .iter()
@@ -579,15 +810,23 @@ impl History {
             return Some(Act::Remove(index));
         }
         let step = |k: Key| ctx.input(|i| i.key_pressed(k));
-        let down = if self.big { 1 } else { self.columns };
+        let (lines, _) = self.layout(visible);
         let to = if step(Key::ArrowRight) {
             at + 1
         } else if step(Key::ArrowLeft) {
             at.saturating_sub(1)
         } else if step(Key::ArrowDown) {
-            at + down
+            if self.big {
+                at + 1
+            } else {
+                vertical(&lines, at, true)
+            }
         } else if step(Key::ArrowUp) {
-            at.saturating_sub(down)
+            if self.big {
+                at.saturating_sub(1)
+            } else {
+                vertical(&lines, at, false)
+            }
         } else if step(Key::Enter) {
             return Some(Act::Big(index));
         } else {
@@ -595,13 +834,20 @@ impl History {
         };
         let to = shown[to.min(shown.len() - 1)];
         let cell = visible.iter().position(|v| v.0 == to).unwrap_or(0);
-        let row = (cell / self.columns.max(1)) as f32;
-        let (top, bottom) = (row * (CARD_H + GAP), (row + 1.0) * (CARD_H + GAP));
-        let (offset, height) = self.scroll;
-        if top < offset {
-            self.scroll_to = Some(top);
-        } else if bottom > offset + height {
-            self.scroll_to = Some(bottom - height);
+        if let Some(l) = line_of(&lines, cell) {
+            let bottom = lines[l].y + lines[l].height();
+            // The first row of a day brings its header along.
+            let top = if l > 0 && lines[l - 1].head {
+                lines[l - 1].y
+            } else {
+                lines[l].y
+            };
+            let (offset, height) = self.scroll;
+            if top < offset {
+                self.scroll_to = Some(top);
+            } else if bottom > offset + height {
+                self.scroll_to = Some(bottom - height);
+            }
         }
         Some(Act::Select(to))
     }
@@ -630,13 +876,7 @@ impl History {
     }
 
     fn is_studio(&mut self, e: &Entry) -> bool {
-        if !is_mp4(&e.path) {
-            return false;
-        }
-        *self.studio.entry(e.path.clone()).or_insert_with(|| {
-            Path::new(&e.path).exists()
-                && snapling_core::studio::sidecar(Path::new(&e.path)).exists()
-        })
+        studio_of(&mut self.studio, &e.path)
     }
 
     fn can_cut(&mut self, e: &Entry) -> bool {
@@ -649,44 +889,56 @@ impl History {
             .or_insert_with(|| Path::new(&e.path).exists())
     }
 
-    /// Play mark, length and studio tag over the picture of a recording.
-    fn video_marks(&mut self, ui: &egui::Ui, shot: Rect, e: &Entry) {
-        if !Self::is_recording(e) {
+    /// Film strips, play button, length and studio tag of a video; the loop mark of a GIF.
+    /// `hot`: the play button is orange, for the selected one.
+    fn marks(&mut self, ui: &egui::Ui, shot: Rect, e: &Entry, hot: bool) {
+        let kind = kind_of(e);
+        if kind == Kind::Photo {
             return;
         }
-        let shade = egui::Color32::from_black_alpha(150);
-        let badge = |at: egui::Align2, text: String, pos: egui::Pos2, font: egui::FontId| {
-            let g = ui
-                .painter()
-                .layout_no_wrap(text, font, egui::Color32::WHITE);
-            let r = at.anchor_size(pos, g.size() + vec2(10.0, 4.0));
-            ui.painter().rect_filled(r, 5.0, shade);
-            ui.painter()
-                .galley(r.min + vec2(5.0, 2.0), g, egui::Color32::WHITE);
-        };
+        let shade = egui::Color32::from_black_alpha(180);
+        let white = egui::Color32::WHITE;
+        if kind == Kind::Gif {
+            let at = shot.right_bottom() - vec2(6.0, 6.0);
+            let corner = egui::Align2::RIGHT_BOTTOM;
+            return badge(ui.painter(), corner, at, icon::REPEAT, "GIF", shade, white);
+        }
+        film(ui.painter(), shot);
         if self.tex.get(&e.path).is_some_and(Option::is_some) {
+            let fill = if hot {
+                ui::ACCENT
+            } else {
+                egui::Color32::from_white_alpha(230)
+            };
+            ui.painter().circle_filled(shot.center(), 20.0, fill);
             ui.painter().text(
                 shot.center(),
                 egui::Align2::CENTER_CENTER,
-                icon::PLAY_CIRCLE,
-                ui::icon_font(ui::TEXT_XL),
-                egui::Color32::from_white_alpha(220),
+                icon::PLAY,
+                ui::icon_font(ui::TEXT_L),
+                egui::Color32::from_gray(20),
             );
         }
         if let Some(s) = self.secs.get(&e.path) {
             badge(
+                ui.painter(),
                 egui::Align2::RIGHT_BOTTOM,
-                clock(*s),
-                shot.right_bottom() - vec2(6.0, 6.0),
-                ui::mono(ui::TEXT_XS),
+                shot.right_bottom() - vec2(FILM + 6.0, 6.0),
+                icon::VIDEO_CAMERA,
+                &clock(*s),
+                shade,
+                white,
             );
         }
         if self.is_studio(e) {
             badge(
+                ui.painter(),
                 egui::Align2::LEFT_TOP,
-                t("Студия").into(),
-                shot.left_top() + vec2(6.0, 6.0),
-                ui::mono(ui::TEXT_XS),
+                shot.left_top() + vec2(FILM + 6.0, 6.0),
+                icon::SPARKLE,
+                t("Студия"),
+                ui::ACCENT,
+                egui::Color32::from_gray(20),
             );
         }
     }
@@ -719,7 +971,7 @@ impl History {
             }
             None => self.placeholder(ui, shot, &e),
         }
-        self.video_marks(ui, shot, &e);
+        self.marks(ui, shot, &e, self.selected == Some(index));
         let text = Rect::from_min_max(
             pos2(rect.left() + 10.0, shot.bottom() + 4.0),
             pos2(rect.right() - 10.0, rect.bottom() - 4.0),
@@ -730,14 +982,25 @@ impl History {
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
         area.set_clip_rect(text.intersect(ui.clip_rect()));
-        let when = history::when(&e.time, &self.now);
+        let kind = kind_of(&e);
+        let mark = if kind == Kind::Video {
+            ui::ACCENT
+        } else {
+            p.muted
+        };
+        area.label(
+            RichText::new(kind_icon(kind))
+                .font(ui::icon_font(ui::TEXT_S))
+                .color(mark),
+        );
+        let when = e.time.get(11..16).unwrap_or("");
         let width = area
             .painter()
-            .layout_no_wrap(when.clone(), ui::mono(ui::TEXT_XS), p.muted)
+            .layout_no_wrap(when.into(), ui::mono(ui::TEXT_XS), p.muted)
             .size()
             .x;
         area.scope(|ui| {
-            ui.set_max_width(text.width() - width - 8.0);
+            ui.set_max_width((ui.available_width() - width - 8.0).max(0.0));
             ui::short(
                 ui,
                 RichText::new(Self::title(&e))
@@ -766,57 +1029,85 @@ impl History {
     fn actions(&self, ui: &mut egui::Ui, index: usize, act: &mut Option<Act>) {
         let e = &self.entries[index];
         let w = ui.available_width();
-        if ui::primary(ui, t("Копировать"), Some(w), 40.0).clicked() {
-            *act = Some(Act::Copy(index));
-        }
         let half = (w - 8.0) / 2.0;
-        if Self::is_recording(e) {
-            if !e.path.is_empty() && ui::tone(ui, t("Открыть"), Some(w), 38.0).clicked() {
-                *act = Some(Act::Big(index));
+        let cut = self.cuttable.get(&e.path) == Some(&true);
+        let studio = cut && self.studio.get(&e.path) == Some(&true);
+        let button = |ui: &mut egui::Ui, label: &str, width: f32| {
+            ui::tone(ui, label, Some(width), 38.0).clicked()
+        };
+        let remove = |ui: &mut egui::Ui, width: f32| {
+            ui::tone(ui, t("Убрать"), Some(width), 38.0)
+                .on_hover_text(t("Файл на диске остаётся"))
+                .clicked()
+        };
+        let main = if studio {
+            t("Открыть в студии")
+        } else {
+            t("Копировать")
+        };
+        if ui::primary(ui, main, Some(w), 40.0).clicked() {
+            *act = Some(if studio {
+                Act::Cut(index)
+            } else {
+                Act::Copy(index)
+            });
+        }
+        if e.path.is_empty() {
+            if remove(ui, w) {
+                *act = Some(Act::Remove(index));
             }
-            if self.cuttable.get(&e.path) == Some(&true) {
-                let label = if self.studio.get(&e.path) == Some(&true) {
-                    t("Открыть студию")
-                } else {
-                    t("Обрезать")
-                };
-                if ui::tone(ui, label, Some(w), 38.0).clicked() {
-                    *act = Some(Act::Cut(index));
-                }
-            }
-            if ui::tone(ui, t("В папке"), Some(w), 38.0).clicked() {
-                *act = Some(Act::Reveal(index));
-            }
-        } else if !e.path.is_empty() {
+        } else if Self::is_recording(e) {
             ui.horizontal(|ui| {
-                if ui::tone(ui, t("Редактор"), Some(half), 38.0).clicked() {
+                if button(ui, t("Смотреть"), half) {
+                    *act = Some(Act::Big(index));
+                }
+                if studio {
+                    if button(ui, t("Копировать"), half) {
+                        *act = Some(Act::Copy(index));
+                    }
+                } else if cut {
+                    if button(ui, t("Обрезать"), half) {
+                        *act = Some(Act::Cut(index));
+                    }
+                } else if button(ui, t("В папке"), half) {
+                    *act = Some(Act::Reveal(index));
+                }
+            });
+            ui.horizontal(|ui| {
+                if cut && button(ui, t("В папке"), half) {
+                    *act = Some(Act::Reveal(index));
+                }
+                if remove(ui, if cut { half } else { w }) {
+                    *act = Some(Act::Remove(index));
+                }
+            });
+        } else {
+            ui.horizontal(|ui| {
+                if button(ui, t("Изменить"), half) {
                     *act = Some(Act::Edit(index));
                 }
-                if ui::tone(ui, t("Закрепить"), Some(half), 38.0).clicked() {
+                if button(ui, t("Закрепить"), half) {
                     *act = Some(Act::Pin(index));
                 }
             });
             ui.horizontal(|ui| {
-                if ui::tone(ui, t("В папке"), Some(half), 38.0).clicked() {
-                    *act = Some(Act::Reveal(index));
-                }
                 let label = if self.reading.is_some() {
                     t("Распознаю…")
                 } else {
                     t("Текст")
                 };
                 let free = self.reading.is_none();
-                let r = ui.add_enabled_ui(free, |ui| ui::tone(ui, label, Some(half), 38.0));
-                if r.inner.clicked() {
+                let r = ui.add_enabled_ui(free, |ui| button(ui, label, half));
+                if r.inner {
                     *act = Some(Act::Read(index));
                 }
+                if button(ui, t("В папке"), half) {
+                    *act = Some(Act::Reveal(index));
+                }
             });
-        }
-        if ui::ghost_text_w(ui, t("Убрать"), w, 38.0)
-            .on_hover_text(t("Файл на диске остаётся"))
-            .clicked()
-        {
-            *act = Some(Act::Remove(index));
+            if remove(ui, w) {
+                *act = Some(Act::Remove(index));
+            }
         }
     }
 
@@ -835,18 +1126,40 @@ impl History {
             None if e.path.is_empty() => {}
             None => self.placeholder(ui, area, &e),
         }
-        self.video_marks(ui, area, &e);
+        self.marks(ui, area, &e, true);
         if r.double_clicked() {
             *act = Some(Act::Big(index));
         }
         ui.spacing_mut().item_spacing.y = 2.0;
-        ui::short(
+        let kind = kind_of(&e);
+        let name = match kind {
+            _ if e.path.is_empty() => t("Текст").to_string(),
+            Kind::Photo => t("Фото").to_string(),
+            Kind::Gif => "GIF".to_string(),
+            Kind::Video => match self.secs.get(&e.path) {
+                Some(s) => format!("{}, {}", t("Видео"), clock(*s)),
+                None => t("Видео").to_string(),
+            },
+        };
+        ui.horizontal(|ui| {
+            let mark = if kind == Kind::Video {
+                ui::ACCENT
+            } else {
+                p.muted
+            };
+            ui.label(
+                RichText::new(kind_icon(kind))
+                    .font(ui::icon_font(ui::TEXT_M))
+                    .color(mark),
+            );
+            ui.label(RichText::new(name).font(ui::semi(ui::TEXT_M)));
+        });
+        let mut data = vec![Self::title(&e), self.meta(&e)];
+        let size = self.sizes.entry(e.path.clone());
+        data.extend(size.or_insert_with(|| file_size(&e.path)).clone());
+        ui::wrapped(
             ui,
-            RichText::new(Self::title(&e)).font(ui::semi(ui::TEXT_M)),
-        );
-        ui::short(
-            ui,
-            RichText::new(self.meta(&e))
+            RichText::new(data.join(" · "))
                 .font(ui::mono(ui::TEXT_XS))
                 .color(p.muted),
         );
@@ -855,10 +1168,13 @@ impl History {
             let line = format!("«{hit}»");
             ui::short(ui, RichText::new(line).size(ui::TEXT_XS).color(p.warn));
         }
+        // The buttons read both caches.
+        self.is_studio(&e);
+        self.can_cut(&e);
         let rows = if e.path.is_empty() {
             1.0
         } else if Self::is_recording(&e) {
-            if self.can_cut(&e) { 4.0 } else { 3.0 }
+            2.0
         } else {
             3.0
         };
@@ -986,6 +1302,59 @@ impl History {
         }
     }
 
+    /// Kind with counts, studio only, and the period at the right edge; wraps when narrow.
+    fn filters(&mut self, ui: &mut egui::Ui, counts: [usize; 4]) {
+        ui.horizontal_wrapped(|ui| {
+            let items = [t("Всё"), t("Фото"), t("Видео"), "GIF"];
+            let items: Vec<String> = items
+                .iter()
+                .zip(counts)
+                .map(|(name, n)| format!("{name} {n}"))
+                .collect();
+            let items: Vec<&str> = items.iter().map(String::as_str).collect();
+            if let Some(i) = ui::segmented(ui, &items, self.kind, 32.0) {
+                self.kind = i;
+            }
+            // Off it is only an outline, so as not to look pressed beside the chosen kind.
+            let (fill, line) = if self.studio_only {
+                (ui::ACCENT.gamma_multiply(0.18), ui::ACCENT)
+            } else {
+                (egui::Color32::TRANSPARENT, ui::pal(ui.ctx()).line)
+            };
+            let studio = egui::Button::new(t("Только студия"))
+                .selected(self.studio_only)
+                .fill(fill)
+                .stroke(egui::Stroke::new(1.0, line))
+                .corner_radius(10)
+                .min_size(vec2(0.0, 38.0));
+            if ui.add(studio).clicked() {
+                self.studio_only = !self.studio_only;
+            }
+            let periods = [t("За всё время"), t("Сегодня"), t("Неделя")];
+            let font = ui::semi(ui::TEXT_S);
+            let need: f32 = periods
+                .iter()
+                .map(|s| {
+                    let g = ui.painter().layout_no_wrap(
+                        s.to_string(),
+                        font.clone(),
+                        egui::Color32::WHITE,
+                    );
+                    g.size().x + 28.0
+                })
+                .sum::<f32>()
+                + 6.0;
+            if ui.available_width() < need {
+                ui.end_row();
+            } else {
+                ui.add_space(ui.available_width() - need);
+            }
+            if let Some(i) = ui::segmented(ui, &periods, self.period, 32.0) {
+                self.period = i;
+            }
+        });
+    }
+
     /// Draws the page into the free space of `ui`. `active`: nothing covers it, keys are its own.
     /// `panel_left`: the settings panel comes from the left, its icons go there.
     pub fn show(&mut self, ui: &mut egui::Ui, active: bool, panel_left: bool) {
@@ -996,7 +1365,12 @@ impl History {
             self.big = false;
         }
         let p = ui::pal(&ctx);
-        let visible = self.visible();
+        let mut visible = self.found();
+        let mut counts = [visible.len(), 0, 0, 0];
+        for v in &visible {
+            counts[kind_of(&self.entries[v.0]) as usize + 1] += 1;
+        }
+        self.narrow(&mut visible);
         if !visible.iter().any(|v| Some(v.0) == self.selected) {
             self.big &= self.selected.is_none();
             self.selected = visible.first().map(|v| v.0);
@@ -1040,11 +1414,6 @@ impl History {
                         ui.add_space(6.0);
                     }
                     ui::heading(ui, t("Галерея"), ui::TEXT_XL);
-                    ui.add_space(8.0);
-                    let items = [t("Всё"), t("Сегодня"), t("Неделя")];
-                    if let Some(i) = ui::segmented(ui, &items, self.period, 32.0) {
-                        self.period = i;
-                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if !panel_left {
                             self.panel_icons(ui);
@@ -1088,6 +1457,8 @@ impl History {
                             });
                     });
                 });
+                ui.add_space(10.0);
+                self.filters(ui, counts);
             });
         egui::Panel::bottom("foot")
             .show_separator_line(false)
@@ -1144,38 +1515,55 @@ impl History {
             }))
             .show(ui, |ui| {
                 if visible.is_empty() {
-                    ui.centered_and_justified(|ui| {
-                        let text = if self.entries.is_empty() {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space((ui.available_height() / 2.0 - 40.0).max(0.0));
+                        let none = self.entries.is_empty();
+                        let text = if none {
                             t("Здесь появятся сохранённые снимки")
                         } else {
                             t("Ничего не найдено")
                         };
                         ui.label(RichText::new(text).color(p.muted));
+                        if !none && ui::ghost_text(ui, t("Сбросить фильтры"), 36.0).clicked()
+                        {
+                            self.query.clear();
+                            self.period = 0;
+                            self.kind = 0;
+                            self.studio_only = false;
+                        }
                     });
                     return;
                 }
                 let columns = (((ui.available_width() + GAP) / (CARD_W + GAP)) as usize).max(1);
                 self.columns = columns;
                 let width = (ui.available_width() - GAP * (columns - 1) as f32) / columns as f32;
-                let rows = visible.len().div_ceil(columns);
+                let (lines, total) = self.layout(&visible);
                 let mut area = egui::ScrollArea::vertical().auto_shrink(false);
                 if let Some(y) = self.scroll_to.take() {
                     area = area.vertical_scroll_offset(y);
                 }
                 ui.spacing_mut().item_spacing.y = 0.0;
-                let out = area.show_rows(ui, CARD_H + GAP, rows, |ui, range| {
-                    for r in range {
-                        let (rect, _) = ui.allocate_exact_size(
-                            vec2(ui.available_width(), CARD_H + GAP),
-                            Sense::hover(),
-                        );
-                        for c in 0..columns {
-                            let Some((index, _)) = visible.get(r * columns + c) else {
-                                break;
-                            };
-                            let min = rect.min + vec2((width + GAP) * c as f32, 0.0);
-                            let cell = Rect::from_min_size(min, vec2(width, CARD_H));
-                            if let Some(a) = self.card(ui, cell, *index) {
+                let out = area.show_viewport(ui, |ui, view| {
+                    let (all, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), total), Sense::hover());
+                    let first = lines.partition_point(|l| l.y + l.height() <= view.min.y);
+                    for line in lines[first..].iter().take_while(|l| l.y < view.max.y) {
+                        let top = all.min + vec2(0.0, line.y);
+                        if line.head {
+                            let time = &self.entries[visible[line.cells.start].0].time;
+                            ui.painter().text(
+                                top + vec2(0.0, HEAD_H / 2.0 - 3.0),
+                                egui::Align2::LEFT_CENTER,
+                                day_label(time, &self.now),
+                                ui::semi(ui::TEXT_S),
+                                p.muted,
+                            );
+                            continue;
+                        }
+                        for (c, cell) in line.cells.clone().enumerate() {
+                            let min = top + vec2((width + GAP) * c as f32, 0.0);
+                            let rect = Rect::from_min_size(min, vec2(width, CARD_H));
+                            if let Some(a) = self.card(ui, rect, visible[cell].0) {
                                 act = Some(a);
                             }
                         }
@@ -1186,5 +1574,51 @@ impl History {
         if let Some(a) = act {
             self.apply(a);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kind_by_record_and_extension() {
+        let of = |path: &str, kind: &str| {
+            kind_of(&Entry::new(String::new(), path, (1, 1), "", kind, ""))
+        };
+        assert_eq!(of("a.MP4", "record"), Kind::Video);
+        assert_eq!(of("a.GIF", "record"), Kind::Gif);
+        assert_eq!(of("a.png", "region"), Kind::Photo);
+    }
+
+    #[test]
+    fn day_headers() {
+        let now = "2026-12-25T10:00:00";
+        assert_eq!(day_label("2026-12-25T01:00:00", now), "Сегодня");
+        assert_eq!(day_label("2026-12-24T23:00:00", now), "Вчера");
+        assert_eq!(day_label("2026-12-20T12:00:00", now), "20 декабря");
+        assert_eq!(day_label("2025-01-02T12:00:00", now), "2 января 2025");
+        assert_eq!(day_label("broken", now), "broken");
+    }
+
+    #[test]
+    fn rows_break_by_day_and_arrows_skip_headers() {
+        let (lines, total) = lines(&["b", "b", "b", "a", "a"], 2);
+        let cells: Vec<_> = lines.iter().map(|l| (l.head, l.cells.clone())).collect();
+        assert_eq!(
+            cells,
+            [
+                (true, 0..3),
+                (false, 0..2),
+                (false, 2..3),
+                (true, 3..5),
+                (false, 3..5),
+            ]
+        );
+        assert_eq!(total, 2.0 * HEAD_H + 3.0 * (CARD_H + GAP));
+        assert_eq!(vertical(&lines, 1, true), 2);
+        assert_eq!(vertical(&lines, 2, true), 3);
+        assert_eq!(vertical(&lines, 4, false), 2);
+        assert_eq!(vertical(&lines, 4, true), 4);
     }
 }

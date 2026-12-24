@@ -356,7 +356,7 @@ pub fn set_busy(on: bool) {
 }
 
 /// Debug builds: `SNAP_PREVIEW=<dir>/<name>` saves the window to `<name>.png` after two seconds
-/// and exits. Needs no focus and sends no input.
+/// (or `SNAP_AFTER`) and exits. Needs no focus and sends no input.
 #[cfg(debug_assertions)]
 pub fn preview(ctx: &egui::Context) {
     let Some(path) = std::env::var_os("SNAP_PREVIEW") else {
@@ -364,7 +364,9 @@ pub fn preview(ctx: &egui::Context) {
     };
     ctx.request_repaint();
     let id = Id::new("preview-asked");
-    if ctx.input(|i| i.time) > 2.0 && !ctx.data(|d| d.get_temp::<bool>(id).unwrap_or(false)) {
+    let after = std::env::var("SNAP_AFTER").ok();
+    let after = after.and_then(|s| s.parse().ok()).unwrap_or(2.0);
+    if ctx.input(|i| i.time) > after && !ctx.data(|d| d.get_temp::<bool>(id).unwrap_or(false)) {
         ctx.data_mut(|d| d.insert_temp(id, true));
         ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::default()));
     }

@@ -13,6 +13,7 @@ pub mod hotkey;
 pub mod i18n;
 pub mod keys;
 pub mod look;
+pub mod mix;
 pub mod ocr;
 pub mod pin;
 pub mod preset;

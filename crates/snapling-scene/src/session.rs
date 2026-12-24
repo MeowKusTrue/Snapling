@@ -731,8 +731,6 @@ impl Session {
             }
             Err(e) => {
                 self.note = Some(e);
-                // Nothing to wait for: the next press takes the picture as it is.
-                self.waiting = None;
             }
         }
         self.repaint_all = true;
@@ -1378,6 +1376,22 @@ mod tests {
         assert_eq!(s.key(Key::Enter, NONE), Step::Stay);
         assert_eq!(s.take_ready(), None);
         assert!(s.set_lookup(look.seq, Ok(Vec::new()), false));
+        assert_eq!(s.take_ready(), Some(Outcome::Copy));
+    }
+
+    #[test]
+    fn a_failed_translation_does_not_swallow_the_copy() {
+        let mut s = session(Options {
+            translate: true,
+            ..Options::default()
+        });
+        drag(&mut s, pt(20, 30), pt(120, 80));
+        let look = s.take_lookup().expect("read");
+        assert_eq!(
+            s.key(Key::Char('c'), Mods { ctrl: true, ..NONE }),
+            Step::Stay
+        );
+        assert!(s.set_lookup(look.seq, Err("no model".into()), false));
         assert_eq!(s.take_ready(), Some(Outcome::Copy));
     }
 

@@ -663,7 +663,7 @@ pub(crate) fn record(
         fps,
         quality: rec.quality,
         sound: !mix.is_empty(),
-        split: rec.split_audio && mix.both() && matches!(dest, Dest::File(_)),
+        split: (rec.split_audio || rec.studio) && mix.both() && matches!(dest, Dest::File(_)),
         gpu: Some((&gpu.manager, hw)),
         gop,
         bitrate: rec.video_mbps.min(200) * 1_000_000,

@@ -1,4 +1,5 @@
 //! The timeline of the cut window: the film strip with the kept pieces, zoom blocks and subtitles.
+use crate::studio_sound::{MIC, SYSTEM, wave};
 use crate::studio_ui::{StudioUi, ease};
 use crate::ui::{self, ACCENT};
 use eframe::egui::{
@@ -10,6 +11,7 @@ use snapling_core::captions;
 use snapling_core::cut::Edit;
 use snapling_core::i18n::{t, tf};
 use snapling_core::look::Word;
+use snapling_core::mix::{MUSIC_MIN, Music, out_second};
 use snapling_core::studio::{self, Seg};
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
@@ -21,11 +23,13 @@ const STRIP: f32 = 22.0;
 const STRIP_H: f32 = 48.0;
 const LANE_H: f32 = 28.0;
 const GAP: f32 = 8.0;
+/// Room for the buttons left of the lanes.
+const GUTTER: f32 = 38.0;
 const CARD_W: f32 = 160.0;
 const CARDS: usize = 200;
 const CARD_WAIT: Duration = Duration::from_millis(120);
 
-/// What Del removes: a kept piece, a zoom block or the subtitle line with this word.
+/// What Del removes: a kept piece, a zoom block, the subtitle line with this word or the music.
 #[derive(Clone, Copy, PartialEq, Default)]
 pub enum Pick {
     #[default]
@@ -33,6 +37,7 @@ pub enum Pick {
     Piece(usize),
     Zoom(usize),
     Line(usize),
+    Music,
 }
 
 enum Drag {
@@ -46,6 +51,25 @@ enum Drag {
         start: bool,
         was: Vec<Word>,
     },
+    /// The start or the end of the music, or all of it held this far from its start.
+    Music(Option<bool>, f64, Box<Music>),
+}
+
+/// A lane under the film.
+#[derive(Clone, Copy, PartialEq)]
+enum Row {
+    Zoom,
+    Lines,
+    Voice(usize),
+    Music,
+}
+
+fn rows(s: &StudioUi) -> Vec<Row> {
+    let mut v = vec![Row::Zoom];
+    v.extend((!s.words.is_empty()).then_some(Row::Lines));
+    v.extend((0..s.sounds.lanes).map(Row::Voice));
+    v.extend(s.mix.music.is_some().then_some(Row::Music));
+    v
 }
 
 struct Thumbs {
@@ -75,8 +99,8 @@ pub struct Timeline {
 }
 
 pub fn height(studio: Option<&StudioUi>) -> f32 {
-    let lanes = studio.map_or(0, |s| 1 + u8::from(!s.words.is_empty()));
-    STRIP + STRIP_H + f32::from(lanes) * (GAP + LANE_H) + 6.0
+    let lanes = studio.map_or(0, |s| rows(s).len());
+    STRIP + STRIP_H + lanes as f32 * (GAP + LANE_H) + 6.0
 }
 
 pub fn clock(s: f64) -> String {
@@ -329,12 +353,18 @@ impl Timeline {
         let p = ui::pal(&ctx);
         self.thumbs.poll(&ctx);
         let size = vec2(ui.available_width(), height(studio.as_deref()));
-        let (rect, r) = ui.allocate_exact_size(size, Sense::click_and_drag());
+        let (whole, r) = ui.allocate_exact_size(size, Sense::click_and_drag());
+        let mut rect = whole;
+        if studio.is_some() {
+            rect.min.x += GUTTER;
+        }
         let dur = edit.duration.max(1e-3);
         let wide = f64::from(rect.width().max(1.0));
 
-        let over = r.contains_pointer() && r.enabled();
         let mouse = ctx.input(|i| i.pointer.interact_pos());
+        // The buttons on the left are no part of the time.
+        let over =
+            r.contains_pointer() && r.enabled() && mouse.is_some_and(|m| m.x > rect.left() - 7.0);
         if let Some(m) = mouse
             && over
         {
@@ -365,6 +395,15 @@ impl Timeline {
             vec2(rect.width(), STRIP_H),
         );
 
+        let rows = studio.as_deref().map_or_else(Vec::new, rows);
+        let row_of = |r: Row| rows.iter().position(|x| *x == r).map(|i| lane(i as f32));
+        let tune = studio.as_ref().and_then(|s| {
+            let m = s.mix.music.as_ref()?;
+            Some(Seg {
+                start: m.at,
+                end: m.end,
+            })
+        });
         let per = studio.as_ref().map_or(1, |s| captions::per(&s.look.caps));
         let pieces = segs(&edit.pieces());
         let zooms = studio.as_ref().map_or_else(Vec::new, |s| s.segs.clone());
@@ -383,8 +422,10 @@ impl Timeline {
                 find(&pieces).map(|(i, e)| (Pick::Piece(i), e))
             } else if studio.is_some() && lane(0.0).contains(m) {
                 find(&zooms).map(|(i, e)| (Pick::Zoom(i), e))
-            } else if studio.is_some() && lane(1.0).contains(m) {
+            } else if row_of(Row::Lines).is_some_and(|r| r.contains(m)) {
                 find(&spoken).map(|(i, e)| (Pick::Line(said[i].0.start), e))
+            } else if row_of(Row::Music).is_some_and(|r| r.contains(m)) {
+                find(tune.as_slice()).map(|(_, e)| (Pick::Music, e))
             } else {
                 None
             };
@@ -426,6 +467,12 @@ impl Timeline {
                         .as_ref()
                         .map_or_else(Vec::new, |s| s.words[range.clone()].to_vec());
                     Drag::Line { range, start, was }
+                }
+                (Pick::Music, edge) => {
+                    let was = studio.as_ref().and_then(|s| s.mix.music.clone());
+                    was.map_or(Drag::Head, |was| {
+                        Drag::Music(edge, sec(m.x) - was.at, Box::new(was))
+                    })
                 }
                 _ => Drag::Head,
             });
@@ -489,20 +536,30 @@ impl Timeline {
                         s.words[range.clone()].clone_from_slice(&now);
                     }
                 }
+                Drag::Music(edge, held, was) => {
+                    if let Some(s) = studio.as_mut() {
+                        let len = s.sounds.music_len();
+                        if let Some(now) = &mut s.mix.music {
+                            let ranges = edit.keep_ranges();
+                            let out = |t| out_second(t, &ranges, edit.speed.max(0.1));
+                            place_music(now, was, *edge, at, *held, (dur, len), out);
+                        }
+                    }
+                }
                 Drag::Piece(..) => {}
             }
         }
         let grip = match &self.drag {
-            Some(Drag::Piece(..) | Drag::Zoom(..) | Drag::Line { .. }) => {
-                Some(CursorIcon::ResizeHorizontal)
-            }
-            Some(Drag::Block(..)) => Some(CursorIcon::Grabbing),
+            Some(
+                Drag::Piece(..) | Drag::Zoom(..) | Drag::Line { .. } | Drag::Music(Some(_), ..),
+            ) => Some(CursorIcon::ResizeHorizontal),
+            Some(Drag::Block(..) | Drag::Music(None, ..)) => Some(CursorIcon::Grabbing),
             Some(Drag::Head) => None,
             None if pin.is_some() => Some(CursorIcon::PointingHand),
             None => match under {
                 (Pick::None, _) => None,
                 (_, Some(_)) => Some(CursorIcon::ResizeHorizontal),
-                (Pick::Zoom(_), None) => Some(CursorIcon::Grab),
+                (Pick::Zoom(_) | Pick::Music, None) => Some(CursorIcon::Grab),
                 _ => None,
             },
         };
@@ -605,6 +662,69 @@ impl Timeline {
                     label(&paint, room, &text.join(" "), color, None);
                 }
             }
+            let keep = edit.keep_ranges();
+            let kept = |t: f64| keep.iter().any(|k| t >= k.0 && t < k.1);
+            let time = |px: f32| from + f64::from(px - rect.left()) / wide * span;
+            for i in 0..s.sounds.lanes {
+                let Some(row) = row_of(Row::Voice(i)) else {
+                    continue;
+                };
+                paint.rect_filled(row, 8.0, p.card);
+                let (level, color) = [(s.mix.system, SYSTEM), (s.mix.mic, MIC)][i.min(1)];
+                let gain = level.gain();
+                let color = if gain > 0.0 { color } else { p.muted };
+                let loud = if gain > 0.0 { gain } else { 1.0 };
+                wave(&paint, row, |a, b| {
+                    let (a, b) = (time(a), time(b));
+                    let dim = if gain > 0.0 && kept(a) { 0.8 } else { 0.25 };
+                    let v = s.sounds.voice(i, a, b) * loud;
+                    (v, color.gamma_multiply(dim))
+                });
+            }
+            if let (Some(m), Some(row)) = (&s.mix.music, row_of(Row::Music)) {
+                paint.rect_filled(row, 8.0, p.card);
+                let part = Rect::from_x_y_ranges(x(m.at)..=x(m.end), row.y_range());
+                let on = ease(&ctx, r.id.with("music"), self.pick == Pick::Music);
+                let heard = m.level.gain() > 0.0;
+                let color = if heard { ACCENT } else { p.muted };
+                let hot = if under.0 == Pick::Music { 0.05 } else { 0.0 };
+                paint.rect(
+                    part,
+                    8.0,
+                    color.gamma_multiply(0.14 + 0.1 * on + hot),
+                    Stroke::new(1.0 + 0.5 * on, color.gamma_multiply(0.55 + 0.45 * on)),
+                    StrokeKind::Inside,
+                );
+                let out = |t| out_second(t, &keep, edit.speed.max(0.1));
+                let (begin, len) = (out(m.at), s.sounds.music_len().unwrap_or(1.0));
+                let clip = paint.with_clip_rect(part.shrink(2.0).intersect(paint.clip_rect()));
+                wave(&clip, part, |a, b| {
+                    let a = time(a);
+                    let mut at = m.skip + out(a) - begin;
+                    if m.looped {
+                        at = at.rem_euclid(len);
+                    }
+                    let v = s.sounds.tune(at, at + time(b) - a);
+                    let dim = if kept(a) { 0.75 } else { 0.25 };
+                    (v * 0.7, color.gamma_multiply(dim))
+                });
+                let room = part.width() - 16.0;
+                if room > 24.0 {
+                    let font = FontId::proportional(ui::TEXT_XS);
+                    let name = m.name.clone();
+                    let mut job = egui::text::LayoutJob::simple_singleline(name, font, p.text);
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(room.min(180.0));
+                    let g = clip.layout_job(job);
+                    // In sight even when the block begins left of the window.
+                    let left = (part.left() + 8.0)
+                        .max(rect.left() + 8.0)
+                        .min(part.right() - g.size().x - 8.0);
+                    let at = pos2(left, row.center().y - g.size().y / 2.0);
+                    let back = Rect::from_min_size(at, g.size()).expand2(vec2(5.0, 2.0));
+                    clip.rect_filled(back, 5.0, p.bg.gamma_multiply(0.8));
+                    clip.galley(at, g, p.text);
+                }
+            }
         }
 
         let head = x(seek.unwrap_or(pos));
@@ -623,6 +743,12 @@ impl Timeline {
             && strip.contains(m)
         {
             self.card(&ctx, strip, m.x, sec(m.x), dur);
+        }
+        if let Some(s) = studio {
+            for (i, row) in rows.iter().enumerate() {
+                let at = pos2(whole.left(), lane(i as f32).top());
+                gutter(ui, Rect::from_min_size(at, vec2(28.0, LANE_H)), *row, s);
+            }
         }
         seek
     }
@@ -716,6 +842,98 @@ impl Timeline {
     }
 }
 
+/// Moves the start or the end of the music to second `at`, or all of it. `len`: seconds of the
+/// recording and of the music file, `out`: a second of the recording in the finished video.
+fn place_music(
+    now: &mut Music,
+    was: &Music,
+    edge: Option<bool>,
+    at: f64,
+    held: f64,
+    (dur, len): (f64, Option<f64>),
+    out: impl Fn(f64) -> f64,
+) {
+    match edge {
+        Some(true) => {
+            now.at = at.clamp(0.0, (was.end - MUSIC_MIN).max(0.0));
+            // The tune stays where it was, only its start is cut off.
+            let skip = was.skip + out(now.at) - out(was.at);
+            now.skip = match len {
+                Some(len) if was.looped => skip.rem_euclid(len),
+                Some(len) => skip.clamp(0.0, (len - MUSIC_MIN).max(0.0)),
+                None => was.skip,
+            };
+        }
+        Some(false) => now.end = at.clamp((was.at + MUSIC_MIN).min(dur), dur),
+        None => {
+            let long = was.end - was.at;
+            now.at = (at - held).clamp(0.0, (dur - long).max(0.0));
+            now.end = now.at + long;
+        }
+    }
+}
+
+/// The button of a lane: turns it off and on.
+fn gutter(ui: &egui::Ui, rect: Rect, row: Row, s: &mut StudioUi) {
+    let p = ui::pal(ui.ctx());
+    let r = ui.interact(
+        rect,
+        ui.id().with(("lane", rect.top() as i32)),
+        Sense::click(),
+    );
+    let (glyph, color, on, name) = match row {
+        Row::Zoom => (icon::MAGNIFYING_GLASS_PLUS, p.text, s.look.zoom, t("Зум")),
+        Row::Lines => (icon::SUBTITLES, p.text, s.look.caps.on, t("Субтитры")),
+        Row::Voice(0) if s.sounds.lanes == 1 => {
+            let on = !s.mix.system.mute;
+            (icon::SPEAKER_HIGH, SYSTEM, on, t("Звук записи"))
+        }
+        Row::Voice(0) => {
+            let on = !s.mix.system.mute;
+            (icon::MONITOR, SYSTEM, on, t("Компьютер"))
+        }
+        Row::Voice(_) => (icon::MICROPHONE, MIC, !s.mix.mic.mute, t("Микрофон")),
+        Row::Music => {
+            let on = s.mix.music.as_ref().is_some_and(|m| !m.level.mute);
+            (icon::MUSIC_NOTES, ACCENT, on, t("Музыка"))
+        }
+    };
+    let over = ease(ui.ctx(), r.id.with("over"), r.hovered());
+    let paint = ui.painter();
+    paint.rect_filled(rect, 8.0, p.tone.lerp_to_gamma(p.ghost, over));
+    let ink = if on {
+        color
+    } else {
+        p.muted.gamma_multiply(0.6)
+    };
+    let mid = rect.center();
+    paint.text(mid, Align2::CENTER_CENTER, glyph, ui::icon_font(15.0), ink);
+    if !on {
+        let v = vec2(7.0, 7.0);
+        paint.line_segment([mid - v, mid + v], Stroke::new(1.5, p.muted));
+    }
+    ui::focus_ring(ui, &r, rect, 8.0);
+    r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, name));
+    let tip = if on {
+        tf("{name}: выключить", &[("name", &name)])
+    } else {
+        tf("{name}: включить", &[("name", &name)])
+    };
+    if r.on_hover_text(tip).clicked() {
+        match row {
+            Row::Zoom => s.look.zoom = !on,
+            Row::Lines => s.look.caps.on = !on,
+            Row::Voice(0) => s.mix.system.mute = on,
+            Row::Voice(_) => s.mix.mic.mute = on,
+            Row::Music => {
+                if let Some(m) = &mut s.mix.music {
+                    m.level.mute = on;
+                }
+            }
+        }
+    }
+}
+
 /// What lies between and around the pieces.
 fn edges_out(pieces: &[Seg], dur: f64) -> Vec<Seg> {
     let mut at = 0.0;
@@ -757,6 +975,24 @@ mod tests {
         assert_eq!(edge_at(&v, 4.95, 0.02), Some((0, false)));
         assert_eq!(edge_at(&v, 5.05, 0.02), Some((1, true)));
         assert_eq!(edge_at(&v, 2.5, 0.02), None);
+    }
+
+    #[test]
+    fn music_moves_and_is_cut() {
+        let mut was = Music::new("a".into(), String::new(), 10.0);
+        (was.at, was.end) = (2.0, 8.0);
+        let go = |was: &Music, edge, at, held| {
+            let mut m = was.clone();
+            place_music(&mut m, was, edge, at, held, (10.0, Some(3.0)), |t| t / 2.0);
+            (m.at, m.end, m.skip)
+        };
+        assert_eq!(go(&was, None, 9.0, 1.0), (4.0, 10.0, 0.0));
+        assert_eq!(go(&was, Some(false), 99.0, 0.0), (2.0, 10.0, 0.0));
+        assert_eq!(go(&was, Some(true), 6.0, 0.0), (6.0, 8.0, 2.0));
+        assert_eq!(go(&was, Some(true), 0.0, 0.0), (0.0, 8.0, 2.0));
+        was.looped = false;
+        assert_eq!(go(&was, Some(true), 0.0, 0.0), (0.0, 8.0, 0.0));
+        assert_eq!(go(&was, Some(true), 99.0, 0.0).0, 7.5);
     }
 
     #[test]

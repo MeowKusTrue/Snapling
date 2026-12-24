@@ -607,7 +607,7 @@ fn record(area: Rect, rec: Record, path: PathBuf, flags: &Flags) -> Result<Finis
                 fps,
                 quality: rec.quality,
                 sound: !mix.is_empty(),
-                split: rec.split_audio && mix.both(),
+                split: (rec.split_audio || rec.studio) && mix.both(),
                 gpu: None,
                 gop: fps * rec.keyframe_secs.min(10),
                 bitrate: rec.video_mbps.min(200) * 1_000_000,
@@ -840,8 +840,64 @@ mod tests {
     }
 }
 
+/// `seconds` of video at 15 fps with speakers at 0.2 and a voice at 0.4 in every other second,
+/// on tracks of their own.
+#[cfg(test)]
+pub(crate) fn split_sample(path: &std::path::Path, (w, h): (u32, u32), seconds: u32) {
+    start_media().unwrap();
+    let mut mp4 = Mp4::new(Mp4Cfg {
+        dest: Dest::File(path),
+        width: w,
+        height: h,
+        fps: 15,
+        quality: 1,
+        sound: true,
+        split: true,
+        gpu: None,
+        gop: 0,
+        bitrate: 0,
+        audio_kbps: 0,
+    })
+    .unwrap();
+    let step = Duration::from_secs(1) / 15;
+    for i in 0..seconds * 15 {
+        let shade = (40 + i % 60) as u8;
+        let frame = [shade, 90, 60, 255].repeat((w * h) as usize);
+        mp4.push(&frame, w, step * i, step).unwrap();
+        let tone = |loud: f32, hz: f32| -> Vec<f32> {
+            (0..audio::RATE / 15 * 2)
+                .map(|n| {
+                    let t = (i * audio::RATE / 15 + n / 2) as f32 / audio::RATE as f32;
+                    (t * hz * std::f32::consts::TAU).sin() * loud
+                })
+                .collect()
+        };
+        let system = tone(0.2, 220.0);
+        let mic = tone(if i / 15 % 2 == 1 { 0.4 } else { 0.0 }, 330.0);
+        let both = system.iter().zip(&mic).map(|(a, b)| a + b).collect();
+        mp4.push_split((both, system, mic)).unwrap();
+    }
+    mp4.finish().unwrap();
+}
+
 #[cfg(test)]
 mod live {
+    /// `SNAP_SAMPLE=<file.mp4> cargo test -p snapling-win split_sample_file -- --ignored`: a
+    /// recording for the studio, with the cursor beside it.
+    #[test]
+    #[ignore]
+    fn split_sample_file() {
+        let path = std::path::PathBuf::from(std::env::var("SNAP_SAMPLE").unwrap());
+        super::split_sample(&path, (1280, 720), 12);
+        let mut track = String::from("snapling-cursor 1 1280 720 100\n");
+        for i in 0..240u32 {
+            let down = u32::from(i % 60 > 50);
+            track += &format!("{} {} {} {down} 0\n", i * 50, 200 + i * 3, 150 + i);
+        }
+        std::fs::write(snapling_core::studio::sidecar(&path), track).unwrap();
+        assert!(snapling_core::studio::Track::load(&path).is_some());
+    }
+
     /// `cargo test -p snapling-win record_live -- --ignored --nocapture`: 2 s, a 1 s pause,
     /// 2 s more, with sound; prints where the file is.
     #[test]
@@ -945,6 +1001,7 @@ mod live {
                 duration: seconds,
                 ranges: &[(0.0, seconds)],
                 speed: 1.0,
+                mix: &snapling_core::mix::Mix::default(),
             },
             &out,
             |_| true,

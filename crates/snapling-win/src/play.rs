@@ -2,8 +2,10 @@
 //! whole for speech recognition; and the little pictures of the timeline.
 
 use crate::audio::{CHANNELS, RATE};
-use crate::export::{CANCELLED, Item, Source, floats, seconds_of, seek_to, swap_rb};
+use crate::export::{CANCELLED, Item, Source, audio_streams, floats, seconds_of, swap_rb};
+use crate::mix::{Pass, Voices};
 use crate::record::{MediaGuard, audio_type, start_media};
+use snapling_core::mix::Mix;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -16,8 +18,8 @@ use windows::Win32::Media::Audio::{
     IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, eConsole, eRender,
 };
 use windows::Win32::Media::MediaFoundation::{
-    IMFSourceReader, MF_MT_MAJOR_TYPE, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READERF_ENDOFSTREAM,
-    MF_SOURCE_READERF_ERROR, MFCreateSourceReaderFromURL, MFMediaType_Audio,
+    IMFSourceReader, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READERF_ENDOFSTREAM,
+    MF_SOURCE_READERF_ERROR, MFCreateSourceReaderFromURL,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::core::HSTRING;
@@ -32,27 +34,21 @@ fn err(e: windows::core::Error) -> String {
     e.to_string()
 }
 
-/// The first sound track of a file as 48 kHz stereo.
-struct Sound {
-    reader: IMFSourceReader,
+/// A sound track of a file as 48 kHz stereo.
+pub(crate) struct Sound {
+    pub(crate) reader: IMFSourceReader,
     stream: u32,
     _media: MediaGuard,
 }
 
 impl Sound {
-    fn open(path: &Path) -> Result<Self, String> {
+    pub(crate) fn open(path: &Path, nth: usize) -> Result<Self, String> {
         start_media()?;
         let media = MediaGuard;
         unsafe {
             let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path), None).map_err(err)?;
-            let stream = (0..16u32)
-                .find(|&i| {
-                    reader
-                        .GetNativeMediaType(i, 0)
-                        .and_then(|t| t.GetGUID(&MF_MT_MAJOR_TYPE))
-                        .is_ok_and(|g| g == MFMediaType_Audio)
-                })
-                .ok_or("no sound")?;
+            let streams = audio_streams(&reader, path);
+            let stream = *streams.get(nth).ok_or("no sound")?;
             reader
                 .SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
                 .map_err(err)?;
@@ -70,7 +66,7 @@ impl Sound {
     }
 
     /// The next samples and the frame they begin at; `None` at the end.
-    fn next(&mut self) -> Result<Option<(Vec<f32>, i64)>, String> {
+    pub(crate) fn next(&mut self) -> Result<Option<(Vec<f32>, i64)>, String> {
         loop {
             let (mut flags, mut at, mut sample) = (0u32, 0i64, None);
             unsafe {
@@ -102,7 +98,7 @@ impl Sound {
     }
 }
 
-fn frame_at(seconds: f64) -> i64 {
+pub(crate) fn frame_at(seconds: f64) -> i64 {
     (seconds * f64::from(RATE)).round() as i64
 }
 
@@ -159,7 +155,7 @@ impl Thin {
 /// The whole sound of `src` as 16 kHz mono, in its place in time; `progress` gets 0..1 and
 /// cancels by returning false. Blocking.
 pub fn speech_pcm(src: &Path, progress: impl Fn(f32) -> bool) -> Result<Vec<f32>, String> {
-    let mut sound = Sound::open(src)?;
+    let mut sound = Sound::open(src, 0)?;
     let seconds = seconds_of(&sound.reader, src).ok_or("unknown duration")?;
     let most = frame_at(seconds) + i64::from(RATE);
     let mut thin = Thin::new();
@@ -255,12 +251,12 @@ impl Stretch {
 }
 
 /// Fades frame `at` of the piece `a..b` near its edges.
-fn gain(at: i64, a: i64, b: i64) -> f32 {
+pub(crate) fn gain(at: i64, a: i64, b: i64) -> f32 {
     ((at - a).min(b - 1 - at) as f32 / FADE as f32).clamp(0.0, 1.0)
 }
 
 /// `ranges` from `from` on, in frames, touching ones as one.
-fn pieces(from: f64, ranges: &[(f64, f64)]) -> VecDeque<(i64, i64)> {
+pub(crate) fn pieces(from: f64, ranges: &[(f64, f64)]) -> VecDeque<(i64, i64)> {
     let from = frame_at(from.max(0.0));
     let mut out: VecDeque<(i64, i64)> = VecDeque::new();
     for r in ranges {
@@ -288,14 +284,8 @@ fn later(from: f64, seconds: f64, ranges: &[(f64, f64)]) -> Option<f64> {
 
 /// Turns the kept pieces of the sound into what the speakers get.
 struct Feed {
-    left: VecDeque<(i64, i64)>,
-    /// The piece being read and the next frame of it.
-    now: Option<(i64, i64, i64)>,
-    /// Read, but it belongs later.
-    kept: Option<(Vec<f32>, i64)>,
-    /// No more sound in this piece.
-    dry: bool,
-    tone: Stretch,
+    pass: Pass,
+    speed: f64,
     out: VecDeque<f32>,
     /// Frames taken from `out`.
     sent: u64,
@@ -304,13 +294,10 @@ struct Feed {
 }
 
 impl Feed {
-    fn new(from: f64, speed: f64, ranges: &[(f64, f64)]) -> Self {
+    fn new(from: f64, speed: f64, ranges: &[(f64, f64)], mix: &Mix) -> Self {
         Self {
-            left: pieces(from, ranges),
-            now: None,
-            kept: None,
-            dry: false,
-            tone: Stretch::new(speed),
+            pass: Pass::new(from, speed, ranges, mix),
+            speed,
             out: VecDeque::new(),
             sent: 0,
             marks: VecDeque::new(),
@@ -318,58 +305,12 @@ impl Feed {
     }
 
     /// Adds a little to `out`; false when everything is in it.
-    fn step(&mut self, sound: &mut Sound) -> bool {
-        let Some((a, b, pos)) = self.now else {
-            let Some((a, b)) = self.left.pop_front() else {
-                return false;
-            };
-            self.kept = None;
-            self.dry = seek_to(&sound.reader, a as f64 / f64::from(RATE)).is_err();
-            self.now = Some((a, b, a));
-            return true;
-        };
-        if pos >= b {
-            self.now = None;
-            return true;
-        }
-        let quiet = |upto: i64| vec![0.0; (upto - pos).min(BLOCK) as usize * CH];
-        let mut chunk = if self.dry {
-            quiet(b)
-        } else {
-            let got = match self.kept.take() {
-                Some(k) => Some(k),
-                None => sound.next().ok().flatten(),
-            };
-            match got {
-                Some((f, at)) if at < b => {
-                    let len = (f.len() / CH) as i64;
-                    if at + len <= pos {
-                        return true;
-                    }
-                    if at > pos + 2 {
-                        self.kept = Some((f, at));
-                        quiet(at)
-                    } else {
-                        let skip = (pos - at).max(0);
-                        let end = len.min(skip + b - pos);
-                        f[skip as usize * CH..end as usize * CH].to_vec()
-                    }
-                }
-                _ => {
-                    self.dry = true;
-                    return true;
-                }
-            }
-        };
-        for (i, f) in chunk.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-            let g = gain(pos + i as i64, a, b);
-            f[0] *= g;
-            f[1] *= g;
-        }
+    fn step(&mut self, voices: &mut Voices, mix: &Mix) -> bool {
         let made = self.sent + (self.out.len() / CH) as u64;
-        self.marks.push_back((made, pos as f64 / f64::from(RATE)));
-        self.tone.push(&chunk, &mut self.out);
-        self.now = Some((a, b, pos + (chunk.len() / CH) as i64));
+        let Some(second) = self.pass.step(voices, mix, &mut self.out) else {
+            return false;
+        };
+        self.marks.push_back((made, second));
         true
     }
 
@@ -379,7 +320,7 @@ impl Feed {
             self.marks.pop_front();
         }
         let &(at, second) = self.marks.front()?;
-        let on = heard.saturating_sub(at) as f64 / f64::from(RATE) * self.tone.speed;
+        let on = heard.saturating_sub(at) as f64 / f64::from(RATE) * self.speed;
         Some(second + on)
     }
 }
@@ -395,6 +336,7 @@ struct Shared {
     at: Mutex<(u64, Option<f64>)>,
     /// `f32` bits.
     volume: AtomicU32,
+    mix: Mutex<Arc<Mix>>,
 }
 
 impl Shared {
@@ -413,22 +355,29 @@ pub struct Player {
 }
 
 impl Player {
-    /// `None` when `src` has no sound.
-    pub fn open(src: &Path) -> Option<Self> {
+    /// `None` when there is nothing to hear. `mix`: the studio, which plays the tracks of a
+    /// recording apart.
+    pub fn open(src: &Path, mix: Option<&Mix>) -> Option<Self> {
+        let (split, music) = (mix.is_some(), mix.is_some_and(|m| m.music.is_some()));
         let shared = Arc::new(Shared {
             at: Mutex::new((0, None)),
             volume: AtomicU32::new(1.0f32.to_bits()),
+            mix: Mutex::new(Arc::new(mix.cloned().unwrap_or_default())),
         });
         let (tx, rx) = channel();
         let (ready, opened) = channel();
         let (mine, src) = (shared.clone(), src.to_path_buf());
-        std::thread::spawn(move || match Sound::open(&src) {
-            Ok(mut sound) => {
-                let _ = ready.send(true);
-                run(&mut sound, &rx, &mine);
+        std::thread::spawn(move || {
+            // Kept for the reader's threads and for the speakers.
+            if start_media().is_err() {
+                return;
             }
-            Err(_) => {
-                let _ = ready.send(false);
+            let _media = MediaGuard;
+            let mut voices = Voices::open(&src, split);
+            let hear = music || !voices.silent();
+            let _ = ready.send(hear);
+            if hear {
+                run(&mut voices, &rx, &mine);
             }
         });
         opened.recv().ok()?.then_some(Self { tx, shared })
@@ -465,6 +414,11 @@ impl Player {
         self.shared.at.lock().unwrap_or_else(|e| e.into_inner()).1
     }
 
+    /// Heard from the next moment on.
+    pub fn set_mix(&self, mix: &Mix) {
+        *self.shared.mix.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(mix.clone());
+    }
+
     /// 0..1.
     pub fn set_volume(&self, volume: f32) {
         let v = if volume.is_finite() { volume } else { 1.0 };
@@ -473,7 +427,7 @@ impl Player {
     }
 }
 
-fn run(sound: &mut Sound, rx: &Receiver<Cmd>, shared: &Shared) {
+fn run(voices: &mut Voices, rx: &Receiver<Cmd>, shared: &Shared) {
     let mut waiting = None;
     loop {
         let cmd = match waiting.take() {
@@ -490,7 +444,7 @@ fn run(sound: &mut Sound, rx: &Receiver<Cmd>, shared: &Shared) {
         // A lost device: the default one may be another by now.
         for _ in 0..4 {
             let Some(from) = start else { break };
-            match speak(sound, id, from, speed, &ranges, rx, shared) {
+            match speak(voices, id, from, speed, &ranges, rx, shared) {
                 Ok(next) => {
                     waiting = next;
                     break;
@@ -598,7 +552,7 @@ impl Drop for Device {
 /// Plays until the end or the next request, which it returns; the error is the second the device
 /// was lost at.
 fn speak(
-    sound: &mut Sound,
+    voices: &mut Voices,
     id: u64,
     from: f64,
     speed: f64,
@@ -607,7 +561,12 @@ fn speak(
     shared: &Shared,
 ) -> Result<Option<Cmd>, f64> {
     let mut at = from;
-    let mut feed = Feed::new(from, speed, ranges);
+    let mix = || {
+        let g = shared.mix.lock().unwrap_or_else(|e| e.into_inner());
+        g.clone()
+    };
+    voices.retry();
+    let mut feed = Feed::new(from, speed, ranges, &mix());
     let device = Device::open().map_err(|_| at)?;
     let volume = || f32::from_bits(shared.volume.load(Ordering::Relaxed));
     let (mut loud, mut started, mut more) = (volume(), false, true);
@@ -619,7 +578,7 @@ fn speak(
             Err(TryRecvError::Empty) => {}
         }
         while more && feed.out.len() < device.size as usize * CH * 2 {
-            more = feed.step(sound);
+            more = feed.step(voices, &mix());
         }
         device
             .fill(&mut feed, &mut loud, volume())
@@ -725,7 +684,7 @@ mod tests {
     fn play_live() {
         let src = std::env::var("SNAP_EXPORT_IN").expect("SNAP_EXPORT_IN=<mp4>");
         let src = Path::new(&src);
-        let p = Player::open(src).expect("no sound");
+        let p = Player::open(src, None).expect("no sound");
         p.set_volume(0.5);
         p.play(0.0, 1.0, &[(0.0, 2.0), (4.0, 6.0)]);
         while let Some(at) = p.position() {

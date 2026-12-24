@@ -63,6 +63,7 @@ mod input_fx;
 pub mod menu;
 mod monitors;
 pub use monitors::{Monitor, foreground_monitor, monitor_area, monitor_list};
+pub mod mix;
 pub mod ocr;
 pub mod overlay;
 pub mod pin;
@@ -729,6 +730,14 @@ pub fn pick_wav() -> Option<String> {
 /// Native picker of one MP4 file; `None` when cancelled.
 pub fn pick_mp4() -> Option<String> {
     open_dialog(Some((w!("MP4"), w!("*.mp4"))))
+}
+
+/// Native picker of a file with sound; `None` when cancelled.
+pub fn pick_sound() -> Option<String> {
+    open_dialog(Some((
+        w!("MP3, WAV, M4A, FLAC"),
+        w!("*.mp3;*.wav;*.m4a;*.aac;*.flac;*.wma;*.mp4"),
+    )))
 }
 
 /// Native picker of a picture; `None` when cancelled.

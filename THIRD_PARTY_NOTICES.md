@@ -298,3 +298,14 @@ Based on ZXing; copyright ZXing authors and RXing authors, as credited in its so
    limitations under the License.
 
 ```
+
+## Background music of the studio
+
+Not bundled; downloaded on the user's request from the Internet Archive. All tunes are dedicated to
+the public domain with CC0 1.0: https://creativecommons.org/publicdomain/zero/1.0/
+
+- Ondrosik, https://archive.org/details/Ondrosik-Free-music-catalog
+- Loyalty Freak Music, https://archive.org/details/loyalty-freak-music-lofi-ambient-songs,
+  https://archive.org/details/LoyaltyFreakMusicPOSITIVEATTITUDE20170920175908839,
+  https://archive.org/details/LoyaltyFreakMusic-ROLLERDISCODANCEDANCE,
+  https://archive.org/details/LoyaltyFreakMusic-GAMEJAMVOL1

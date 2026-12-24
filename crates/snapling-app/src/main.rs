@@ -17,6 +17,8 @@ mod settings;
 #[cfg(windows)]
 mod studio_panel;
 #[cfg(windows)]
+mod studio_sound;
+#[cfg(windows)]
 mod studio_timeline;
 #[cfg(windows)]
 mod studio_ui;

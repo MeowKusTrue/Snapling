@@ -867,7 +867,9 @@ impl Editor {
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let cmd = |k| KeyboardShortcut::new(Modifiers::COMMAND, k);
         let cmd_shift = |k| KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, k);
-        let typing = ctx.memory(|m| m.focused().is_some());
+        // A focused button or slider keeps the arrows only.
+        let typing = ctx.text_edit_focused();
+        let held = ctx.memory(|m| m.focused().is_some());
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F11)) && !typing {
             let max = ctx.input(|i| i.viewport().maximized == Some(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
@@ -923,7 +925,7 @@ impl Editor {
             if self.eyedrop && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                 self.eyedrop = false;
             }
-            if let Some(i) = self.picked {
+            if let Some(i) = self.picked.filter(|_| !held) {
                 for (key, x, y) in [
                     (Key::ArrowLeft, -1.0, 0.0),
                     (Key::ArrowRight, 1.0, 0.0),

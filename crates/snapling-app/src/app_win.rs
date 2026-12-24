@@ -197,6 +197,7 @@ thread_local! {
     static SHOT_CURSOR: Cell<bool> = const { Cell::new(false) };
     /// What the last warning listed: the same problems are not shown again on every reload.
     static REPORTED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static BUSY_KEYS: RefCell<Vec<(Action, Hotkey)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Marks of the running recording, in recording time (pauses do not count).
@@ -2602,6 +2603,7 @@ fn apply_hotkeys(cfg: &Config) -> Vec<String> {
         snapling_win::unregister_hotkey(hotkey_id(a));
     }
     let (bindings, mut problems) = hotkey::check(&cfg.hotkeys, hotkey::reserved_on_windows);
+    let mut busy = Vec::new();
     for (a, hk) in bindings {
         if matches!(a, Action::SaveReplay | Action::ShareClip)
             && !cfg.replay.enabled
@@ -2611,7 +2613,10 @@ fn apply_hotkeys(cfg: &Config) -> Vec<String> {
         }
         match snapling_win::register_hotkey(hotkey_id(a), &hk) {
             Ok(()) => info!("hotkey {a:?} = {hk}"),
-            Err(e) => problems.push(format!("«{}»: {e}", a.title())),
+            Err(e) => {
+                problems.push(format!("«{}»: {e}", a.title()));
+                busy.push((a, hk.clone()));
+            }
         }
         if hk == Hotkey::parse("PrintScreen").expect("valid")
             && snapling_win::snipping_owns_printscreen()
@@ -2626,7 +2631,21 @@ fn apply_hotkeys(cfg: &Config) -> Vec<String> {
             );
         }
     }
+    BUSY_KEYS.set(busy);
     problems
+}
+
+/// Combos another program held at registration, such as the old copy closing during an update.
+fn retry_hotkeys() {
+    BUSY_KEYS.with_borrow_mut(|keys| {
+        keys.retain(|(a, hk)| {
+            let free = snapling_win::register_hotkey(hotkey_id(*a), hk).is_ok();
+            if free {
+                info!("hotkey {a:?} = {hk}, free now");
+            }
+            !free
+        });
+    });
 }
 
 /// Asks once per run to give PrtScn from the Snipping Tool to Snapling; `true` when it is ours.
@@ -2857,6 +2876,7 @@ pub fn run() {
                     snapling_win::menu::refresh(menu_rows(&cfg, is_recording(), menu_open));
                 }
                 if ticks.is_multiple_of(5) {
+                    retry_hotkeys();
                     poll_game(&cfg);
                     snapling_win::refresh_taskbar_light();
                 }

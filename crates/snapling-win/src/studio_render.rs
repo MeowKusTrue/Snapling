@@ -4,6 +4,7 @@
 
 use crate::export::{Fx, Paint, Shot, cut_fx};
 use snapling_core::look::{Layout, Look, Word};
+use snapling_core::mix::Mix;
 use snapling_core::ocr::resize;
 use snapling_core::studio::{Plan, Seg, Track};
 use snapling_core::studio_comp::{CamFrame, Comp, Moment};
@@ -25,6 +26,7 @@ pub struct Job<'a> {
     /// What stays of the recording, seconds; see `snapling_core::cut::Edit`.
     pub ranges: &'a [(f64, f64)],
     pub speed: f64,
+    pub mix: &'a Mix,
 }
 
 /// Writes `dst`, or a free name beside it; returns the path and size in bytes. `progress` gets
@@ -86,6 +88,7 @@ pub fn render(
         job.speed,
         job.join,
         Some(&fx),
+        Some(job.mix),
         progress,
     );
     if std::env::var_os("SNAP_STUDIO_PROF").is_some() {
@@ -170,6 +173,7 @@ mod live {
                 duration: seconds,
                 ranges: &[(0.0, seconds)],
                 speed: 1.0,
+                mix: &Mix::default(),
             },
             &dst,
             |_| true,

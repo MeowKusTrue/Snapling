@@ -1,6 +1,7 @@
 //! The video window: «Обрезка» cuts pieces out of a recording, joins and speeds it up; «Студия» adds
 //! the look, zoom, camera and subtitles of a studio recording. Saves a copy beside the video.
 use crate::studio_panel::{self, Panel, Tab, rail};
+use crate::studio_sound::{self, Shelf};
 use crate::studio_timeline::{self, Pick, Timeline, clock};
 use crate::studio_ui::{Held, Scene, StudioUi, Work, ease};
 use crate::ui::{self, ACCENT};
@@ -12,6 +13,7 @@ use egui_phosphor::regular as icon;
 use snapling_core::cut::Edit;
 use snapling_core::i18n::{t, tf};
 use snapling_core::look::{self, Bg, Format, Look, Word};
+use snapling_core::mix::Mix;
 use snapling_core::studio;
 use snapling_core::studio_comp::CamFrame;
 use snapling_core::{captions, history, storage};
@@ -122,6 +124,17 @@ fn add_to_gallery(file: &Path) {
         &crate::app_dir("LOCALAPPDATA").join("history.jsonl"),
         &entry,
     );
+}
+
+/// Opens the sound off the UI thread; `mix` for a studio.
+fn listen(src: &Path, mix: Option<Mix>, ctx: &egui::Context) -> mpsc::Receiver<Option<Player>> {
+    let (tx, rx) = mpsc::channel();
+    let (src, ctx) = (src.to_path_buf(), ctx.clone());
+    std::thread::spawn(move || {
+        let _ = tx.send(Player::open(&src, mix.as_ref()));
+        ctx.request_repaint();
+    });
+    rx
 }
 
 type Opened = Result<((f64, u32), (u32, u32)), String>;
@@ -300,6 +313,11 @@ struct Cutter {
     frames: mpsc::Receiver<Shown>,
     player: Option<Player>,
     opening: Option<mpsc::Receiver<Option<Player>>>,
+    /// What the player mixes now.
+    mixed: Mix,
+    /// The music a player was last opened for.
+    tried: Option<PathBuf>,
+    shelf: Shelf,
     volume: f32,
     muted: bool,
     /// The TikTok buttons drawn over the picture.
@@ -327,7 +345,7 @@ impl Cutter {
     fn new(ctx: &egui::Context, src: PathBuf, info: (f64, u32), video: (u32, u32)) -> Self {
         let (seconds, fps) = info;
         let work = Work::load(&src, seconds);
-        let studio = StudioUi::load(&src, seconds, work.as_ref());
+        let studio = StudioUi::load(&src, seconds, work.as_ref(), ctx);
         let cam = studio.as_ref().and_then(|s| s.cam.clone());
         let (ask, frames) = preview_thread(src.clone(), cam, ctx.clone());
         let marks = std::fs::read_to_string(studio::marks_path(&src))
@@ -343,17 +361,13 @@ impl Cutter {
             segs: Vec::new(),
             words: Vec::new(),
             look: Look::default(),
+            mix: Mix::default(),
         });
         if let Some(s) = &studio {
             (kept.segs, kept.look) = (s.segs.clone(), s.look.clone());
         }
         let (edit, join) = (kept.edit.clone(), kept.join.clone());
-        let (tx, opening) = mpsc::channel();
-        let (sound, repaint) = (src.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let _ = tx.send(Player::open(&sound));
-            repaint.request_repaint();
-        });
+        let opening = listen(&src, studio.as_ref().map(|s| s.mix.clone()), ctx);
         let sound = ui::state_get(VOLUME_KEY);
         Self {
             panel: Panel::new(&src),
@@ -378,6 +392,9 @@ impl Cutter {
             frames,
             player: None,
             opening: Some(opening),
+            mixed: kept.mix.clone(),
+            tried: kept.mix.music.as_ref().map(|m| m.path.clone()),
+            shelf: Shelf::new(),
             volume: sound.first().map_or(1.0, |v| v.clamp(0.0, 1.0)),
             muted: sound.get(1).is_some_and(|m| *m != 0.0),
             safe: false,
@@ -430,6 +447,9 @@ impl Cutter {
                 res => {
                     self.player = res.ok().flatten();
                     self.opening = None;
+                    if let Some(p) = &self.player {
+                        p.set_mix(&self.mixed);
+                    }
                     self.set_volume();
                     self.sound();
                 }
@@ -450,6 +470,7 @@ impl Cutter {
         {
             self.timeline.let_go();
         }
+        self.mix(ctx);
         self.poll_save(ctx);
         if let Some(since) = self.unwritten {
             let left = WRITE_AFTER.saturating_sub(since.elapsed());
@@ -458,6 +479,31 @@ impl Cutter {
             } else {
                 ctx.request_repaint_after(left);
             }
+        }
+    }
+
+    /// The player follows the levels and the music at once.
+    fn mix(&mut self, ctx: &egui::Context) {
+        let Some(s) = &mut self.studio else {
+            return;
+        };
+        s.sounds.poll(s.mix.music.as_ref());
+        if self.mixed != s.mix {
+            self.mixed = s.mix.clone();
+            match &self.player {
+                Some(p) => p.set_mix(&self.mixed),
+                None => self.tried = None,
+            }
+        }
+        // A silent recording gets its first sound.
+        let music = self.mixed.music.as_ref().map(|m| &m.path);
+        if self.player.is_none()
+            && self.opening.is_none()
+            && music.is_some()
+            && music != self.tried.as_ref()
+        {
+            self.tried = music.cloned();
+            self.opening = Some(listen(&self.src, Some(self.mixed.clone()), ctx));
         }
     }
 
@@ -563,7 +609,7 @@ impl Cutter {
         (now.edit, now.join) = (self.edit.clone(), self.join.clone());
         if let Some(s) = &self.studio {
             (now.segs, now.words) = (s.segs.clone(), s.words.clone());
-            now.look = s.look.clone();
+            (now.look, now.mix) = (s.look.clone(), s.mix.clone());
         }
         now
     }
@@ -574,7 +620,7 @@ impl Cutter {
         let cut = self.edit != k.edit || self.join != k.join;
         self.studio.as_ref().map_or((cut, false), |s| {
             (
-                cut || s.segs != k.segs || s.words != k.words,
+                cut || s.segs != k.segs || s.words != k.words || s.mix != k.mix,
                 s.look != k.look,
             )
         })
@@ -594,6 +640,7 @@ impl Cutter {
             return;
         }
         let now = self.snap();
+        let again = now.edit != self.kept.edit;
         self.undo.push(std::mem::replace(&mut self.kept, now));
         if self.undo.len() > UNDO_MAX {
             self.undo.remove(0);
@@ -602,16 +649,18 @@ impl Cutter {
         self.done = None;
         self.asking = false;
         self.keep(cut, look);
+        if again {
+            self.sound();
+        }
     }
 
-    /// The new state goes to disk and to the running sound.
+    /// The new state goes to disk.
     fn keep(&mut self, cut: bool, look: bool) {
         if look && let Some(s) = &self.studio {
             s.remember();
         }
         if cut {
             self.unwritten = Some(Instant::now());
-            self.sound();
         }
     }
 
@@ -644,13 +693,14 @@ impl Cutter {
         self.join = to.join.clone();
         if let Some(s) = &mut self.studio {
             (s.segs, s.words) = (to.segs.clone(), to.words.clone());
-            s.look = to.look.clone();
+            (s.look, s.mix) = (to.look.clone(), to.mix.clone());
         }
         self.kept = to;
         self.panel.speech.forget();
         self.timeline.let_go();
         self.done = None;
         self.keep(true, true);
+        self.sound();
     }
 
     /// (Re)starts the sound where the playhead is.
@@ -717,6 +767,12 @@ impl Cutter {
         }
     }
 
+    fn add_music(&mut self) {
+        self.pause();
+        self.panel.open(Tab::Sound);
+        self.shelf.show_up();
+    }
+
     /// Moves the subtitles by pixels of the finished video.
     fn nudge(&mut self, x: f32, y: f32) {
         let (w, h) = self.out_size();
@@ -732,6 +788,10 @@ impl Cutter {
     fn delete(&mut self) {
         let pieces = self.edit.pieces();
         let at = match (self.timeline.pick, &mut self.studio) {
+            (Pick::Music, Some(s)) => {
+                s.mix.music = None;
+                None
+            }
             (Pick::Zoom(i), Some(s)) if i < s.segs.len() => {
                 s.segs.remove(i);
                 None
@@ -771,7 +831,8 @@ impl Cutter {
             }
             return;
         }
-        if self.panel.speech.typing() || ctx.text_edit_focused() {
+        // The window with the music takes Esc itself.
+        if self.shelf.open || self.panel.speech.typing() || ctx.text_edit_focused() {
             return;
         }
         // Other alphabets go by the place of the key, Latin layouts by its letter.
@@ -884,9 +945,12 @@ impl Cutter {
         if hit(Key::Z) {
             self.add_zoom();
         }
+        if self.studio.is_some() && hit(Key::M) {
+            self.add_music();
+        }
     }
 
-    /// A picture dropped on the window becomes the background.
+    /// A picture dropped on the window becomes the background, a sound the music.
     fn dropped(&mut self, ctx: &egui::Context) {
         let file = ctx.input(|i| {
             i.raw
@@ -902,6 +966,12 @@ impl Cutter {
             if matches!(kind.as_deref(), Some("png" | "jpg" | "jpeg" | "webp")) {
                 s.look.bg = Bg::Image(file.to_string_lossy().into());
                 self.panel.open(Tab::Bg);
+            } else if matches!(
+                kind.as_deref(),
+                Some("mp3" | "wav" | "m4a" | "aac" | "flac" | "wma")
+            ) {
+                studio_sound::take_file(s, &file);
+                self.panel.open(Tab::Sound);
             }
         }
     }
@@ -910,6 +980,12 @@ impl Cutter {
         self.pause();
         self.flush();
         self.commit();
+        if self.studio.as_ref().is_some_and(StudioUi::music_lost) {
+            self.error =
+                t("Файл музыки не читается. Замените музыку или уберите её во вкладке «Звук».")
+                    .into();
+            return;
+        }
         let stem = self
             .src
             .file_stem()
@@ -956,6 +1032,7 @@ impl Cutter {
                         duration,
                         ranges: &ranges,
                         speed,
+                        mix: &work.mix,
                     },
                     &dst,
                     report,
@@ -1167,6 +1244,7 @@ impl Cutter {
         if studio {
             list.push((icon::MAGNIFYING_GLASS_PLUS, t("Добавить зум"), "Z"));
             list.push((icon::SUBTITLES, t("Субтитры по речи"), ""));
+            list.push((icon::MUSIC_NOTES, t("Добавить музыку"), "M"));
         }
         list.push((join_icon, join_text, ""));
         let need: f32 = list.iter().map(|b| tool_width(ui, b.1, b.2) + 8.0).sum();
@@ -1205,6 +1283,7 @@ impl Cutter {
                     self.panel.speech.start(&ctx);
                 }
             }
+            Some(4) if studio => self.add_music(),
             Some(_) if self.join.is_some() => self.join = None,
             Some(_) => self.join = snapling_win::pick_mp4().map(PathBuf::from),
             None => {}
@@ -1736,7 +1815,11 @@ impl eframe::App for Cutter {
                 .show(ui, |ui| {
                     let inner = ui.max_rect().shrink2(vec2(6.0, 10.0));
                     ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-                        self.panel.tabs(ui);
+                        egui::ScrollArea::vertical()
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                            )
+                            .show(ui, |ui| self.panel.tabs(ui));
                     });
                 });
             let mut seek = None;
@@ -1769,6 +1852,12 @@ impl eframe::App for Cutter {
             })
             .inner;
         self.message(&ctx, stage);
+        if let Some(s) = self.studio.as_mut() {
+            self.shelf.show(&ctx, s);
+            if std::mem::take(&mut s.sounds.want) {
+                self.add_music();
+            }
+        }
         // A held arrow is one step back, like a drag.
         let nudging = self.chosen && ctx.input(|i| ARROWS.iter().any(|a| i.key_down(a.0)));
         if !nudging && !ctx.input(|i| i.pointer.any_down()) {

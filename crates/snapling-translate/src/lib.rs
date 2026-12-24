@@ -2,6 +2,7 @@
 //! run with ONNX Runtime. Greedy decoding without a KV cache: fine for OCR-sized texts.
 
 mod models;
+pub mod music;
 pub mod paddle;
 pub mod speech;
 pub mod upload;
@@ -1030,6 +1031,14 @@ fn fetch_file_with(
             agent_for(via, None)
                 .get(url)
                 .config()
+                // The roots of the system: archive.org is not signed by any of the built-in ones.
+                // What comes is checked by its hash, and no key is sent here.
+                .tls_config(
+                    ureq::tls::TlsConfig::builder()
+                        .provider(ureq::tls::TlsProvider::NativeTls)
+                        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                        .build(),
+                )
                 .timeout_per_read(Some(std::time::Duration::from_secs(30)))
                 .build()
                 .call()

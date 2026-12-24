@@ -1,11 +1,13 @@
 //! «Студия» in the cut window: the look, zoom pieces and words of a studio recording, the picture
 //! they make for the preview, and what is kept beside the video between launches.
+use crate::studio_sound::Sounds;
 use crate::ui;
 use eframe::egui::{self, Id};
 use serde_json::{Value, json};
 use snapling_core::captions;
 use snapling_core::cut::Edit;
 use snapling_core::look::{Layout, Look, Word};
+use snapling_core::mix::Mix;
 use snapling_core::studio::{self, Click, Motion, Plan, Seg, Track};
 use snapling_core::studio_comp::{CamFrame, Comp, Moment};
 use std::ops::Range;
@@ -23,6 +25,7 @@ pub struct Work {
     pub segs: Vec<Seg>,
     pub words: Vec<Word>,
     pub look: Look,
+    pub mix: Mix,
 }
 
 pub use snapling_core::studio::work_path;
@@ -43,6 +46,7 @@ impl Work {
             "join": self.join,
             "segs": segs,
             "words": self.words,
+            "mix": self.mix,
         })
         .to_string()
     }
@@ -84,8 +88,11 @@ impl Work {
         for at in words.iter_mut().filter_map(|w| w.at.as_mut()) {
             *at = inside(*at);
         }
+        let mut mix: Mix = serde_json::from_value(v["mix"].clone()).unwrap_or_default();
+        mix.tidy(duration);
         Some(Self {
             edit,
+            mix,
             join: v["join"]
                 .as_str()
                 .map(PathBuf::from)
@@ -143,6 +150,8 @@ pub struct StudioUi {
     pub look: Look,
     pub segs: Vec<Seg>,
     pub words: Vec<Word>,
+    pub mix: Mix,
+    pub sounds: Sounds,
     pub duration: f64,
     /// The camera recording beside the video.
     pub cam: Option<PathBuf>,
@@ -234,7 +243,12 @@ impl Scene {
 
 impl StudioUi {
     /// The studio of `video`, when its cursor log is beside it.
-    pub fn load(video: &Path, duration: f64, work: Option<&Work>) -> Option<Self> {
+    pub fn load(
+        video: &Path,
+        duration: f64,
+        work: Option<&Work>,
+        ctx: &egui::Context,
+    ) -> Option<Self> {
         let track = Track::load(video)?;
         let look = ui::state_get_str(LOOK_KEY)
             .and_then(|s| Look::from_json(&s))
@@ -247,6 +261,8 @@ impl StudioUi {
         let motion = Arc::new(track.motion(look.smooth));
         let cam = studio::cam_path(video);
         Some(Self {
+            mix: work.map_or_else(Mix::default, |w| w.mix.clone()),
+            sounds: Sounds::new(video, ctx),
             clicks: track.clicks().into(),
             built: (look.clone(), segs.clone()),
             said: Arc::from([]),
@@ -375,6 +391,10 @@ impl StudioUi {
         ui::state_set_str(LOOK_KEY, &self.look.to_json());
     }
 
+    pub fn music_lost(&self) -> bool {
+        self.mix.music.is_some() && self.sounds.lost()
+    }
+
     pub fn scene(&self) -> Scene {
         Scene {
             motion: self.motion.clone(),
@@ -434,6 +454,14 @@ mod tests {
                 at: Some((0.2, 0.3)),
             }],
             look: Look::default(),
+            mix: Mix {
+                music: Some(snapling_core::mix::Music::new(
+                    "a.mp3".into(),
+                    "a".into(),
+                    9.0,
+                )),
+                ..Mix::default()
+            },
         };
         let v: Value = serde_json::from_str(&work.to_json(7)).unwrap();
         assert!(Work::from_json(&v, 10.0) == Some(work));

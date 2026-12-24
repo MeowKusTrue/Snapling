@@ -34,6 +34,7 @@ struct App {
     back: Vec<u8>,
     mods: Mods,
     last_click: Option<std::time::Instant>,
+    last_at: Point,
     done: Option<Step>,
     worker: Option<mpsc::Sender<snapling_scene::session::Lookup>>,
     /// Number of the request still waited for; 0: none.
@@ -169,6 +170,10 @@ impl ApplicationHandler<Reply> for App {
         match event {
             WindowEvent::CloseRequested => self.finish(Step::Cancel, event_loop),
             WindowEvent::RedrawRequested => self.redraw(),
+            // The key may be let go in another window.
+            WindowEvent::Focused(false) if self.session.peek(false) => {
+                self.finish(Step::Stay, event_loop);
+            }
             WindowEvent::ModifiersChanged(m) => {
                 let state: ModifiersState = m.state();
                 let shift = state.shift_key();
@@ -196,9 +201,11 @@ impl ApplicationHandler<Reply> for App {
                         let double = self
                             .last_click
                             .is_some_and(|t| t.elapsed().as_millis() < DOUBLE_CLICK_MS);
-                        self.last_click = Some(now);
                         let p = self.session.mouse();
-                        if double {
+                        let near = (p.x - self.last_at.x).abs() + (p.y - self.last_at.y).abs() < 8;
+                        self.last_click = Some(now);
+                        self.last_at = p;
+                        if double && near {
                             self.session.double_click(p, self.mods)
                         } else {
                             self.session.press(p, self.mods)
@@ -300,6 +307,7 @@ pub fn run(shot: Shot, opts: Options, lookup: Option<ReadFn>) -> Result<Ended, S
         back: vec![0; width as usize * height as usize * 4],
         mods: Mods::default(),
         last_click: None,
+        last_at: Point { x: 0, y: 0 },
         done: None,
         worker,
         wanted,

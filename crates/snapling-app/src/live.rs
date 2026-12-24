@@ -3,6 +3,7 @@
 
 use crate::editor::{Placing, lookup_qr};
 use snapling_core::i18n::{t, tf};
+use snapling_scene::area::Seen;
 use snapling_scene::live::{Act, Found, Lang, LangRow};
 use snapling_scene::session::Lookup;
 use snapling_translate::{Direction, LANGS, Progress, lang_name, paddle, route};
@@ -43,8 +44,20 @@ struct Job {
     over: Mutex<Option<Result<(), String>>>,
 }
 
-/// Downloads go on when the overlay closes; the next one shows them.
+/// On Windows a download goes on when the overlay closes, and the next one shows it.
 static JOBS: Mutex<Vec<Arc<Job>>> = Mutex::new(Vec::new());
+/// The one on screen.
+static SHOWN: Mutex<Option<Arc<Job>>> = Mutex::new(None);
+
+/// Ends the download on screen.
+pub(crate) fn stop_fetch() {
+    let shown = SHOWN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(job) = shown.as_ref() {
+        job.progress.cancel();
+    }
+}
 
 fn jobs<R>(work: impl FnOnce(&mut Vec<Arc<Job>>) -> R) -> R {
     work(
@@ -127,7 +140,14 @@ fn obtain(models: &Path, needs: &[Need], act: Act, tell: Tell, stop: Stop) -> Re
             return Ok(false);
         }
     };
+    if let Ok(mut shown) = SHOWN.lock() {
+        *shown = Some(job.clone());
+    }
     loop {
+        if job.progress.is_cancelled() && over(&job).is_none() {
+            missing();
+            return Ok(false);
+        }
         if let Some(got) = over(&job) {
             jobs(|all| all.retain(|j| !Arc::ptr_eq(j, &job)));
             return match got {
@@ -156,14 +176,6 @@ fn wait(stop: Stop) -> Result<(), String> {
     }
     std::thread::sleep(Duration::from_millis(150));
     Ok(())
-}
-
-/// A process that is about to end lets the downloads finish.
-#[cfg_attr(windows, allow(dead_code))]
-pub(crate) fn finish_downloads() {
-    while jobs(|all| all.iter().any(|j| over(j).is_none())) {
-        std::thread::sleep(Duration::from_millis(200));
-    }
 }
 
 fn lang(code: snapling_translate::Lang) -> Lang {
@@ -201,7 +213,11 @@ pub(crate) fn read(look: &Lookup, tell: Tell, stop: Stop) {
     if !look.translate || stop() {
         return;
     }
-    if let Err(text) = translate(look, tell, stop)
+    said(translate(look, None, tell, stop), tell, stop);
+}
+
+fn said(done: Result<(), String>, tell: Tell, stop: Stop) {
+    if let Err(text) = done
         && !stop()
     {
         tracing::warn!("live translate: {text}");
@@ -209,18 +225,70 @@ pub(crate) fn read(look: &Lookup, tell: Tell, stop: Stop) {
     }
 }
 
-fn translate(look: &Lookup, tell: Tell, stop: Stop) -> Result<(), String> {
-    if look.act == Act::Cancel {
-        jobs(|all| all.iter().for_each(|j| j.progress.cancel()));
-    }
+/// One more look at a place that is watched: silent while its text is the one in `seen`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn follow(look: &Lookup, seen: &mut Seen, tell: Tell, stop: Stop) {
+    said(translate(look, Some(seen), tell, stop), tell, stop);
+}
+
+/// Whether two reads show the same text in the same places; the reader slips on a moving picture.
+fn same_text(a: &Seen, b: &Seen) -> bool {
+    let near = |a: [u32; 4], b: [u32; 4]| a[0].abs_diff(b[0]) < 12 && a[1].abs_diff(b[1]) < 12;
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|((a, at), (b, bt))| near(*at, *bt) && same_line(a, b))
+}
+
+fn same_line(a: &str, b: &str) -> bool {
+    let plain = |s: &str| -> Vec<char> {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let digits = |s: &[char]| {
+        s.iter()
+            .copied()
+            .filter(|c| c.is_numeric())
+            .collect::<Vec<_>>()
+    };
+    let (a, b) = (plain(a), plain(b));
+    let long = a.len().max(b.len());
+    let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let tail = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(x, y)| x == y);
+    a == b || (digits(&a) == digits(&b) && (head + tail.count()) * 10 >= long * 9)
+}
+
+fn translate(look: &Lookup, seen: Option<&mut Seen>, tell: Tell, stop: Stop) -> Result<(), String> {
+    let mut act = look.act;
     let models = crate::hooks().models;
-    if !paddle::installed(&models) && !obtain(&models, &[Need::Reader], look.act, tell, stop)? {
-        return Ok(());
+    if !paddle::installed(&models) {
+        if !obtain(&models, &[Need::Reader], act, tell, stop)? {
+            return Ok(());
+        }
+        // The yes was for this one; the language model asks for itself.
+        act = Act::Read;
     }
     let t0 = Instant::now();
     let (w, h) = (look.width, look.height);
     let found = paddle::recognize_boxes(&models, &look.bgra, w, h, stop)?;
     let read = t0.elapsed();
+    if let Some(seen) = seen {
+        let now: Seen = found
+            .iter()
+            .filter(|(s, _)| s.chars().any(char::is_alphabetic))
+            .cloned()
+            .collect();
+        if !seen.is_empty() && same_text(seen, &now) {
+            return Ok(());
+        }
+        *seen = now;
+    }
     let mut placing = Placing::new(&look.bgra, w, h, found);
     let ways = snapling_translate::plan(&placing.texts, look.target);
     let Some((from, to)) = ways.iter().flatten().next().copied() else {
@@ -247,7 +315,7 @@ fn translate(look: &Lookup, tell: Tell, stop: Stop) -> Result<(), String> {
             .filter(|d| !d.installed(&models))
             .map(Need::Pair)
             .collect();
-        if !obtain(&models, &needs, look.act, tell, stop)? {
+        if !obtain(&models, &needs, act, tell, stop)? {
             return Ok(());
         }
     }
@@ -284,4 +352,22 @@ fn translate(look: &Lookup, tell: Tell, stop: Stop) -> Result<(), String> {
         t0.elapsed().as_millis()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_line;
+
+    #[test]
+    fn a_slip_of_the_reader_is_not_a_new_line() {
+        let line = "The bridge is gone. We take the river.";
+        assert!(same_line(line, "The bridge is gone, We take the river"));
+        assert!(same_line(line, "The bridqe is gone. We take the river."));
+        assert!(!same_line(line, "Stay close and keep the light low."));
+        assert!(!same_line(
+            "Wave 12 is coming, get ready now",
+            "Wave 13 is coming, get ready now"
+        ));
+        assert!(!same_line("Yes", "No"));
+    }
 }

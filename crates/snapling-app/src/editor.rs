@@ -376,6 +376,8 @@ struct Editor {
     /// The doc as last saved or copied; `None` after a failed save.
     saved: Option<annotate::Doc>,
     confirm_close: bool,
+    /// Asks for the reading model before «Перевести на картинке» (`true`) or «Спрятать личное».
+    ask_reader: Option<bool>,
     close_after_save: bool,
     leaving: bool,
     raised: bool,
@@ -397,6 +399,7 @@ impl Editor {
             hooks,
             saved,
             confirm_close: false,
+            ask_reader: None,
             close_after_save: false,
             leaving: false,
             raised: false,
@@ -630,6 +633,47 @@ impl Editor {
                     self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
+        }
+    }
+
+    /// The text reader is downloaded only after a yes.
+    fn read_picture(&mut self, place: bool) {
+        if !snapling_translate::paddle::installed(&self.hooks.models) {
+            self.ask_reader = Some(place);
+        } else if place {
+            self.translate_in_place();
+        } else {
+            self.hide_private();
+        }
+    }
+
+    fn reader_modal(&mut self, ctx: &egui::Context) {
+        let Some(place) = self.ask_reader else {
+            return;
+        };
+        let mut fetch = false;
+        let resp = egui::Modal::new(egui::Id::new("reader-model")).show(ctx, |ui| {
+            ui.set_width(320.0);
+            ui.heading(t("Нужна модель чтения текста"));
+            let mb = snapling_translate::paddle::DOWNLOAD_MB;
+            ui.label(tf("{n} МБ, скачивается один раз", &[("n", &mb)]));
+            ui.horizontal(|ui| {
+                fetch = ui.button(t("Скачать")).clicked();
+                if ui.button(t("Отмена")).clicked() {
+                    ui.close();
+                }
+            });
+        });
+        if fetch {
+            self.ask_reader = None;
+            if place {
+                self.translate_in_place();
+            } else {
+                self.hide_private();
+            }
+            self.status = t("Скачиваю модель и читаю текст…").into();
+        } else if resp.should_close() {
+            self.ask_reader = None;
         }
     }
 
@@ -1100,11 +1144,11 @@ impl Editor {
         }
         if hide {
             self.commit_text();
-            self.hide_private();
+            self.read_picture(false);
         }
         if place {
             self.commit_text();
-            self.translate_in_place();
+            self.read_picture(true);
         }
         if style {
             self.commit_text();
@@ -2478,6 +2522,7 @@ impl eframe::App for Editor {
         }
         self.status_pill(&ctx);
         self.close_modal(&ctx);
+        self.reader_modal(&ctx);
         ui::set_busy(self.unsaved() || self.saving.is_some());
     }
 

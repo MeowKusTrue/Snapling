@@ -28,8 +28,6 @@ pub enum Act {
     Read,
     /// The user agreed to the download.
     Fetch,
-    /// The user stopped it.
-    Cancel,
 }
 
 /// One report of the reader; places are in the selection's pixels.
@@ -92,10 +90,12 @@ pub(crate) struct View<'a> {
     /// Open language menu.
     pub menu: Option<&'a [LangRow]>,
     pub copied: bool,
+    /// The place can be watched after the overlay closes.
+    pub follow: bool,
 }
 
 #[derive(Debug, Clone)]
-enum Bit {
+pub(crate) enum Bit {
     Say(String, [u8; 4]),
     /// Label, key hint, chevron.
     Press(Control, String, &'static str, bool),
@@ -131,20 +131,35 @@ impl Control {
                 | Self::Retry
                 | Self::Force
                 | Self::LiveOff
+                | Self::Follow
+                | Self::Pause
+                | Self::Beside
+                | Self::Close
         )
     }
 }
 
-fn bits(v: &View<'_>) -> Vec<Bit> {
-    let press = |c, label: &str| Bit::Press(c, label.into(), "", false);
-    let say = |s: &str| Bit::Say(s.into(), TEXT);
-    let off = || press(Control::LiveOff, t("Выключить перевод"));
-    let lang = v.to.map(|to| {
-        let from = v.from.map_or("", |l| l.name);
+pub(crate) fn press(c: Control, label: &str) -> Bit {
+    Bit::Press(c, label.into(), "", false)
+}
+
+pub(crate) fn lang_bit(from: Option<Lang>, to: Option<Lang>) -> Option<Bit> {
+    to.map(|to| {
+        let from = from.map_or("", |l| l.name);
         let label = format!("{from} → {}", to.name).trim().to_string();
         Bit::Press(Control::Lang, label, "", true)
-    });
-    let mut out: Vec<Bit> = lang.into_iter().collect();
+    })
+}
+
+pub(crate) fn bits(v: &View<'_>) -> Vec<Bit> {
+    let say = |s: &str| Bit::Say(s.into(), TEXT);
+    let off = || press(Control::LiveOff, t("Выключить перевод"));
+    let follow = || {
+        let label = t("Следить за областью").into();
+        v.follow
+            .then_some(Bit::Press(Control::Follow, label, "W", false))
+    };
+    let mut out: Vec<Bit> = lang_bit(v.from, v.to).into_iter().collect();
     if !out.is_empty() {
         out.push(Bit::Line);
     }
@@ -163,6 +178,7 @@ fn bits(v: &View<'_>) -> Vec<Bit> {
                 t("Копировать текст")
             };
             out.push(Bit::Press(Control::CopyText, copy.into(), "Shift+C", false));
+            out.extend(follow());
             if done < blocks {
                 out.push(Bit::Line);
                 out.push(Bit::Bar(Some(*done as f32 / *blocks as f32)));
@@ -175,7 +191,10 @@ fn bits(v: &View<'_>) -> Vec<Bit> {
             let label = tf("Перевести: {b}", &[("b", &to.name)]);
             out.push(press(Control::Force, &label));
         }
-        State::Nothing => out.push(say(t("Текста не видно"))),
+        State::Nothing => {
+            out.push(say(t("Текста не видно")));
+            out.extend(follow());
+        }
         State::Missing { what, mb } => {
             out.push(say(what));
             out.push(Bit::Say(tf("{n} МБ", &[("n", mb)]), ICON_MUTED));
@@ -213,30 +232,84 @@ fn width(b: &Bit, s: f32) -> f32 {
     }
 }
 
-/// Adds the panel to `lay`: under the toolbar, over it where there is no room.
-pub(crate) fn place(lay: &mut Layout, v: &View<'_>, mon: Rect, s: f32) {
-    let Some(bar) = lay.toolbar else { return };
-    let mut bits = bits(v);
-    let room = mon.width as f32 - 24.0 * s;
-    let total =
-        |bits: &[Bit]| 2.0 * PAD * s + bits.iter().map(|b| width(b, s) + 2.0 * s).sum::<f32>();
-    // Too long for the monitor: the key hints go first, then the words are cut.
-    if total(&bits) > room {
-        for b in &mut bits {
+pub(crate) fn total(bits: &[Bit], s: f32) -> f32 {
+    2.0 * PAD * s + bits.iter().map(|b| width(b, s) + 2.0 * s).sum::<f32>()
+}
+
+/// Makes `bits` at most `room` wide: the key hints go first, then the words are cut.
+pub(crate) fn fit(bits: &mut [Bit], room: f32, s: f32) {
+    if total(bits, s) > room {
+        for b in bits.iter_mut() {
             if let Bit::Press(_, _, key, _) = b {
                 *key = "";
             }
         }
     }
-    let over = total(&bits) - room;
+    let over = total(bits, s) - room;
     if over > 0.0
-        && let Some(Bit::Say(text, _)) = bits.iter_mut().find(|b| matches!(b, Bit::Say(..)))
+        && let Some(Bit::Say(text, _)) = bits.iter_mut().rfind(|b| matches!(b, Bit::Say(..)))
     {
         let f = fonts();
         let max = (text_w(&f.regular, text, PX * s) - over).max(40.0 * s);
         *text = clip_text(&f.regular, text, max, PX * s);
     }
-    let (w, h) = (total(&bits), H * s);
+}
+
+pub(crate) fn menu_size(rows: usize, s: f32) -> (f32, f32) {
+    let per = rows.div_ceil(2) as f32;
+    (412.0 * s, per * 30.0 * s + 12.0 * s)
+}
+
+impl Panel {
+    pub fn new(bits: Vec<Bit>, x: f32, y: f32, s: f32) -> Self {
+        let rect = r(x, y, total(&bits, s), H * s);
+        let mut at = x + PAD * s;
+        let mut placed = Vec::new();
+        for b in bits {
+            let bw = width(&b, s);
+            placed.push((r(at, y + (H - CELL) / 2.0 * s, bw, CELL * s), b));
+            at += bw + 2.0 * s;
+        }
+        Self {
+            rect,
+            menu: None,
+            bits: placed,
+            rows: Vec::new(),
+        }
+    }
+
+    pub fn open(&mut self, rows: &[LangRow], to: Option<Lang>, x: f32, y: f32, s: f32) {
+        let (w, h) = menu_size(rows.len(), s);
+        let per = rows.len().div_ceil(2);
+        let (cw, ch) = (200.0 * s, 30.0 * s);
+        for (i, row) in rows.iter().enumerate() {
+            let (left, top) = ((i / per) as f32 * cw, (i % per) as f32 * ch);
+            let cell = r(x + 6.0 * s + left, y + 6.0 * s + top, cw, ch);
+            self.rows
+                .push((cell, *row, to.is_some_and(|l| l.code == row.lang.code)));
+        }
+        self.menu = Some(r(x, y, w, h));
+    }
+
+    /// What can be clicked, the menu first: it lies over the rest.
+    pub fn buttons(&self) -> Vec<(Rect, Control)> {
+        let rows = self.rows.iter().enumerate();
+        let bits = self.bits.iter().filter_map(|(cell, b)| match b {
+            Bit::Press(c, ..) => Some((*cell, *c)),
+            _ => None,
+        });
+        rows.map(|(i, row)| (row.0, Control::SetLang(i)))
+            .chain(bits)
+            .collect()
+    }
+}
+
+/// Adds the panel to `lay`: under the toolbar, over it where there is no room.
+pub(crate) fn place(lay: &mut Layout, v: &View<'_>, mon: Rect, s: f32) {
+    let Some(bar) = lay.toolbar else { return };
+    let mut bits = bits(v);
+    fit(&mut bits, mon.width as f32 - 24.0 * s, s);
+    let (w, h) = (total(&bits, s), H * s);
     let x = (bar.left as f32)
         .min(mon.right() as f32 - w - 8.0 * s)
         .max(mon.left as f32 + 8.0 * s);
@@ -246,28 +319,9 @@ pub(crate) fn place(lay: &mut Layout, v: &View<'_>, mon: Rect, s: f32) {
     } else {
         (bar.top as f32 - 8.0 * s - h).max(mon.top as f32)
     };
-    let rect = r(x, y, w, h);
-    let mut at = x + PAD * s;
-    let mut placed = Vec::new();
-    for b in bits {
-        let bw = width(&b, s);
-        let cell = r(at, y + (h - CELL * s) / 2.0, bw, CELL * s);
-        if let Bit::Press(c, ..) = b {
-            lay.buttons.push((cell, c));
-        }
-        placed.push((cell, b));
-        at += bw + 2.0 * s;
-    }
-    let mut panel = Panel {
-        rect,
-        menu: None,
-        bits: placed,
-        rows: Vec::new(),
-    };
+    let mut panel = Panel::new(bits, x, y, s);
     if let Some(rows) = v.menu {
-        let per = rows.len().div_ceil(2);
-        let (cw, ch) = (200.0 * s, 30.0 * s);
-        let (mw, mh) = (2.0 * cw + 12.0 * s, per as f32 * ch + 12.0 * s);
+        let (mw, mh) = menu_size(rows.len(), s);
         let mx = x
             .min(mon.right() as f32 - mw - 8.0 * s)
             .max(mon.left as f32);
@@ -277,26 +331,17 @@ pub(crate) fn place(lay: &mut Layout, v: &View<'_>, mon: Rect, s: f32) {
         } else {
             (y - 6.0 * s - mh).max(mon.top as f32)
         };
-        for (i, row) in rows.iter().enumerate() {
-            let cell = r(
-                mx + 6.0 * s + (i / per) as f32 * cw,
-                my + 6.0 * s + (i % per) as f32 * ch,
-                cw,
-                ch,
-            );
-            // Over everything else, so it is found first.
-            lay.buttons.insert(0, (cell, Control::SetLang(i)));
-            let on = v.to.is_some_and(|l| l.code == row.lang.code);
-            panel.rows.push((cell, *row, on));
-        }
-        panel.menu = Some(r(mx, my, mw, mh));
+        panel.open(rows, v.to, mx, my, s);
     }
-    for area in [Some(rect), panel.menu].into_iter().flatten() {
+    for area in [Some(panel.rect), panel.menu].into_iter().flatten() {
+        // What it covers cannot be clicked through its gaps.
+        lay.buttons.retain(|b| b.0.intersect(area).is_none());
         lay.bounds = union(lay.bounds, inflate(area, (40.0 * s) as i32));
         if lay.hint_bar.is_some_and(|h| h.intersect(area).is_some()) {
             lay.hint_bar = None;
         }
     }
+    lay.buttons.extend(panel.buttons());
     lay.live = Some(panel);
 }
 
@@ -307,7 +352,19 @@ pub(crate) fn draw(
     peek: bool,
     s: f32,
 ) {
-    let Some(panel) = &lay.live else { return };
+    if let Some(panel) = &lay.live {
+        draw_panel(pm, panel, hover, peek, true, s);
+    }
+}
+
+pub(crate) fn draw_panel(
+    pm: &mut PixmapMut<'_>,
+    panel: &Panel,
+    hover: Option<Control>,
+    peek: bool,
+    shadow: bool,
+    s: f32,
+) {
     let f = fonts();
     let id = Transform::identity();
     let solid = [22, 27, 39, 236];
@@ -316,7 +373,7 @@ pub(crate) fn draw(
             pm.fill_path(&p, &paint(c), FillRule::Winding, id, None);
         }
     };
-    glass(pm, panel.rect, 14.0 * s, solid, 20.0 * s, true);
+    glass(pm, panel.rect, 14.0 * s, solid, 20.0 * s, shadow);
     for (cell, bit) in &panel.bits {
         let (x, w) = (cell.left as f32, cell.width as f32);
         let cy = cell.top as f32 + cell.height as f32 / 2.0;
@@ -373,7 +430,7 @@ pub(crate) fn draw(
         }
     }
     let Some(menu) = panel.menu else { return };
-    glass(pm, menu, 14.0 * s, solid, 20.0 * s, true);
+    glass(pm, menu, 14.0 * s, solid, 20.0 * s, shadow);
     for (i, (cell, row, on)) in panel.rows.iter().enumerate() {
         if hover == Some(Control::SetLang(i)) {
             fill(pm, *cell, 8.0 * s, [255, 255, 255, 26]);

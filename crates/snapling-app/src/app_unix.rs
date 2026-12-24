@@ -420,6 +420,7 @@ fn after(cfg: &Config, cap: &unix::Capture, img: Shot, outcome: Outcome) -> Resu
             pin(&img)?;
         }
         Outcome::Record => start_recording(cfg, cap, &img)?,
+        Outcome::Follow => {}
         Outcome::Scroll => {
             let long = long_shot(cap, &img)?;
             deliver(cfg, &long, "long", false);
@@ -471,10 +472,11 @@ fn region(cfg: &Config, auto: Option<Outcome>) -> Result<bool, String> {
         target: snapling_translate::lang_code(&cfg.translate.target),
         langs: Some(crate::live::langs),
         copy_text: Some(|text| {
-            if let Err(e) = unix::copy_text(text) {
-                tracing::error!("copy translation: {e}");
-            }
+            unix::copy_text(text)
+                .inspect_err(|e| tracing::error!("copy translation: {e}"))
+                .is_ok()
         }),
+        stop_fetch: Some(crate::live::stop_fetch),
         ..Options::default()
     };
     let ended = snapling_overlay::run(cap.shot.clone(), opts, Some(crate::live::read))?;
@@ -512,12 +514,10 @@ fn region(cfg: &Config, auto: Option<Outcome>) -> Result<bool, String> {
     }
     let mut cfg = cfg.clone();
     cfg.capture.color_format = prefs.color_format;
-    let done = match ended.result {
+    match ended.result {
         Some((img, outcome)) => after(&cfg, &cap, img, outcome).map(|()| true),
         None => Ok(false),
-    };
-    crate::live::finish_downloads();
-    done
+    }
 }
 
 /// Runs one action of a flag; `false`: not an action flag.

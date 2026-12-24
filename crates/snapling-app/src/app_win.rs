@@ -1604,6 +1604,13 @@ fn capture_region(auto: Option<Outcome>) {
             }
             Outcome::Record => start_recording(img, app),
             Outcome::Scroll => start_long_shot(&img, app),
+            Outcome::Follow => {
+                if let Err(e) = snapling_win::live_area::start(area_of(&img)) {
+                    error!("live area: {e}");
+                    play(Sound::Error);
+                    snapling_win::warn(&e);
+                }
+            }
             Outcome::Color | Outcome::ColorAs(_) => {}
         }
     });
@@ -1676,14 +1683,17 @@ fn start_area(area: Rect, app: String) {
 }
 
 /// The live translation as text, with the overlay still open.
-fn copy_live(text: &str) {
-    match snapling_win::copy_text(text) {
-        Ok(()) => play(Sound::Copy),
-        Err(e) => {
-            error!("copy translation: {e}");
-            play(Sound::Error);
-        }
+fn copy_live(text: &str) -> bool {
+    let done = snapling_win::copy_text(text);
+    if let Err(e) = &done {
+        error!("copy translation: {e}");
     }
+    play(if done.is_ok() {
+        Sound::Copy
+    } else {
+        Sound::Error
+    });
+    done.is_ok()
 }
 
 /// Keeps what the overlay panels changed for the next time.
@@ -2778,7 +2788,15 @@ pub fn run() {
         error!("countdown init: {e}");
     }
     snapling_win::overlay::on_prefs(save_prefs);
-    snapling_win::overlay::on_lookup(crate::live::read, crate::live::langs, copy_live);
+    snapling_win::overlay::on_lookup(snapling_win::overlay::Reader {
+        read: crate::live::read,
+        langs: crate::live::langs,
+        copy: copy_live,
+        stop_fetch: crate::live::stop_fetch,
+    });
+    if let Err(e) = snapling_win::live_area::init(crate::live::follow) {
+        error!("live area init: {e}");
+    }
     if let Err(e) = snapling_win::rec_ui::init() {
         error!("recording init: {e}");
     }

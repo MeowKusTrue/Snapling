@@ -64,7 +64,17 @@ struct State {
 const WM_UIA: u32 = 0x8000 + 1;
 const WM_LOOKUP: u32 = 0x8000 + 2;
 
-type Reader = (ReadFn, LangsFn, fn(&str));
+/// What reads a finished selection and serves the panel of its translation.
+#[derive(Clone, Copy)]
+pub struct Reader {
+    pub read: ReadFn,
+    /// Fills the language menu.
+    pub langs: LangsFn,
+    /// Puts the translated text on the clipboard.
+    pub copy: fn(&str) -> bool,
+    /// Ends the download on screen.
+    pub stop_fetch: fn(),
+}
 static LOOKUP: std::sync::OnceLock<Reader> = std::sync::OnceLock::new();
 /// Reports not shown yet: ticket, session request and what was found.
 static LOOKED: std::sync::Mutex<Vec<(u64, u64, Found)>> = std::sync::Mutex::new(Vec::new());
@@ -146,7 +156,7 @@ fn pump(s: &mut State) {
         WANTED.store(0, Ordering::Relaxed);
     }
     if let Some(look) = look
-        && let Some((read, ..)) = LOOKUP.get().copied()
+        && let Some(Reader { read, .. }) = LOOKUP.get().copied()
     {
         let ticket = NEXT_UIA_REQUEST.fetch_add(1, Ordering::Relaxed);
         s.lookup_ticket = ticket;
@@ -325,8 +335,10 @@ pub fn show(
         rail_at: RAIL.get(),
         translate: TRANSLATE.get().0,
         target: TRANSLATE.get().1,
-        langs: LOOKUP.get().map(|l| l.1),
-        copy_text: LOOKUP.get().map(|l| l.2),
+        langs: LOOKUP.get().map(|l| l.langs),
+        copy_text: LOOKUP.get().map(|l| l.copy),
+        stop_fetch: LOOKUP.get().map(|l| l.stop_fetch),
+        follow: LOOKUP.get().is_some(),
     };
     let shot = Shot {
         x,
@@ -784,10 +796,17 @@ pub fn set_translate(on: bool, target: &'static str) {
     TRANSLATE.set((on, target));
 }
 
-/// What reads a finished selection; without it nothing is looked up.
-/// `langs` fills its language menu, `copy` puts the translated text on the clipboard.
-pub fn on_lookup(read: ReadFn, langs: LangsFn, copy: fn(&str)) {
-    let _ = LOOKUP.set((read, langs, copy));
+pub fn on_lookup(reader: Reader) {
+    let _ = LOOKUP.set(reader);
+}
+
+pub(crate) fn reader() -> Option<Reader> {
+    LOOKUP.get().copied()
+}
+
+/// Language code a new translation goes to.
+pub(crate) fn target() -> &'static str {
+    TRANSLATE.get().1
 }
 
 /// Where the tool rail opens, on the desktop.

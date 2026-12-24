@@ -2,6 +2,7 @@
 //! The platform window blits the frozen frame (dimmed outside, original inside the
 //! selection) into a BGRA buffer, then calls [`draw`]. Colors are written as BGRA.
 
+pub mod area;
 mod badge;
 mod dialog;
 mod draw;
@@ -157,6 +158,12 @@ pub enum Control {
     Force,
     /// Live translation off.
     LiveOff,
+    /// Keeps translating this place of the screen after the overlay closes.
+    Follow,
+    /// The bar of such a place: pause or go on, over the text or beside it, the end.
+    Pause,
+    Beside,
+    Close,
 }
 
 /// Tool rail and annotations, on screen from the first frame.

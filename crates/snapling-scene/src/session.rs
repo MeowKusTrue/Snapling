@@ -29,6 +29,8 @@ pub enum Outcome {
     Pin,
     Record,
     Scroll,
+    /// The place goes on being translated, the overlay is not needed.
+    Follow,
     Qr,
     /// `I`: the image is the one pixel under the cursor.
     Color,
@@ -75,7 +77,11 @@ pub struct Options {
     pub target: &'static str,
     pub langs: Option<LangsFn>,
     /// Puts the translated text on the clipboard.
-    pub copy_text: Option<fn(&str)>,
+    pub copy_text: Option<fn(&str) -> bool>,
+    /// Ends the download the panel shows.
+    pub stop_fetch: Option<fn()>,
+    /// A place of the screen can be watched after the overlay closes.
+    pub follow: bool,
 }
 
 /// What the panels change and the next overlay should remember.
@@ -205,6 +211,8 @@ pub struct Session {
     /// How the translation of the selection goes; `None`: it is off.
     live: Option<State>,
     from: Option<Lang>,
+    /// Where it goes when that is not `target`.
+    to: Option<Lang>,
     target: &'static str,
     /// Paragraphs as read, in order, with their places: the text to copy.
     said: Vec<(Element, String)>,
@@ -213,6 +221,8 @@ pub struct Session {
     /// For the next read: whether to download.
     act: Act,
     menu: Option<Vec<LangRow>>,
+    /// The last press was for a panel, not for the picture.
+    ui_press: bool,
     copied: bool,
     /// The original is shown while a key or a button is held.
     peek: bool,
@@ -299,6 +309,8 @@ impl Session {
             lookup_seq: 0,
             live: None,
             from: None,
+            to: None,
+            ui_press: false,
             target: opts.target,
             said: Vec::new(),
             force: None,
@@ -432,9 +444,12 @@ impl Session {
             let view = View {
                 state,
                 from: self.from,
-                to: rows.iter().map(|r| r.lang).find(|l| l.code == self.target),
+                to: self
+                    .to
+                    .or_else(|| rows.iter().map(|r| r.lang).find(|l| l.code == self.target)),
                 menu: self.menu.as_deref(),
                 copied: self.copied,
+                follow: self.opts.follow,
             };
             live::place(&mut lay, &view, sc.monitor, sc.scale);
         }
@@ -698,13 +713,16 @@ impl Session {
     pub fn take_lookup(&mut self) -> Option<Lookup> {
         let ready = self.sel.confirmed() && !self.sel.is_dragging() && self.pen.live.is_none();
         let rect = self.sel.rect().filter(|_| ready);
-        let key = rect.map(|r| (r, self.translate));
+        // A lasso leaves out words that the box around it holds.
+        let translate = self.translate && self.lasso.is_empty();
+        let key = rect.map(|r| (r, translate));
         if key == self.looked {
             return None;
         }
         self.looked = key;
         self.lookup_seq += 1;
         self.live = None;
+        (self.from, self.to) = (None, None);
         self.menu = None;
         self.copied = false;
         self.said.clear();
@@ -722,7 +740,7 @@ impl Session {
         if r.width < 8 || r.height < 8 {
             return None;
         }
-        self.live = self.translate.then_some(State::Reading);
+        self.live = translate.then_some(State::Reading);
         self.repaint_all = true;
         let row = self.shot.width as usize * 4;
         let mut bgra = Vec::with_capacity(r.width as usize * r.height as usize * 4);
@@ -735,7 +753,7 @@ impl Session {
             width: r.width as u32,
             height: r.height as u32,
             bgra,
-            translate: self.translate,
+            translate,
             target: self.target,
             force: self.force.is_some() && self.force == rect,
             act: std::mem::take(&mut self.act),
@@ -761,12 +779,8 @@ impl Session {
             }
             self.live = Some(match one {
                 Found::Qr(_) => continue,
-                Found::Began {
-                    from,
-                    to: _,
-                    blocks,
-                } => {
-                    self.from = Some(from);
+                Found::Began { from, to, blocks } => {
+                    (self.from, self.to) = (Some(from), Some(to));
                     State::Going { done: 0, blocks }
                 }
                 Found::Block {
@@ -781,6 +795,7 @@ impl Session {
                         fresh.push(patch.clone());
                     }
                     self.said.push((patch, text));
+                    self.copied = false;
                     match self.live.take() {
                         Some(State::Going { done, blocks }) => State::Going {
                             done: done + 1,
@@ -821,12 +836,11 @@ impl Session {
         let lines: Vec<&str> = self
             .said
             .iter()
-            .filter(|(at, _)| !annotate::under_cover(at, drawn))
+            .filter(|(at, _)| !annotate::under_cover(at, drawn.iter().chain(&self.pen.live)))
             .map(|(_, text)| text.as_str())
             .collect();
         if let Some(copy) = self.opts.copy_text.filter(|_| !lines.is_empty()) {
-            copy(&lines.join("\n"));
-            self.copied = true;
+            self.copied = copy(&lines.join("\n"));
         }
     }
 
@@ -855,7 +869,11 @@ impl Session {
             }
             Control::CopyText => self.copy_said(),
             Control::Fetch => self.look_again(Act::Fetch),
-            Control::StopFetch => self.look_again(Act::Cancel),
+            Control::StopFetch => {
+                if let Some(stop) = self.opts.stop_fetch {
+                    stop();
+                }
+            }
             Control::Retry => {
                 let fetch = matches!(self.live, Some(State::Failed { fetch: true, .. }));
                 self.look_again(if fetch { Act::Fetch } else { Act::Read });
@@ -920,6 +938,7 @@ impl Session {
                     Button::Cancel => Step::Cancel,
                 };
             }
+            Control::Follow => return Step::Done(Outcome::Follow),
             _ if c.is_live() => self.live_control(c),
             Control::Select | Control::Lasso => self.set_mode(c == Control::Lasso),
             Control::Tool(t) => {
@@ -962,6 +981,7 @@ impl Session {
     pub fn press(&mut self, p: Point, mods: Mods) -> Step {
         self.mouse = p;
         self.update_hover(p);
+        self.ui_press = true;
         if let Some(c) = crate::button_at(&self.layout, p) {
             return self.control(c);
         }
@@ -983,6 +1003,7 @@ impl Session {
         if !corner && self.on_panel(p) {
             return Step::Stay;
         }
+        self.ui_press = false;
         if self.pen.picker && self.pen.tool.is_none() {
             return Step::Done(Outcome::Color);
         }
@@ -1112,12 +1133,14 @@ impl Session {
     pub fn double_click(&mut self, p: Point, mods: Mods) -> Step {
         // A quick second click on a button or with a tool is one more press.
         if self.pen.tool.is_some()
+            || self.menu.is_some()
             || crate::button_at(&self.layout, p).is_some()
             || self.on_panel(p)
         {
             return self.press(p, mods);
         }
-        if self.sel.hit(p, 0) == Hit::Inside {
+        // The first click was for a panel that has moved or closed since.
+        if self.sel.hit(p, 0) == Hit::Inside && !self.ui_press {
             Step::Done(Outcome::Copy)
         } else {
             Step::Stay
@@ -1300,6 +1323,7 @@ impl Session {
             'g' => Outcome::Record,
             'd' => Outcome::Scroll,
             'q' => Outcome::Qr,
+            'w' if self.opts.follow => Outcome::Follow,
             _ => return Step::Stay,
         };
         if confirmed {
@@ -1533,7 +1557,11 @@ mod tests {
                     .map(|lang| LangRow { lang, mb: 0 })
                     .collect()
             }),
-            copy_text: Some(|text| *COPIED.lock().unwrap() = text.into()),
+            copy_text: Some(|text| {
+                *COPIED.lock().unwrap() = text.into();
+                true
+            }),
+            stop_fetch: Some(|| COPIED.lock().unwrap().push_str(" stop")),
             ..Options::default()
         });
         drag(&mut s, pt(20, 30), pt(320, 130));
@@ -1608,6 +1636,22 @@ mod tests {
         s.render(&mut back);
         s.press(at(&s, Control::Fetch), NONE);
         assert_eq!(s.take_lookup().map(|l| l.act), Some(Act::Fetch));
+        // Stopping it asks for nothing anew.
+        s.live_control(Control::StopFetch);
+        assert!(COPIED.lock().unwrap().ends_with("stop") && s.take_lookup().is_none());
+        // The second click of a double one never reaches the picture.
+        s.press(at(&s, Control::Lang), NONE);
+        s.render(&mut back);
+        let menu = s.layout.live.as_ref().and_then(|l| l.menu).expect("menu");
+        let gap = pt(menu.left + 2, menu.top + 2);
+        assert_eq!(
+            crate::button_at(&s.layout, gap),
+            None,
+            "nothing under the menu"
+        );
+        s.press(at(&s, Control::Lang), NONE);
+        s.render(&mut back);
+        assert_eq!(s.double_click(pt(30, 40), NONE), Step::Stay);
         s.set_lookup(s.lookup_seq(), vec![Found::Own { to: EN }]);
         s.render(&mut back);
         s.press(at(&s, Control::Force), NONE);

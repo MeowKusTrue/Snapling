@@ -60,6 +60,7 @@ mod gpu_rec;
 mod hdr;
 pub mod hide;
 mod input_fx;
+pub mod live_area;
 pub mod menu;
 mod monitors;
 pub use monitors::{Monitor, foreground_monitor, monitor_area, monitor_list};

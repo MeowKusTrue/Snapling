@@ -339,6 +339,22 @@ pub fn scripted_mouse(ctx: &egui::Context, raw: &mut egui::RawInput) {
     }
 }
 
+/// Tells the tray that closing this window loses work, so an update waits.
+pub fn set_busy(on: bool) {
+    #[cfg(windows)]
+    {
+        use std::cell::RefCell;
+        thread_local!(static MARK: RefCell<Option<snapling_win::Busy>> = const { RefCell::new(None) });
+        MARK.with_borrow_mut(|m| {
+            if on != m.is_some() {
+                *m = if on { snapling_win::Busy::mark() } else { None };
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = on;
+}
+
 /// Debug builds: `SNAP_PREVIEW=<dir>/<name>` saves the window to `<name>.png` after two seconds
 /// and exits. Needs no focus and sends no input.
 #[cfg(debug_assertions)]

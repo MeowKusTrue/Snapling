@@ -57,59 +57,30 @@ fn render_loupe() {
 #[ignore]
 fn render_tray_menu() {
     let dir = std::path::PathBuf::from(std::env::var("SNAP_PREVIEW").expect("SNAP_PREVIEW"));
-    use snapling_core::config::{Action, Hotkeys};
-    let keys = Hotkeys::default();
-    let item = |i, a: &str, b: &str| MenuRow::Item(i, a.into(), b.into());
-    let act = |i, a: Action| {
-        item(
-            i,
-            a.title(),
-            &keys.combo(a).replace("PrintScreen", "PrtScn"),
-        )
-    };
-    let tile = |i, t: &str, a: Action| {
-        MenuRow::Tile(i, t.into(), keys.combo(a).replace("PrintScreen", "PrtScn"))
-    };
-    let rows = vec![
-        MenuRow::Head("Повтор пишется".into()),
-        tile(MenuIcon::Region, "Область", Action::CaptureRegion),
-        tile(MenuIcon::Window, "Окно", Action::CaptureWindow),
-        tile(MenuIcon::Screen, "Экран", Action::CaptureScreen),
-        MenuRow::Line,
-        act(MenuIcon::Record, Action::Record),
-        item(MenuIcon::RecordOpts, "Параметры записи", "›"),
-        MenuRow::Switch(11, MenuIcon::Replay, "Повтор экрана: 60 с".into(), true),
-        act(MenuIcon::Scroll, Action::LongShot),
-        act(MenuIcon::Repeat, Action::RepeatRegion),
-        act(MenuIcon::Delay, Action::DelayedRegion),
-        MenuRow::Line,
-        act(MenuIcon::Text, Action::RecognizeText),
-        act(MenuIcon::Translate, Action::TranslateText),
-        MenuRow::Foot(MenuIcon::History),
-        MenuRow::Foot(MenuIcon::Folder),
-        MenuRow::Foot(MenuIcon::Settings),
-        MenuRow::Foot(MenuIcon::Quit),
-    ];
-    for (name, light, scale) in [("menu_dark", false, 1.0), ("menu_light", true, 1.5)] {
-        let (w, h) = menu_size(&rows, scale);
-        let mut pm = tiny_skia::Pixmap::new(w, h).unwrap();
-        pm.fill(tiny_skia::Color::from_rgba8(26, 36, 54, 255));
-        draw_menu(&mut pm.as_mut(), &rows, scale, Some(1), light);
-        let path = snapling_core::storage::save_bgra(
-            pm.data(),
-            w,
-            h,
-            &dir,
-            std::path::Path::new(name),
-            snapling_core::config::Format::Png,
-            90,
-        )
-        .unwrap();
-        println!("{}", path.display());
+    for (state, rows) in ["usual", "recording", "update"]
+        .into_iter()
+        .zip(crate::tests::menu_states())
+    {
+        for (theme, light, scale) in [("dark", false, 1.0), ("light", true, 1.5)] {
+            let (w, h) = menu_size(&rows, scale);
+            let mut pm = tiny_skia::Pixmap::new(w, h).unwrap();
+            pm.fill(tiny_skia::Color::from_rgba8(26, 36, 54, 255));
+            draw_menu(&mut pm.as_mut(), &rows, scale, Some((2, 0)), light);
+            let path = snapling_core::storage::save_bgra(
+                pm.data(),
+                w,
+                h,
+                &dir,
+                std::path::Path::new(&format!("menu_{state}_{theme}")),
+                snapling_core::config::Format::Png,
+                90,
+            )
+            .unwrap();
+            println!("{}", path.display());
+        }
     }
 }
 
-/// `SNAP_PREVIEW=<dir> cargo test -p snapling-scene preview -- --ignored`: the mockup scene as PNG.
 #[test]
 #[ignore]
 fn render_mockup_scene() {

@@ -71,6 +71,11 @@ fn client(hwnd: HWND) -> RECT {
     rc
 }
 
+/// A pinned picture is on the screen, of this process or another one.
+pub fn any() -> bool {
+    unsafe { windows::Win32::UI::WindowsAndMessaging::FindWindowW(w!("SnaplingPin"), None) }.is_ok()
+}
+
 pub fn show(mut img: Image) -> Result<(), String> {
     // Outside a freeform selection the pin shows white, as the clipboard does.
     for px in img.bgra.as_chunks_mut::<4>().0 {

@@ -230,29 +230,166 @@ fn cached_glass_follows_what_is_under_it() {
     assert_eq!(CACHE.with(|c| c.borrow().len()), 0);
 }
 
-#[test]
-fn menu_finds_rows_and_skips_lines() {
-    let rows = vec![
-        MenuRow::Item(MenuIcon::Region, "Выделить".into(), "PrtScn".into()),
+/// The three states of the mockup: usual, recording, update with the replay on.
+pub(crate) fn menu_states() -> [Vec<MenuRow>; 3] {
+    use MenuIcon as I;
+    let item = |i, a: &str, b: &str| MenuRow::Item(i, a.into(), b.into());
+    let head = |status: &str, rec| MenuRow::Head(status.into(), rec);
+    let last = || MenuRow::Last("Последний".into(), "2 мин назад".into(), None);
+    let tiles = || {
+        MenuRow::Tiles(vec![
+            (I::Region, "Область".into(), "PrtScn".into()),
+            (I::Window, "Окно".into(), "Alt+PrtScn".into()),
+            (I::Screen, "Экран".into(), "Shift+PrtScn".into()),
+        ])
+    };
+    let replay = |on| MenuRow::Switch(I::Replay, "Повтор, 5 минут".into(), on);
+    let end = || {
+        [
+            MenuRow::Line,
+            item(I::Text, "Скопировать текст", ""),
+            item(I::Translate, "Перевести", ""),
+            MenuRow::Line,
+            MenuRow::Foot(vec![
+                (I::History, "Галерея".into()),
+                (I::Folder, "Папка".into()),
+                (I::Settings, "Настройки".into()),
+                (I::Quit, "Выход".into()),
+            ]),
+        ]
+    };
+    let usual = |on: bool| {
+        let mut v = vec![
+            last(),
+            tiles(),
+            MenuRow::Delay("С задержкой".into(), 3),
+            item(I::Repeat, "Та же область", "Ctrl+PrtScn"),
+            item(I::Scroll, "Длинный снимок", ""),
+            MenuRow::Line,
+            MenuRow::Format("Запись области".into(), false),
+            MenuRow::More(I::RecordScreen, "Запись экрана".into(), String::new()),
+            MenuRow::Chips(
+                [
+                    ("Звук".into(), true),
+                    ("Микр.".into(), false),
+                    ("Камера".into(), false),
+                ],
+                false,
+            ),
+            MenuRow::Line,
+            replay(on),
+        ];
+        if on {
+            let save = "Сохранить последние 5 минут".into();
+            v.push(MenuRow::Button(I::SaveReplay, save));
+        }
+        v.extend(end());
+        v
+    };
+    let mut a = vec![head("", false)];
+    a.extend(usual(false));
+    let names = ["Остановить".into(), "Пауза".into(), "Удалить".into()];
+    let mut b = vec![
+        head("Идёт запись", true),
+        MenuRow::Card("02:47".into(), "84 МБ".into(), names),
+        tiles(),
         MenuRow::Line,
-        MenuRow::Item(MenuIcon::Quit, "Выход".into(), String::new()),
+        replay(false),
     ];
-    let (w, h) = menu_size(&rows, 1.0);
-    assert_eq!((w, h), (364, 36 + 1 + 8 + 36 + 8 + 64));
-    let at = |y: i32| menu_at(&rows, 1.0, Point { x: 100, y: y + 32 });
-    assert_eq!(at(4), Some(0));
-    assert_eq!(at(40), None, "the gap before the line");
-    assert_eq!(at(44), None, "the line");
-    assert_eq!(at(60), Some(2));
+    b.extend(end());
+    let mut c = vec![
+        head("Повтор пишется", false),
+        MenuRow::Update("Версия 1.9.0 готова".into(), "Обновить".into()),
+    ];
+    c.extend(usual(true));
+    [a, b, c]
+}
+
+#[test]
+fn menu_heights_of_the_three_states() {
+    let heights = menu_states().map(|rows| menu_size(&rows, 1.0).1 - 64);
+    assert_eq!(heights, [608, 424, 702]);
+}
+
+#[test]
+fn menu_parts_are_hit_and_do_not_overlap() {
+    for rows in menu_states() {
+        let (w, h) = menu_size(&rows, 1.0);
+        let mut seen: Vec<[f32; 4]> = Vec::new();
+        for (i, (row, b)) in rows.iter().zip(menu_boxes(&rows).0).enumerate() {
+            for (k, p) in menu_parts(row, b).into_iter().enumerate() {
+                let [x, y, pw, ph] = p;
+                assert!(x >= b[0] && x + pw <= b[0] + b[2] && y >= b[1] && y + ph <= b[1] + b[3]);
+                for o in &seen {
+                    let apart =
+                        x >= o[0] + o[2] || o[0] >= x + pw || y >= o[1] + o[3] || o[1] >= y + ph;
+                    assert!(apart, "row {i} part {k}: {p:?} over {o:?}");
+                }
+                seen.push(p);
+                let center = Point {
+                    x: (x + pw / 2.0 + MENU_SHADOW) as i32,
+                    y: (y + ph / 2.0 + MENU_SHADOW) as i32,
+                };
+                assert_eq!(
+                    menu_at(&rows, 1.0, center),
+                    menu_pick(row, k).map(|_| (i, k))
+                );
+            }
+        }
+        assert_eq!(
+            menu_at(&rows, 1.0, Point { x: 2, y: 40 }),
+            None,
+            "the shadow"
+        );
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        let mut pm = PixmapMut::from_bytes(&mut buf, w, h).unwrap();
+        draw_menu(&mut pm, &rows, 1.0, Some((2, 0)), false);
+        assert_eq!(buf[3], 0, "corners stay transparent");
+    }
+}
+
+#[test]
+fn menu_keys_walk_rows_and_parts() {
+    let [a, ..] = menu_states();
+    let mut at = None;
+    let mut rows = Vec::new();
+    loop {
+        at = menu_step(&a, at, true);
+        let (i, k) = at.unwrap();
+        assert_eq!(k, 0);
+        if rows.contains(&i) {
+            break;
+        }
+        rows.push(i);
+    }
+    let lines = a.iter().filter(|r| matches!(r, MenuRow::Line)).count();
     assert_eq!(
-        menu_at(&rows, 1.0, Point { x: 2, y: 40 }),
-        None,
-        "the shadow"
+        rows.len(),
+        a.len() - 1 - lines,
+        "all but the head and lines"
     );
-    let mut buf = vec![0u8; (w * h * 4) as usize];
-    let mut pm = PixmapMut::from_bytes(&mut buf, w, h).unwrap();
-    draw_menu(&mut pm, &rows, 1.0, Some(0), false);
-    assert_eq!(buf[3], 0, "corners stay transparent");
+    assert_eq!(menu_step(&a, None, false), Some((a.len() - 1, 0)));
+    let delay = a
+        .iter()
+        .position(|r| matches!(r, MenuRow::Delay(..)))
+        .unwrap();
+    assert_eq!(menu_side(&a, Some((delay, 0)), true), Some((delay, 1)));
+    assert_eq!(menu_side(&a, Some((delay, 0)), false), Some((delay, 3)));
+    assert_eq!(
+        menu_pick(&a[delay], 3),
+        Some(MenuIcon::Seconds(10)),
+        "the last segment"
+    );
+    let gif = [MenuRow::Chips(
+        [("a".into(), true), ("b".into(), true), ("c".into(), true)],
+        true,
+    )];
+    assert_eq!(
+        menu_step(&gif, None, true),
+        Some((0, 2)),
+        "no sound in a GIF"
+    );
+    assert_eq!(menu_side(&gif, Some((0, 2)), true), Some((0, 2)));
 }
 
 fn video(share_mb: Option<u32>, more: bool) -> ToastKind {

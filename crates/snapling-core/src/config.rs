@@ -718,6 +718,8 @@ pub struct Ui {
     /// Asks GitHub for a new version at start and offers to install it. Off: nothing leaves the
     /// machine unasked.
     pub check_updates: bool,
+    /// Windows: what happens with a version once it is found.
+    pub update_mode: UpdateMode,
     /// Linux user installs only; applies at startup when no editor/capture is open.
     pub auto_update: bool,
 }
@@ -733,9 +735,23 @@ impl Default for Ui {
             panel_width: 960,
             welcomed: false,
             check_updates: true,
+            update_mode: UpdateMode::default(),
             auto_update: false,
         }
     }
+}
+
+/// `[ui] update_mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateMode {
+    /// Tells about it; downloads on a press.
+    Notify,
+    /// Downloads ahead and offers to restart.
+    #[default]
+    Download,
+    /// Installs by itself while nobody is at the computer.
+    Auto,
 }
 
 /// Side the settings panel slides in from.

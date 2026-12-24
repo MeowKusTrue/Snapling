@@ -1,20 +1,23 @@
-//! Tray menu, `assets/design/TrayWindows.dc.html`: a layered popup in the tray process.
+//! Tray menu, `assets/design/TrayPlus.dc.html`: a layered popup in the tray process.
 //! It takes focus so that a click anywhere else closes it; drawing comes from `snapling-scene`.
 
 use crate::lparam_point;
 use crate::toast::{blit, helper_window, under_cursor};
-use snapling_scene::{MENU_SHADOW, MenuIcon, MenuRow, draw_menu, menu_at, menu_size};
+use snapling_scene::{
+    MENU_SHADOW, MenuIcon, MenuRow, draw_menu, menu_at, menu_pick, menu_side, menu_size, menu_step,
+};
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
+    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT,
+    VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, HWND_TOPMOST, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SetForegroundWindow,
-    SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_RBUTTONUP, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::w;
 
@@ -26,15 +29,16 @@ struct State {
     rows: Vec<MenuRow>,
     scale: f32,
     light: bool,
-    hover: Option<usize>,
+    hover: Option<(usize, usize)>,
 }
 
 thread_local! {
     static HWND_MENU: Cell<HWND> = Cell::new(HWND::default());
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+    static DOWN: Cell<Option<PartId>> = const { Cell::new(None) };
     static PICKED: Cell<Option<MenuIcon>> = const { Cell::new(None) };
     static CLOSED: Cell<Option<Instant>> = const { Cell::new(None) };
-    static ANCHOR: Cell<Option<POINT>> = const { Cell::new(None) };
+    static ANCHOR: Cell<Option<(POINT, RECT, f32)>> = const { Cell::new(None) };
 }
 
 pub fn init() -> Result<(), String> {
@@ -57,18 +61,43 @@ pub fn reshow(rows: Vec<MenuRow>, light: bool) {
     open(rows, light, true);
 }
 
+pub fn is_open() -> bool {
+    STATE.with(|s| s.borrow().is_some())
+}
+
+/// New rows for the open menu, without taking the focus; nothing when it is closed.
+pub fn refresh(rows: Vec<MenuRow>) {
+    let light = STATE.with(|s| s.borrow().as_ref().map(|s| s.light));
+    if let Some(light) = light {
+        place(HWND_MENU.get(), rows, light, true);
+    }
+}
+
 fn open(rows: Vec<MenuRow>, light: bool, keep: bool) {
     let hwnd = HWND_MENU.get();
     let reopened = !keep && CLOSED.get().is_some_and(|t| t.elapsed() < REOPEN);
     if hwnd.is_invalid() || reopened {
         return;
     }
-    let (here, work, scale) = under_cursor();
-    let cursor = match ANCHOR.get() {
+    place(hwnd, rows, light, keep);
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+fn place(hwnd: HWND, mut rows: Vec<MenuRow>, light: bool, keep: bool) {
+    let anchor = match ANCHOR.get() {
         Some(a) if keep => a,
-        _ => here,
+        _ => under_cursor(),
     };
-    ANCHOR.set(Some(cursor));
+    ANCHOR.set(Some(anchor));
+    let (cursor, work, scale) = anchor;
+    // Too tall for the screen: the last shot goes first, the bottom must stay.
+    let room = (work.bottom - work.top) as f32 - 2.0 * GAP * scale;
+    if menu_size(&rows, scale).1 as f32 - 2.0 * MENU_SHADOW * scale > room {
+        rows.retain(|r| !matches!(r, MenuRow::Last(..)));
+    }
     let (w, h) = menu_size(&rows, scale);
     let (w, h) = (w as i32, h as i32);
     let gap = (GAP * scale) as i32 - (MENU_SHADOW * scale) as i32;
@@ -80,7 +109,9 @@ fn open(rows: Vec<MenuRow>, light: bool, keep: bool) {
     }
     .max(work.top + gap);
     let hover = if keep {
-        STATE.with(|s| s.borrow().as_ref().and_then(|s| s.hover))
+        STATE
+            .with(|s| s.borrow().as_ref().and_then(|s| part_id(&s.rows, s.hover?)))
+            .and_then(|id| find_part(&rows, id))
     } else {
         None
     };
@@ -96,10 +127,6 @@ fn open(rows: Vec<MenuRow>, light: bool, keep: bool) {
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
     }
     render(hwnd);
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
-    }
 }
 
 fn hide(hwnd: HWND) {
@@ -122,7 +149,7 @@ fn render(hwnd: HWND) {
     });
 }
 
-fn set_hover(hwnd: HWND, hover: Option<usize>) {
+fn set_hover(hwnd: HWND, hover: Option<(usize, usize)>) {
     let changed = STATE.with(|s| {
         s.borrow_mut()
             .as_mut()
@@ -133,7 +160,26 @@ fn set_hover(hwnd: HWND, hover: Option<usize>) {
     }
 }
 
-fn row_at(lp: LPARAM) -> Option<usize> {
+/// What a part is, whatever row it stands in: rows come and go in the open menu.
+type PartId = (std::mem::Discriminant<MenuRow>, MenuIcon);
+
+fn part_id(rows: &[MenuRow], (i, k): (usize, usize)) -> Option<PartId> {
+    let row = rows.get(i)?;
+    Some((std::mem::discriminant(row), menu_pick(row, k)?))
+}
+
+fn find_part(rows: &[MenuRow], id: PartId) -> Option<(usize, usize)> {
+    (0..rows.len())
+        .flat_map(|i| (0..5).map(move |k| (i, k)))
+        .find(|&at| part_id(rows, at) == Some(id))
+}
+
+fn id_at(lp: LPARAM) -> Option<PartId> {
+    let at = part_at(lp)?;
+    STATE.with(|s| part_id(&s.borrow().as_ref()?.rows, at))
+}
+
+fn part_at(lp: LPARAM) -> Option<(usize, usize)> {
     let p = lparam_point(lp);
     STATE.with(|s| {
         let s = s.borrow();
@@ -142,35 +188,39 @@ fn row_at(lp: LPARAM) -> Option<usize> {
     })
 }
 
-/// Next item from the hovered one, skipping lines and wrapping around.
-fn step(forward: bool) -> Option<usize> {
-    STATE.with(|s| {
+/// Arrows: Up and Down between rows, Left and Right inside one.
+fn step(hwnd: HWND, key: u16) {
+    let next = STATE.with(|s| {
         let s = s.borrow();
         let s = s.as_ref()?;
-        let n = s.rows.len();
-        let from = s.hover.unwrap_or(if forward { n - 1 } else { 0 });
-        (1..=n)
-            .map(|d| {
-                if forward {
-                    (from + d) % n
-                } else {
-                    (from + n - d) % n
-                }
-            })
-            .find(|&i| !matches!(s.rows[i], MenuRow::Line | MenuRow::Head(_)))
-    })
+        match key {
+            k if k == VK_DOWN.0 => menu_step(&s.rows, s.hover, true),
+            k if k == VK_UP.0 => menu_step(&s.rows, s.hover, false),
+            k => menu_side(&s.rows, s.hover, k == VK_RIGHT.0).or(s.hover),
+        }
+    });
+    set_hover(hwnd, next);
 }
 
-fn choose(hwnd: HWND, row: Option<usize>) {
-    let chosen = STATE.with(|s| match s.borrow().as_ref()?.rows.get(row?)? {
-        MenuRow::Item(icon, ..) | MenuRow::Tile(icon, ..) | MenuRow::Foot(icon) => Some(*icon),
-        MenuRow::Opt(code, ..) | MenuRow::Switch(code, ..) => Some(MenuIcon::Opt(*code)),
-        MenuRow::Line | MenuRow::Head(_) => None,
-    });
-    if !matches!(chosen, Some(MenuIcon::RecordOpts | MenuIcon::Opt(_))) {
+fn choose(hwnd: HWND, at: Option<(usize, usize)>) {
+    let Some(chosen) =
+        at.and_then(|(i, k)| STATE.with(|s| menu_pick(s.borrow().as_ref()?.rows.get(i)?, k)))
+    else {
+        return;
+    };
+    let stays = matches!(
+        chosen,
+        MenuIcon::RecordOpts
+            | MenuIcon::Opt(_)
+            | MenuIcon::Seconds(_)
+            | MenuIcon::Replay
+            | MenuIcon::SaveReplay
+            | MenuIcon::Pause
+    );
+    if !stays {
         hide(hwnd);
     }
-    PICKED.set(chosen);
+    PICKED.set(Some(chosen));
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -183,20 +233,23 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 dwHoverTime: 0,
             };
             let _ = unsafe { TrackMouseEvent(&mut track) };
-            set_hover(hwnd, row_at(lp));
+            set_hover(hwnd, part_at(lp));
         }
         WM_MOUSELEAVE => set_hover(hwnd, None),
-        WM_LBUTTONUP | WM_RBUTTONUP => choose(hwnd, row_at(lp)),
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN => DOWN.set(id_at(lp)),
+        WM_LBUTTONUP | WM_RBUTTONUP => {
+            let down = DOWN.take();
+            if down.is_some() && down == id_at(lp) {
+                choose(hwnd, part_at(lp));
+            }
+        }
         WM_ACTIVATE if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE => hide(hwnd),
         WM_KEYDOWN => match wp.0 as u16 {
             k if k == VK_ESCAPE.0 => hide(hwnd),
-            k if k == VK_DOWN.0 => set_hover(hwnd, step(true)),
-            k if k == VK_UP.0 => set_hover(hwnd, step(false)),
+            k if [VK_DOWN.0, VK_UP.0, VK_LEFT.0, VK_RIGHT.0].contains(&k) => step(hwnd, k),
             k if k == VK_RETURN.0 => {
-                let row = STATE.with(|s| s.borrow().as_ref()?.hover);
-                if row.is_some() {
-                    choose(hwnd, row);
-                }
+                let at = STATE.with(|s| s.borrow().as_ref()?.hover);
+                choose(hwnd, at);
             }
             _ => {}
         },

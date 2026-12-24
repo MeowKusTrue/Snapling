@@ -25,7 +25,7 @@ const PAD: f32 = 16.0;
 const LINE: f32 = 18.0;
 const DARK: [u8; 4] = [0x14, 0x14, 0x16, 255];
 
-fn wrap(font: &FontRef<'_>, s: &str, px: f32, max: f32) -> Vec<String> {
+pub(crate) fn wrap(font: &FontRef<'_>, s: &str, px: f32, max: f32) -> Vec<String> {
     let mut out = Vec::new();
     for para in s.lines() {
         let mut line = String::new();

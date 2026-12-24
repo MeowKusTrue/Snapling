@@ -67,6 +67,11 @@ pub fn set(code: &str, system: &str, dir: &Path) {
     }
 }
 
+/// The interface is in Russian.
+pub fn russian() -> bool {
+    TABLE.read().is_ok_and(|g| g.is_none())
+}
+
 /// Translated text.
 pub fn t(key: &'static str) -> &'static str {
     let table = TABLE.read().ok().and_then(|g| *g);

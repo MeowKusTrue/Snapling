@@ -1705,6 +1705,7 @@ impl eframe::App for Cutter {
         self.keys(&ctx);
         self.dropped(&ctx);
         self.poll(&ctx);
+        ui::set_busy(self.saving.is_some() || self.unwritten.is_some());
         if self.closing && self.saving.is_none() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }

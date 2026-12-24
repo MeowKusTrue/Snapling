@@ -2474,6 +2474,7 @@ impl eframe::App for Editor {
         }
         self.status_pill(&ctx);
         self.close_modal(&ctx);
+        ui::set_busy(self.unsaved() || self.saving.is_some());
     }
 
     /// A save still running would lose its file with the process.

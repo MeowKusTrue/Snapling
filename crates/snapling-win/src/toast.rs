@@ -297,6 +297,10 @@ pub fn progress(img: Option<Image>, title: String, sub: String) {
     show(img, kind, title, sub, Box::new(|_, _| {}));
 }
 
+pub fn is_open() -> bool {
+    STATE.with(|s| s.borrow().is_some())
+}
+
 /// Takes the notification away: nothing of Snapling goes into a recording.
 pub fn close() {
     hide(HWND_TOAST.get());

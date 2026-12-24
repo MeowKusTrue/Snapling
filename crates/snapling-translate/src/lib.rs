@@ -734,7 +734,38 @@ pub struct Release {
     pub page: String,
     /// Address of the Windows installer and of its SHA-256 file.
     pub setup: Option<(String, String)>,
+    /// Bytes of the installer, 0 when unknown.
+    pub setup_size: u64,
     pub linux: Option<(String, String)>,
+    /// Text of the release page, Markdown.
+    pub notes: String,
+}
+
+/// What changed, for people: bullets under the heading of the language, or all of them when the
+/// text has no such headings.
+pub fn release_notes(body: &str, russian: bool) -> Vec<String> {
+    let want = if russian { "русский" } else { "english" };
+    let known = |s: &str| ["русский", "english"].contains(&s);
+    let (mut section, mut split) = (String::new(), false);
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in body.lines().map(str::trim) {
+        if line.starts_with('#') {
+            section = line.trim_start_matches('#').trim().to_lowercase();
+            split |= known(&section);
+        } else if let Some(item) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+            let item = item.replace("**", "").replace('`', "");
+            out.push((section.clone(), item.trim().to_string()));
+        }
+    }
+    out.into_iter()
+        .filter(|(s, item)| !item.is_empty() && (!split || s == want))
+        .map(|(_, item)| item)
+        .collect()
+}
+
+/// The release fixes something serious: it can be put off, not skipped.
+pub fn is_important(body: &str) -> bool {
+    body.contains("<!-- important -->")
 }
 
 pub fn linux_asset_name() -> Option<&'static str> {
@@ -758,8 +789,13 @@ fn parse_release(json: &serde_json::Value) -> Option<Release> {
         tag: json["tag_name"].as_str()?.to_string(),
         page: json["html_url"].as_str()?.to_string(),
         setup: asset(SETUP).zip(asset(&format!("{SETUP}.sha256"))),
+        setup_size: json["assets"]
+            .as_array()
+            .and_then(|a| a.iter().find(|a| a["name"] == SETUP)?["size"].as_u64())
+            .unwrap_or(0),
         linux: linux_asset_name()
             .and_then(|name| asset(name).zip(asset(&format!("{name}.sha256")))),
+        notes: json["body"].as_str().unwrap_or_default().to_string(),
     })
 }
 
@@ -805,7 +841,7 @@ impl Progress {
         self.1.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    fn cancelled(&self) -> bool {
+    pub fn is_cancelled(&self) -> bool {
         self.1.load(std::sync::atomic::Ordering::Relaxed)
     }
     /// Sets how many files the whole download has.
@@ -839,6 +875,12 @@ impl Progress {
     pub fn ratio(&self) -> Option<f32> {
         let f = self.0.lock().ok()?;
         (f.total > 0).then(|| f.done as f32 / f.total as f32)
+    }
+
+    /// Megabytes done and whole; `None` before the first answer.
+    pub fn megabytes(&self) -> Option<(f64, f64)> {
+        let f = self.0.lock().ok()?;
+        (f.total > 0).then(|| (f.done as f64 / 1_048_576.0, f.total as f64 / 1_048_576.0))
     }
 
     /// For example «Файл 2 из 3 · 45.2 из 117.0 МБ · 3.2 МБ/с».
@@ -883,7 +925,7 @@ pub fn download_setup_with_proxy(
     progress: &Progress,
     proxies: &[String],
 ) -> Result<PathBuf, String> {
-    if progress.cancelled() {
+    if progress.is_cancelled() {
         return Err(t("Загрузка отменена").into());
     }
     let prefix = "https://github.com/MeowKusTrue/Snapling/releases/download/";
@@ -908,17 +950,21 @@ pub fn download_setup_with_proxy(
         SETUP
     };
     let dest = dir.join(name);
-    if progress.cancelled() {
+    if progress.is_cancelled() {
         return Err(t("Загрузка отменена").into());
     }
-    if dest.is_file() && std::fs::remove_file(&dest).is_err() && file_sha256(&dest)? != want {
+    // Downloaded before a restart: nothing to fetch again.
+    if dest.is_file() && file_sha256(&dest).is_ok_and(|sum| sum == want) {
+        return Ok(dest);
+    }
+    if dest.is_file() && std::fs::remove_file(&dest).is_err() {
         return Err(t("Старый файл обновления не удалось заменить").into());
     }
     fetch_file_with(&setup.0, &dest, &want, proxies, progress, true)?;
     Ok(dest)
 }
 
-fn file_sha256(path: &Path) -> Result<String, String> {
+pub fn file_sha256(path: &Path) -> Result<String, String> {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     std::io::copy(&mut std::fs::File::open(path).map_err(err)?, &mut hash).map_err(err)?;
@@ -991,7 +1037,7 @@ fn fetch_file_with(
         .map_err(|e| format!("{file}: {e}"))?;
         progress.begin(resp.body().content_length().unwrap_or(0));
         let mut body = resp.into_body().into_reader();
-        if progress.cancelled() {
+        if progress.is_cancelled() {
             return Err(t("Загрузка отменена").into());
         }
         let mut out = std::fs::File::create(&part).map_err(err)?;
@@ -1013,7 +1059,7 @@ fn fetch_file_with(
         });
         let mut last = std::time::Instant::now();
         loop {
-            if progress.cancelled() {
+            if progress.is_cancelled() {
                 return Err(t("Загрузка отменена").into());
             }
             let chunk = match rx.recv_timeout(std::time::Duration::from_millis(500)) {
@@ -1344,7 +1390,7 @@ mod tests {
             &[],
         );
         assert!(result.is_err());
-        assert!(progress.cancelled());
+        assert!(progress.is_cancelled());
     }
 
     #[test]
@@ -1456,6 +1502,19 @@ mod tests {
         assert_eq!(reply(Online::Yandex, &flat).as_deref(), Some("hi"));
         assert_eq!(reply(Online::Google, &google).as_deref(), Some("hi"));
         assert_eq!(reply(Online::Google, &flat), None);
+    }
+
+    #[test]
+    fn notes_come_in_the_language_of_the_window() {
+        let body = "<!-- important -->\n## Русский\n- **Новое** меню\n- Меньше `ошибок`\n## English\n* New menu\n\n**Full Changelog**: https://x";
+        assert_eq!(release_notes(body, true), ["Новое меню", "Меньше ошибок"]);
+        assert_eq!(release_notes(body, false), ["New menu"]);
+        assert_eq!(
+            release_notes("## What's Changed\n* a\n* b", true),
+            ["a", "b"]
+        );
+        assert!(release_notes("**Full Changelog**: https://x", true).is_empty());
+        assert!(is_important(body) && !is_important(""));
     }
 
     #[test]

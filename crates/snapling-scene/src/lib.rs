@@ -13,6 +13,7 @@ mod paint;
 mod pill;
 pub mod session;
 mod toast;
+mod update;
 
 #[cfg(test)]
 mod bench;
@@ -33,6 +34,7 @@ pub use menu::*;
 use paint::*;
 pub use pill::*;
 pub use toast::*;
+pub use update::*;
 
 use snapling_core::annotate::{self, FontRef, Head, Pt, StepStyle};
 use snapling_core::color::ColorFormat;

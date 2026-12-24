@@ -55,14 +55,19 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\snapling.exe"; Description: "{cm:Launch}"; Flags: nowait postinstall skipifsilent
-; An update runs silently and brings the app back.
-Filename: "{app}\snapling.exe"; Flags: nowait; Check: WizardSilent
+; An update runs silently and brings the app back, unless the user was quitting (/NOLAUNCH=1).
+Filename: "{app}\snapling.exe"; Flags: nowait; Check: WizardSilent and Launches
 
 [UninstallRun]
 ; Autostart turned on in the app lives in this task.
 Filename: "schtasks"; Parameters: "/Delete /TN Snapling /F"; Flags: runhidden; RunOnceId: "autostart"
 
 [Code]
+function Launches: Boolean;
+begin
+  Result := ExpandConstant('{param:NOLAUNCH|0}') <> '1';
+end;
+
 procedure CurUninstallStepChanged(Step: TUninstallStep);
 begin
   if (Step = usPostUninstall) and not UninstallSilent and

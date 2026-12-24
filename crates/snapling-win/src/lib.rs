@@ -78,6 +78,7 @@ pub mod studio_render;
 pub mod targets;
 pub mod toast;
 pub mod uia;
+pub mod update_ui;
 pub mod webcam;
 
 /// Top-down BGRA, alpha forced to 255. `x`/`y`: screen position of the top-left pixel.
@@ -135,6 +136,51 @@ pub fn single_instance() -> bool {
     handle.is_ok() && unsafe { GetLastError() } != ERROR_ALREADY_EXISTS
 }
 
+/// Unsaved work or a running export of one window: an update must not close it. The mark goes
+/// away with the process, however it ends.
+pub struct Busy(windows::Win32::Foundation::HANDLE);
+
+const BUSY: PCWSTR = w!("Local\\Snapling.Busy");
+
+impl Busy {
+    pub fn mark() -> Option<Self> {
+        use windows::Win32::System::Threading::CreateEventW;
+        unsafe { CreateEventW(None, true, false, BUSY) }
+            .ok()
+            .map(Self)
+    }
+
+    /// Any window of Snapling holds the mark.
+    pub fn any() -> bool {
+        use windows::Win32::System::Threading::{OpenEventW, SYNCHRONIZATION_SYNCHRONIZE};
+        unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, BUSY) }
+            .map(|h| drop(Self(h)))
+            .is_ok()
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
+/// How long the keyboard and the mouse have been still.
+pub fn idle_for() -> std::time::Duration {
+    use windows::Win32::System::SystemInformation::GetTickCount;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut last = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    let ms = if unsafe { GetLastInputInfo(&mut last) }.as_bool() {
+        unsafe { GetTickCount() }.wrapping_sub(last.dwTime)
+    } else {
+        0
+    };
+    std::time::Duration::from_millis(ms.into())
+}
+
 /// The window belongs to a `snapling.exe`, not to a folder or an editor named the same.
 fn from_snapling(hwnd: HWND) -> bool {
     use windows::Win32::Foundation::CloseHandle;
@@ -167,41 +213,63 @@ fn from_snapling(hwnd: HWND) -> bool {
             .ends_with("snapling.exe")
 }
 
+/// First visible window that `ours` takes; popups of the tray (notifications, the menu) are not
+/// windows of the app.
+fn find_window(mut ours: impl FnMut(HWND) -> bool) -> Option<HWND> {
+    use windows::Win32::Foundation::{LPARAM, TRUE};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GWL_EXSTYLE, GetWindowLongPtrW, IsWindowVisible, WS_EX_TOOLWINDOW,
+    };
+    use windows::core::BOOL;
+    type Search<'a> = (&'a mut dyn FnMut(HWND) -> bool, Option<HWND>);
+    extern "system" fn check(hwnd: HWND, state: LPARAM) -> BOOL {
+        let (ours, found) = unsafe { &mut *(state.0 as *mut Search<'_>) };
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool()
+            || style & WS_EX_TOOLWINDOW.0 != 0
+            || !ours(hwnd)
+        {
+            return TRUE;
+        }
+        *found = Some(hwnd);
+        BOOL(0)
+    }
+    let mut state: Search<'_> = (&mut ours, None);
+    let _ = unsafe { EnumWindows(Some(check), LPARAM((&raw mut state) as isize)) };
+    state.1
+}
+
+/// Any window of Snapling is open: the gallery, the editor, the studio.
+pub fn window_open() -> bool {
+    find_window(from_snapling).is_some()
+}
+
 /// Brings an open Snapling window to the front, or the window of process `pid`; `false` when
 /// none is on screen.
 pub fn focus_app_window(pid: Option<u32>) -> bool {
-    use windows::Win32::Foundation::{LPARAM, TRUE};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-        SW_RESTORE, SetForegroundWindow, ShowWindow,
+        GetWindowTextW, GetWindowThreadProcessId, IsIconic, SW_RESTORE, SetForegroundWindow,
+        ShowWindow,
     };
-    use windows::core::BOOL;
-    extern "system" fn check(hwnd: HWND, state: LPARAM) -> BOOL {
-        let (want, found) = unsafe { &mut *(state.0 as *mut (Option<u32>, bool)) };
-        let ours = if let Some(want) = want {
+    let found = find_window(|hwnd| {
+        if let Some(want) = pid {
             let mut pid = 0;
             unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-            pid == *want
-        } else {
-            let mut title = [0u16; 16];
-            let len = unsafe { GetWindowTextW(hwnd, &mut title) } as usize;
-            String::from_utf16_lossy(&title[..len]) == "Snapling" && from_snapling(hwnd)
-        };
-        if !ours || !unsafe { IsWindowVisible(hwnd) }.as_bool() {
-            return TRUE;
+            return pid == want;
         }
+        let mut title = [0u16; 16];
+        let len = unsafe { GetWindowTextW(hwnd, &mut title) } as usize;
+        String::from_utf16_lossy(&title[..len]) == "Snapling" && from_snapling(hwnd)
+    });
+    if let Some(hwnd) = found {
         unsafe {
             if IsIconic(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
             let _ = SetForegroundWindow(hwnd);
         }
-        *found = true;
-        BOOL(0)
     }
-    let mut state = (pid, false);
-    let _ = unsafe { EnumWindows(Some(check), LPARAM((&raw mut state) as isize)) };
-    state.1
+    found.is_some()
 }
 
 pub const WM_SHOW: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 22;
@@ -1535,6 +1603,20 @@ mod live {
 pub fn fullscreen_game() -> bool {
     use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
     unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN)
+}
+
+/// Windows itself holds notifications back: a fullscreen window, a game, a presentation.
+pub fn do_not_disturb() -> bool {
+    use windows::Win32::UI::Shell::{
+        QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+        SHQueryUserNotificationState,
+    };
+    let quiet = [
+        QUNS_BUSY,
+        QUNS_PRESENTATION_MODE,
+        QUNS_RUNNING_D3D_FULL_SCREEN,
+    ];
+    unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| quiet.contains(&s))
 }
 
 /// A game in front: exclusive fullscreen, or a window over its whole monitor (borderless).

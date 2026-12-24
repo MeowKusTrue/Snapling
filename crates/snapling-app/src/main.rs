@@ -24,6 +24,8 @@ mod studio_ui;
 mod studio_words;
 mod translate_ui;
 mod ui;
+#[cfg(windows)]
+mod update_win;
 
 #[global_allocator]
 static ALLOC: crash::Logged = crash::Logged;
@@ -153,7 +155,7 @@ fn validate_args(args: &[std::ffi::OsString]) -> Result<(), String> {
         flag,
         "--edit" | "--translate" | "--pin" | "--text" | "--qr-result"
     ) || (cfg!(windows) && flag == "--cut");
-    let window = matches!(flag, "--settings" | "--welcome" | "--gallery") || flag == "--update";
+    let window = matches!(flag, "--settings" | "--welcome" | "--gallery");
     let window = window || flag == "--print-paths";
     #[cfg(not(windows))]
     let action = app_unix::ACTIONS.contains(&flag);
@@ -259,9 +261,6 @@ fn main() {
     }
     if args.len() == 2 && args[1] == "--settings" {
         return settings::run(settings_hooks(), settings::Page::Settings);
-    }
-    if args.len() == 2 && args[1] == "--update" {
-        return settings::run(settings_hooks(), settings::Page::Update);
     }
     if args.len() == 2 && args[1] == "--welcome" {
         return settings::run(settings_hooks(), settings::Page::Welcome);

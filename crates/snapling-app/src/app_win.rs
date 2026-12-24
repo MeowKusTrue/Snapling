@@ -9,7 +9,7 @@ use snapling_core::preset::Preset;
 use snapling_core::selection::{Point, Rect};
 use snapling_core::sound::{self, Sound};
 use snapling_core::{annotate, history, storage};
-use snapling_scene::{MenuIcon, MenuRow, ToastAction, ToastKind};
+use snapling_scene::{MenuIcon, MenuRow, MenuThumb, ToastAction, ToastKind};
 use snapling_win::overlay::Outcome;
 use snapling_win::rec_ui::Ask;
 use snapling_win::record::Recording;
@@ -29,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const DEEPL_PROXY: &str = "DeepLProxy";
 
-fn proxies() -> Vec<String> {
+pub(crate) fn proxies() -> Vec<String> {
     snapling_win::secret::get(DEEPL_PROXY)
         .and_then(|s| snapling_translate::proxy_list(&s).ok())
         .unwrap_or_default()
@@ -202,6 +202,7 @@ thread_local! {
 /// Marks of the running recording, in recording time (pauses do not count).
 #[derive(Default)]
 struct RecMarks {
+    file: PathBuf,
     began: Option<Instant>,
     paused_at: Option<Instant>,
     paused: std::time::Duration,
@@ -362,31 +363,140 @@ fn init_log() {
     }));
 }
 
-fn is_recording() -> bool {
+pub(crate) fn is_recording() -> bool {
     RECORDING.with(|r| r.borrow().is_some())
 }
 
-fn menu_rows(cfg: &Config, recording: bool, open: bool) -> Vec<MenuRow> {
-    let act = |i, a: Action| {
-        let keys = cfg.hotkeys.combo(a).trim().replace("PrintScreen", "PrtScn");
-        let title = if recording && a == Action::Record {
-            t("Остановить запись")
-        } else {
-            a.title()
-        };
-        MenuRow::Item(i, title.to_string(), keys)
+/// The newest entry of the history whose picture file is still there.
+fn last_shot() -> Option<history::Entry> {
+    history::load(&history_file()).into_iter().rev().find(|e| {
+        let p = Path::new(&e.path);
+        let picture = p.extension().is_some_and(|x| {
+            ["png", "jpg", "jpeg", "webp"]
+                .iter()
+                .any(|k| x.eq_ignore_ascii_case(k))
+        });
+        picture && p.is_file()
+    })
+}
+
+fn age(time: &str) -> String {
+    let now = history::time_string(snapling_win::local_stamp());
+    let minute = |s: &str| {
+        let part = |r| s.get(r).and_then(|v: &str| v.parse::<i64>().ok());
+        part(11..13).unwrap_or(0) * 60 + part(14..16).unwrap_or(0)
     };
-    let item = |i, s: &str| MenuRow::Item(i, s.to_string(), String::new());
+    let m = history::days_ago(time, &now).unwrap_or(0) * 1440 + minute(&now) - minute(time);
+    match m {
+        ..1 => t("только что").to_string(),
+        1..60 => tf("{n} мин назад", &[("n", &m)]),
+        60..1440 => tf("{n} ч назад", &[("n", &(m / 60))]),
+        _ => tf("{n} дн назад", &[("n", &(m / 1440))]),
+    }
+}
+
+/// Path, mtime and picture of the last shot in the menu.
+type LastThumb = Option<(
+    PathBuf,
+    Option<SystemTime>,
+    Option<std::sync::Arc<MenuThumb>>,
+)>;
+static LAST_THUMB: Mutex<LastThumb> = Mutex::new(None);
+
+/// The cached picture; a new one is made on a thread and shows with the next refresh.
+fn menu_thumb(path: &Path) -> Option<std::sync::Arc<MenuThumb>> {
+    let at = modified(path);
+    let mut cache = LAST_THUMB.lock().ok()?;
+    if let Some((p, m, thumb)) = cache.as_ref()
+        && p == path
+        && *m == at
+    {
+        return thumb.clone();
+    }
+    *cache = Some((path.to_path_buf(), at, None));
+    let path = path.to_path_buf();
+    std::thread::spawn(move || {
+        let thumb = small_shot(&path).map(std::sync::Arc::new);
+        if let Ok(mut cache) = LAST_THUMB.lock()
+            && let Some(c) = cache.as_mut()
+            && c.0 == path
+        {
+            c.2 = thumb;
+        }
+    });
+    None
+}
+
+/// The middle of the picture at 128x80.
+fn small_shot(path: &Path) -> Option<MenuThumb> {
+    let (rgba, w, h) = storage::thumbnail(path, 320).ok()?;
+    let (cw, ch) = (w.min(h * 8 / 5).max(1), h.min(w * 5 / 8).max(1));
+    let (left, top) = ((w - cw) / 2, (h - ch) / 2);
+    let mut cut = Vec::with_capacity((cw * ch * 4) as usize);
+    for y in top..top + ch {
+        let from = ((y * w + left) * 4) as usize;
+        cut.extend_from_slice(&rgba[from..from + (cw * 4) as usize]);
+    }
+    let mut bgra = snapling_core::ocr::resize(&cut, cw, ch, 128, 80);
+    for p in bgra.as_chunks_mut::<4>().0 {
+        p.swap(0, 2);
+        let a = u16::from(p[3]);
+        for c in &mut p[..3] {
+            *c = (u16::from(*c) * a / 255) as u8;
+        }
+    }
+    Some(MenuThumb {
+        bgra,
+        width: 128,
+        height: 80,
+    })
+}
+
+/// A click on the last shot of the menu.
+fn last_shot_action(what: MenuIcon) {
+    let Some(e) = last_shot() else {
+        return play(Sound::Error);
+    };
+    let path = Path::new(&e.path);
+    let hooks = history_hooks();
+    let done = match what {
+        MenuIcon::LastCopy => (hooks.copy_image)(path).map(|()| play(Sound::Copy)),
+        MenuIcon::LastEdit => (hooks.edit)(path, &e.app),
+        MenuIcon::LastPin => (hooks.pin)(path),
+        _ => load_image(path).map(translate),
+    };
+    if let Err(err) = done {
+        error!("last shot: {err}");
+        play(Sound::Error);
+        snapling_win::warn(&err);
+    }
+}
+
+/// «5 минут», «45 с» or «1 мин 30 с».
+fn replay_length(secs: u32) -> String {
+    let (m, s) = (secs / 60, secs % 60);
+    if m == 0 {
+        return tf("{n} с", &[("n", &s)]);
+    }
+    if s != 0 {
+        return tf("{m} мин {s} с", &[("m", &m), ("s", &s)]);
+    }
+    match (m % 10, m % 100) {
+        (1, n) if n != 11 => tf("{n} минута", &[("n", &m)]),
+        (2..=4, n) if !(12..=14).contains(&n) => tf("{n} минуты", &[("n", &m)]),
+        _ => tf("{n} минут", &[("n", &m)]),
+    }
+}
+
+fn menu_rows(cfg: &Config, recording: bool, open: bool) -> Vec<MenuRow> {
+    let keys = |a: Action| cfg.hotkeys.combo(a).trim().replace("PrintScreen", "PrtScn");
+    let item = |i, title: &str, k: String| MenuRow::Item(i, title.to_string(), k);
     let r = cfg.record;
     let opt = |c, s: &str, on| MenuRow::Opt(c, s.to_string(), on);
     let quality = [t("Низкое"), t("Среднее"), t("Высокое")][usize::from(r.quality.min(2))];
     if open {
         let mut rows = vec![
-            MenuRow::Item(
-                MenuIcon::RecordOpts,
-                t("Параметры записи").to_string(),
-                "‹".to_string(),
-            ),
+            item(MenuIcon::RecordOpts, t("Параметры записи"), "‹".to_string()),
             MenuRow::Line,
         ];
         rows.extend(
@@ -411,20 +521,8 @@ fn menu_rows(cfg: &Config, recording: bool, open: bool) -> Vec<MenuRow> {
         return rows;
     }
     let replay = replay_running();
-    let (paused, status) = MARKS_REC.with_borrow(|m| {
-        let secs = m.began.map_or(0, |b| {
-            let end = m.paused_at.unwrap_or_else(Instant::now);
-            end.saturating_duration_since(b)
-                .saturating_sub(m.paused)
-                .as_secs()
-        });
-        (
-            m.paused_at.is_some(),
-            format!("{} {}:{:02}", t("Идёт запись"), secs / 60, secs % 60),
-        )
-    });
     let status = if recording {
-        status.as_str()
+        t("Идёт запись")
     } else if replay && GAME_ON.get() {
         t("Игровой режим")
     } else if replay {
@@ -432,69 +530,124 @@ fn menu_rows(cfg: &Config, recording: bool, open: bool) -> Vec<MenuRow> {
     } else {
         ""
     };
-    let tile = |i, title: &str, a: Action| {
-        let keys = cfg.hotkeys.combo(a).trim().replace("PrintScreen", "PrtScn");
-        MenuRow::Tile(i, title.to_string(), keys)
-    };
-    let rec = |i, title: &str, a: Action| {
-        let keys = cfg.hotkeys.combo(a).trim().replace("PrintScreen", "PrtScn");
-        MenuRow::Item(i, title.to_string(), keys)
-    };
-    let mut rows = vec![
-        MenuRow::Head(status.to_string()),
-        tile(MenuIcon::Region, t("Область"), Action::CaptureRegion),
-        tile(MenuIcon::Window, t("Окно"), Action::CaptureWindow),
-        tile(MenuIcon::Screen, t("Экран"), Action::CaptureScreen),
-        MenuRow::Line,
-    ];
+    let mut rows = vec![MenuRow::Head(status.to_string(), recording)];
     if recording {
-        rows.push(item(
-            MenuIcon::Opt(14),
-            if paused {
+        rows.push(MARKS_REC.with_borrow(|m| {
+            let secs = m.began.map_or(0, |b| {
+                let end = m.paused_at.unwrap_or_else(Instant::now);
+                end.saturating_duration_since(b)
+                    .saturating_sub(m.paused)
+                    .as_secs()
+            });
+            let time = match secs / 3600 {
+                0 => format!("{:02}:{:02}", secs / 60, secs % 60),
+                h => format!("{h}:{:02}:{:02}", secs / 60 % 60, secs % 60),
+            };
+            let bytes = std::fs::metadata(&m.file).map_or(0, |f| f.len());
+            let size = if bytes == 0 {
+                String::new()
+            } else {
+                let mb = bytes as f64 / 1e6;
+                let mb = if mb < 10.0 {
+                    format!("{mb:.1}")
+                } else {
+                    format!("{mb:.0}")
+                };
+                tf("{0} МБ", &[("0", &mb)])
+            };
+            let pause = if m.paused_at.is_some() {
                 t("Продолжить")
             } else {
                 t("Пауза")
-            },
-        ));
-        rows.push(rec(
-            MenuIcon::Record,
-            t("Остановить и сохранить"),
-            Action::Record,
-        ));
-        rows.push(item(MenuIcon::CancelRecord, t("Отменить запись")));
+            };
+            let names = [t("Остановить"), pause, t("Удалить")].map(str::to_string);
+            MenuRow::Card(time, size, names)
+        }));
     } else {
-        rows.push(rec(MenuIcon::Record, t("Запись области"), Action::Record));
-        rows.push(rec(
-            MenuIcon::RecordScreen,
-            t("Запись экрана"),
-            Action::RecordScreen,
-        ));
+        if let Some((text, button)) = crate::update_win::menu_line() {
+            rows.push(MenuRow::Update(text, button));
+        }
+        if let Some(e) = last_shot() {
+            rows.push(MenuRow::Last(
+                t("Последний").to_string(),
+                age(&e.time),
+                menu_thumb(Path::new(&e.path)),
+            ));
+        }
     }
-    rows.push(MenuRow::Item(
-        MenuIcon::RecordOpts,
-        t("Параметры записи").to_string(),
-        "›".to_string(),
-    ));
+    let tile = |i, title: &str, a: Action| (i, title.to_string(), keys(a));
+    rows.push(MenuRow::Tiles(vec![
+        tile(MenuIcon::Region, t("Область"), Action::CaptureRegion),
+        tile(MenuIcon::Window, t("Окно"), Action::CaptureWindow),
+        tile(MenuIcon::Screen, t("Экран"), Action::CaptureScreen),
+    ]));
+    if !recording {
+        let gif = r.format == RecordFormat::Gif;
+        rows.extend([
+            MenuRow::Delay(t("С задержкой").to_string(), cfg.capture.delay),
+            item(
+                MenuIcon::Repeat,
+                t("Та же область"),
+                keys(Action::RepeatRegion),
+            ),
+            item(
+                MenuIcon::Scroll,
+                t("Длинный снимок"),
+                keys(Action::LongShot),
+            ),
+            MenuRow::Line,
+            MenuRow::Format(t("Запись области").to_string(), gif),
+            MenuRow::More(
+                MenuIcon::RecordScreen,
+                t("Запись экрана").to_string(),
+                keys(Action::RecordScreen),
+            ),
+            MenuRow::Chips(
+                [
+                    (t("Звук").to_string(), r.system_audio),
+                    (t("Микр.").to_string(), r.mic),
+                    (t("Камера").to_string(), r.webcam),
+                ],
+                gif,
+            ),
+        ]);
+    }
+    let secs = cfg.replay.seconds;
+    let length = replay_length(secs);
+    rows.push(MenuRow::Line);
     rows.push(MenuRow::Switch(
-        11,
         MenuIcon::Replay,
-        tf("Повтор экрана: {s} с", &[("s", &cfg.replay.seconds)]),
+        tf("Повтор, {t}", &[("t", &length)]),
         replay,
     ));
     if replay {
-        rows.push(act(MenuIcon::Opt(12), Action::SaveReplay));
+        let save = if secs == 60 {
+            t("Сохранить последнюю минуту").to_string()
+        } else {
+            tf("Сохранить последние {t}", &[("t", &length)])
+        };
+        rows.push(MenuRow::Button(MenuIcon::SaveReplay, save));
     }
+    let foot = |i, title: &str| (i, title.to_string());
     rows.extend([
-        act(MenuIcon::Scroll, Action::LongShot),
-        act(MenuIcon::Repeat, Action::RepeatRegion),
-        act(MenuIcon::Delay, Action::DelayedRegion),
         MenuRow::Line,
-        act(MenuIcon::Text, Action::RecognizeText),
-        act(MenuIcon::Translate, Action::TranslateText),
-        MenuRow::Foot(MenuIcon::History),
-        MenuRow::Foot(MenuIcon::Folder),
-        MenuRow::Foot(MenuIcon::Settings),
-        MenuRow::Foot(MenuIcon::Quit),
+        item(
+            MenuIcon::Text,
+            t("Скопировать текст"),
+            keys(Action::RecognizeText),
+        ),
+        item(
+            MenuIcon::Translate,
+            t("Перевести"),
+            keys(Action::TranslateText),
+        ),
+        MenuRow::Line,
+        MenuRow::Foot(vec![
+            foot(MenuIcon::History, t("Галерея")),
+            foot(MenuIcon::Folder, t("Папка")),
+            foot(MenuIcon::Settings, t("Настройки")),
+            foot(MenuIcon::Quit, t("Выход")),
+        ]),
     ]);
     rows
 }
@@ -504,6 +657,12 @@ fn set_record_option(cfg: &mut Config, code: u8) {
     let path = crate::ui::config_path();
     let r = cfg.record;
     let res = match code {
+        // A GIF has at most 30 fps here.
+        0 if r.fps > 30 => Config::update_many(
+            &path,
+            "record",
+            &[("format", "gif".into()), ("fps", 30i64.into())],
+        ),
         0 => Config::update(&path, "record", "format", "gif"),
         1 => Config::update(&path, "record", "format", "mp4"),
         2 => Config::update(&path, "record", "fps", 15i64),
@@ -518,6 +677,7 @@ fn set_record_option(cfg: &mut Config, code: u8) {
         8 => Config::update(&path, "record", "system_audio", !r.system_audio),
         9 => Config::update(&path, "record", "mic", !r.mic),
         13 => Config::update(&path, "audio", "mic_mono", !cfg.audio.mic_mono),
+        14 => Config::update(&path, "record", "webcam", !r.webcam),
         20..=23 => Config::update_many(
             &path,
             "record",
@@ -555,17 +715,23 @@ fn tray_white(mode: TrayIcon) -> bool {
     }
 }
 
-fn tray_icon(white: bool, dot: bool) -> Icon {
+/// `update`: a version waits, an orange dot; the red one of the replay goes first.
+fn tray_icon(white: bool, dot: bool, update: bool) -> Icon {
     const N: u32 = 32;
     let frame = if white { [0xFF; 3] } else { [0x1A; 3] };
     let mut rgba = crate::icon::frame_spark(N, frame, [0xFF, 0x8A, 0x1F]);
-    if dot {
+    if dot || update {
+        let c = if dot {
+            [0xE5, 0x39, 0x35, 0xFF]
+        } else {
+            [0xFF, 0x8A, 0x1F, 0xFF]
+        };
         for y in 0..N {
             for x in 0..N {
                 let (dx, dy) = (x as i32 - 24, y as i32 - 24);
                 if dx * dx + dy * dy <= 49 {
                     let at = ((y * N + x) * 4) as usize;
-                    rgba[at..at + 4].copy_from_slice(&[0xE5, 0x39, 0x35, 0xFF]);
+                    rgba[at..at + 4].copy_from_slice(&c);
                 }
             }
         }
@@ -924,7 +1090,7 @@ fn edit_dir() -> PathBuf {
     app_dir("LOCALAPPDATA").join("edit")
 }
 
-fn models_dir() -> PathBuf {
+pub(crate) fn models_dir() -> PathBuf {
     app_dir("LOCALAPPDATA").join("models")
 }
 
@@ -1129,7 +1295,7 @@ pub fn editor_hooks() -> crate::editor::Hooks {
     }
 }
 
-fn open_path(path: &Path) {
+pub(crate) fn open_path(path: &Path) {
     let _ = std::process::Command::new("explorer").arg(path).spawn();
 }
 
@@ -1160,7 +1326,20 @@ pub fn settings_hooks() -> crate::settings::Hooks {
         models: models_dir(),
         can_update: std::env::current_exe().is_ok_and(|e| crate::portable_dir(&e).is_none()),
         gallery: history_hooks,
-        run_update,
+        run_update: |setup| {
+            if snapling_win::Busy::any() {
+                return Err(t(
+                    "Есть несохранённая работа или идёт запись. Закончите её и повторите",
+                )
+                .into());
+            }
+            run_update(setup, true).inspect_err(|_| {
+                // The tray was closed for the installer.
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(exe).spawn();
+                }
+            })
+        },
         get_proxies: proxies,
         set_proxies,
         get_key: |s| snapling_win::secret::get(s.name()),
@@ -1482,6 +1661,7 @@ fn start_area(area: Rect, app: String) {
         return play(Sound::Error);
     }
     snapling_win::toast::close();
+    snapling_win::update_ui::close();
     let wait = RECORD.get().countdown;
     if wait == 0 {
         return begin_recording(area, app);
@@ -1526,7 +1706,7 @@ fn save_prefs(p: snapling_win::overlay::Prefs) {
     let _ = cfg.draw.store(&path, p.style);
 }
 
-fn replay_running() -> bool {
+pub(crate) fn replay_running() -> bool {
     REPLAY.with(|r| r.borrow().is_some())
 }
 
@@ -1856,6 +2036,7 @@ fn export_video(src: Option<PathBuf>, gif: bool, share: bool, frame: Option<snap
     }
     let thread = snapling_win::record::this_thread();
     std::thread::spawn(move || {
+        let _busy = snapling_win::Busy::mark();
         let done = if gif {
             snapling_win::export::to_gif(&src, &dst, mb)
         } else {
@@ -2068,7 +2249,7 @@ fn waiting_active() -> bool {
     fresh
 }
 
-fn recording_busy() -> bool {
+pub(crate) fn recording_busy() -> bool {
     LONG_RUNNING.load(std::sync::atomic::Ordering::Relaxed)
         || RECORDING.with(|r| r.borrow().is_some())
         || waiting_fresh()
@@ -2092,9 +2273,10 @@ fn begin_recording(area: Rect, app: String) {
         path.display()
     );
     let thread = snapling_win::record::this_thread();
-    let run = Recording::start(area, rec, path, thread);
+    let run = Recording::start(area, rec, path.clone(), thread);
     RECORDING.with(|r| *r.borrow_mut() = Some((run, app)));
     MARKS_REC.set(RecMarks {
+        file: path,
         began: Some(Instant::now()),
         ..RecMarks::default()
     });
@@ -2482,80 +2664,8 @@ fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// `[ui] check_updates`: asks GitHub once and offers to install a newer version right away.
-/// The tray lives for days: it asks again this often.
-const UPDATE_EVERY: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
-/// A version the user said no to is not offered again until the tray restarts.
-static DECLINED: Mutex<String> = Mutex::new(String::new());
-
-static PENDING_UPDATE: Mutex<Option<snapling_translate::Release>> = Mutex::new(None);
-
-fn find_update() {
-    let proxy = proxies();
-    let release = match snapling_translate::latest_release_with_proxy(&proxy) {
-        Ok(Some(release)) => release,
-        Ok(None) => return,
-        Err(e) => {
-            warn!("update check: {e}");
-            return;
-        }
-    };
-    if !snapling_translate::is_newer(&release.tag, snapling_core::VERSION) {
-        return;
-    }
-    *PENDING_UPDATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(release);
-}
-
-fn offer_update() {
-    if is_recording() || snapling_win::fullscreen_game() {
-        return;
-    }
-    let Some(release) = PENDING_UPDATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-    else {
-        return;
-    };
-    std::thread::spawn(move || ask_update(release));
-}
-
-fn ask_update(release: snapling_translate::Release) {
-    let mut declined = DECLINED.lock().unwrap_or_else(|e| e.into_inner());
-    if *declined == release.tag {
-        return;
-    }
-    declined.clone_from(&release.tag);
-    drop(declined);
-    let installed = std::env::current_exe().is_ok_and(|e| crate::portable_dir(&e).is_none());
-    if release.setup.is_none() || !installed {
-        if snapling_win::ask(&tf(
-            "Есть версия {0}. Открыть страницу выпуска?",
-            &[("0", &release.tag)],
-        )) && release
-            .page
-            .starts_with("https://github.com/MeowKusTrue/Snapling/releases/")
-        {
-            open_path(Path::new(&release.page));
-        }
-        return;
-    }
-    if !snapling_win::ask(&tf(
-        "Есть версия {0}. Скачать и установить сейчас? Откроется окно «О программе» с загрузкой. Все окна Snapling закроются, правки в редакторе без сохранения пропадут, Snapling перезапустится.",
-        &[("0", &release.tag)],
-    )) {
-        return;
-    }
-    let started = std::env::current_exe()
-        .and_then(|exe| std::process::Command::new(exe).arg("--update").spawn());
-    if let Err(e) = started {
-        warn!("update window: {e}");
-        snapling_win::warn(&tf("Не получилось: {e}", &[("e", &e)]));
-    }
-}
-
-/// Starts the installer and leaves.
-fn run_update(setup: &Path) -> Result<(), String> {
+/// Starts the installer and leaves; `relaunch`: the new version starts by itself.
+pub(crate) fn run_update(setup: &Path, relaunch: bool) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const NO_WINDOW: u32 = 0x0800_0000;
     std::fs::File::open(setup).map_err(|e| e.to_string())?;
@@ -2574,22 +2684,20 @@ fn run_update(setup: &Path) -> Result<(), String> {
             "/SUPPRESSMSGBOXES",
             "/MERGETASKS=!autostart,!desktop",
         ])
+        .args((!relaunch).then_some("/NOLAUNCH=1"))
         .spawn()
     {
         Ok(_) => std::process::exit(0),
-        Err(e) => {
-            if let Ok(exe) = std::env::current_exe() {
-                let _ = std::process::Command::new(exe).spawn();
-            }
-            Err(e.to_string())
-        }
+        Err(e) => Err(e.to_string()),
     }
 }
 
 pub fn run() {
     snapling_win::set_dpi_aware();
     init_log();
-    if !snapling_win::single_instance() {
+    // `SNAP_SECOND` lets a debug build run beside the installed one.
+    let second = cfg!(debug_assertions) && std::env::var_os("SNAP_SECOND").is_some();
+    if !second && !snapling_win::single_instance() {
         info!("already running: showing the window");
         if !snapling_win::focus_app_window(None)
             && !snapling_win::signal_running()
@@ -2625,6 +2733,9 @@ pub fn run() {
     if let Err(e) = snapling_win::toast::init() {
         error!("toast init: {e}");
     }
+    if let Err(e) = snapling_win::update_ui::init() {
+        error!("update card init: {e}");
+    }
     if let Err(e) = snapling_win::menu::init() {
         error!("menu init: {e}");
     }
@@ -2640,7 +2751,6 @@ pub fn run() {
         error!("replay badge init: {e}");
     }
     apply_config(&cfg);
-    let _ = std::fs::remove_dir_all(models_dir().join("update"));
     let now = history::time_string(snapling_win::local_stamp());
     match history::prune(&history_file(), &now, cfg.history.keep_days) {
         Ok(old) if old.is_empty() => {}
@@ -2669,10 +2779,10 @@ pub fn run() {
 
     let mut tray_mode = cfg.ui.tray_icon;
     let mut white = tray_white(tray_mode);
-    let mut dotted = replay_running();
+    let mut dotted = (replay_running(), false);
     let tray = match TrayIconBuilder::new()
         .with_tooltip(snapling_core::APP_NAME)
-        .with_icon(tray_icon(white, replay_running()))
+        .with_icon(tray_icon(white, replay_running(), false))
         .build()
     {
         Ok(t) => t,
@@ -2694,14 +2804,7 @@ pub fn run() {
     }
 
     snapling_win::watch_show();
-    std::thread::spawn(|| {
-        loop {
-            if Config::load_or_create(&crate::ui::config_path()).is_ok_and(|c| c.ui.check_updates) {
-                find_update();
-            }
-            std::thread::sleep(UPDATE_EVERY);
-        }
-    });
+    crate::update_win::start();
     let mut menu_open = false;
     let mut ticks = 0u32;
     let mut msg = MSG::default();
@@ -2730,7 +2833,7 @@ pub fn run() {
             // Live reload: a saved config.toml applies without restart.
             WM_TIMER if msg.hwnd.is_invalid() => {
                 ticks += 1;
-                offer_update();
+                crate::update_win::tick(&cfg);
                 if NO_TEXT.swap(false, Ordering::Relaxed) {
                     notify_warn(t("Текст не найден"), "");
                 }
@@ -2739,6 +2842,19 @@ pub fn run() {
                 {
                     snapling_win::rec_ui::began(at);
                     MARKS_REC.with_borrow_mut(|m| m.began = Some(at));
+                }
+                // `SNAP_MENU` opens the tray menu of a debug build, where nothing can click the icon.
+                if cfg!(debug_assertions)
+                    && ticks.is_multiple_of(5)
+                    && !snapling_win::menu::is_open()
+                    && std::env::var_os("SNAP_MENU").is_some()
+                {
+                    let rows = menu_rows(&cfg, is_recording(), menu_open);
+                    snapling_win::menu::show(rows, menu_light(&cfg));
+                }
+                // Recording time and size, the age and picture of the last shot.
+                if ticks.is_multiple_of(2) && snapling_win::menu::is_open() {
+                    snapling_win::menu::refresh(menu_rows(&cfg, is_recording(), menu_open));
                 }
                 if ticks.is_multiple_of(5) {
                     poll_game(&cfg);
@@ -2829,11 +2945,11 @@ pub fn run() {
             });
         }
         let want = tray_white(tray_mode);
-        let dot = replay_running();
-        if want != white || dot != dotted {
+        let (dot, update) = (replay_running(), crate::update_win::menu_line().is_some());
+        if want != white || (dot, update) != dotted {
             white = want;
-            dotted = dot;
-            let _ = tray.set_icon(Some(tray_icon(white, dot)));
+            dotted = (dot, update);
+            let _ = tray.set_icon(Some(tray_icon(white, dot, update)));
             let tip = if dot {
                 let state = if GAME_ON.get() {
                     t("Игровой режим: повтор пишется")
@@ -2841,11 +2957,14 @@ pub fn run() {
                     t("Повтор включён")
                 };
                 format!("{} · {}", snapling_core::APP_NAME, state)
+            } else if update {
+                format!("{} · {}", snapling_core::APP_NAME, t("есть обновление"))
             } else {
                 snapling_core::APP_NAME.to_string()
             };
             let _ = tray.set_tooltip(Some(tip));
         }
+        let mut again = false;
         match snapling_win::menu::picked() {
             Some(MenuIcon::Region) => run_action(Action::CaptureRegion),
             Some(MenuIcon::Window) => run_action(Action::CaptureWindow),
@@ -2857,24 +2976,18 @@ pub fn run() {
             }),
             Some(MenuIcon::RecordOpts) => {
                 menu_open = !menu_open;
-                snapling_win::menu::reshow(
-                    menu_rows(&cfg, is_recording(), menu_open),
-                    menu_light(&cfg),
-                );
+                again = true;
             }
             Some(MenuIcon::Opt(10)) => {
                 crate::settings::open_record_tab();
                 settings_window.open("--settings");
             }
-            Some(MenuIcon::Opt(11)) => {
+            Some(MenuIcon::Replay) => {
                 toggle_replay(&mut cfg);
-                snapling_win::menu::reshow(
-                    menu_rows(&cfg, is_recording(), menu_open),
-                    menu_light(&cfg),
-                );
+                again = true;
             }
-            Some(MenuIcon::Opt(12)) => run_action(Action::SaveReplay),
-            Some(MenuIcon::Opt(14)) => {
+            Some(MenuIcon::SaveReplay) => run_action(Action::SaveReplay),
+            Some(MenuIcon::Pause) => {
                 RECORDING.with(|r| {
                     if let Some((run, _)) = r.borrow().as_ref() {
                         let on = run.toggle_pause();
@@ -2882,18 +2995,22 @@ pub fn run() {
                         snapling_win::rec_ui::set_paused(on);
                     }
                 });
-                snapling_win::menu::reshow(
-                    menu_rows(&cfg, is_recording(), menu_open),
-                    menu_light(&cfg),
-                );
+                again = true;
+            }
+            Some(MenuIcon::Seconds(n)) => {
+                match Config::update(&crate::ui::config_path(), "capture", "delay", i64::from(n)) {
+                    Ok(()) => {
+                        cfg.capture.delay = n;
+                        DELAY.set(n);
+                    }
+                    Err(e) => warn!("config: {e}"),
+                }
+                again = true;
             }
             Some(MenuIcon::RecordScreen) => run_action(Action::RecordScreen),
             Some(MenuIcon::Opt(code)) => {
                 set_record_option(&mut cfg, code);
-                snapling_win::menu::reshow(
-                    menu_rows(&cfg, is_recording(), menu_open),
-                    menu_light(&cfg),
-                );
+                again = true;
             }
             Some(MenuIcon::Screen) => run_action(Action::CaptureScreen),
             Some(MenuIcon::Repeat) => run_action(Action::RepeatRegion),
@@ -2901,12 +3018,24 @@ pub fn run() {
             Some(MenuIcon::Record) => run_action(Action::Record),
             Some(MenuIcon::Scroll) => run_action(Action::LongShot),
             Some(MenuIcon::Text) => run_action(Action::RecognizeText),
-            Some(MenuIcon::History) => history_window.open("--gallery"),
+            Some(MenuIcon::Update) => crate::update_win::open_card(),
+            Some(MenuIcon::LastOpen | MenuIcon::History) => history_window.open("--gallery"),
+            Some(
+                what @ (MenuIcon::LastCopy
+                | MenuIcon::LastEdit
+                | MenuIcon::LastTranslate
+                | MenuIcon::LastPin),
+            ) => last_shot_action(what),
             Some(MenuIcon::Folder) => open_shots_folder(),
             Some(MenuIcon::Settings) => settings_window.open("--settings"),
             Some(MenuIcon::Quit) => unsafe { PostQuitMessage(0) },
-            Some(MenuIcon::Replay) => {}
             None => {}
+        }
+        if again {
+            snapling_win::menu::reshow(
+                menu_rows(&cfg, is_recording(), menu_open),
+                menu_light(&cfg),
+            );
         }
     }
     let running = RECORDING.with(|r| r.borrow_mut().take());
@@ -2918,5 +3047,6 @@ pub fn run() {
     if let Some(run) = REPLAY.with(|r| r.borrow_mut().take()) {
         run.stop();
     }
+    crate::update_win::on_exit();
     info!("exit");
 }

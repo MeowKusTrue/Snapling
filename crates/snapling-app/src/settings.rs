@@ -274,8 +274,6 @@ pub enum Page {
     Settings,
     Gallery,
     Welcome,
-    /// «О программе» and the update download at once.
-    Update,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -537,7 +535,6 @@ struct Settings {
     update_setup: Option<(String, String)>,
     installing: Option<Receiver<Result<(), String>>>,
     installed: Arc<Progress>,
-    install_when_found: bool,
 }
 
 #[cfg(windows)]
@@ -643,7 +640,7 @@ type UpdateReply = Result<Option<snapling_translate::Release>, String>;
 
 impl Settings {
     fn new(path: PathBuf, cfg: Config, hooks: Hooks, page: Page, ctx: egui::Context) -> Self {
-        let mut s = Self {
+        Self {
             ctx,
             gallery: None,
             panel_width: cfg.ui.panel_width as f32,
@@ -667,13 +664,9 @@ impl Settings {
             #[cfg(windows)]
             meter: None,
             hooks,
-            tab: if page == Page::Update {
-                Tab::About
-            } else {
-                first_tab()
-            },
+            tab: first_tab(),
             panel_open: false,
-            panel_opening: matches!(page, Page::Settings | Page::Update),
+            panel_opening: page == Page::Settings,
             welcome: page == Page::Welcome,
             recording: None,
             refused: None,
@@ -685,12 +678,7 @@ impl Settings {
             update_setup: None,
             installing: None,
             installed: Arc::default(),
-            install_when_found: page == Page::Update,
-        };
-        if s.install_when_found {
-            s.check_update();
         }
-        s
     }
 
     fn check_update(&mut self) {
@@ -3184,6 +3172,11 @@ impl Settings {
                     ("ui", "check_updates"),
                 );
             });
+            #[cfg(windows)]
+            if self.hooks.can_update {
+                let on = self.cfg.ui.check_updates;
+                ui.add_enabled_ui(on, |ui| self.update_mode(ui));
+            }
             #[cfg(target_os = "linux")]
             ui.add_enabled_ui(self.cfg.ui.check_updates && self.hooks.can_update, |ui| {
                 Self::flag(ui, &mut self.store,
@@ -3234,6 +3227,34 @@ impl Settings {
         self.settings_file(ui);
     }
 
+    /// What to do with a version that was found.
+    #[cfg(windows)]
+    fn update_mode(&mut self, ui: &mut egui::Ui) {
+        use snapling_core::config::UpdateMode as Mode;
+        let modes = [
+            (Mode::Notify, "notify", t("Только сообщать")),
+            (Mode::Download, "download", t("Скачивать заранее")),
+            (Mode::Auto, "auto", t("Ставить самому")),
+        ];
+        let now = modes.iter().position(|m| m.0 == self.cfg.ui.update_mode);
+        let names = modes.map(|m| m.2);
+        ui.set_max_width(420.0);
+        if let Some(i) = segmented(ui, &names, now.unwrap_or(1), 32.0) {
+            self.cfg.ui.update_mode = modes[i].0;
+            self.store.set("ui", "update_mode", modes[i].1);
+        }
+        let hint = match self.cfg.ui.update_mode {
+            Mode::Notify => t("Всплывашка с новостями в углу, скачивание по кнопке."),
+            Mode::Download => {
+                t("Файл качается в фоне, всплывашка в углу сразу предлагает перезапуск.")
+            }
+            Mode::Auto => t("Когда компьютер простаивает 10 минут и окна Snapling закрыты."),
+        };
+        let muted = ui::pal(ui.ctx()).muted;
+        ui::wrapped(ui, RichText::new(hint).size(ui::TEXT_XS).color(muted));
+        ui.add_space(8.0);
+    }
+
     fn poll_jobs(&mut self) {
         if let Some(reply) = self.update.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.update = None;
@@ -3254,11 +3275,6 @@ impl Settings {
                 Ok(None) => t("Выпусков пока нет").into(),
                 Err(e) => e,
             };
-            if std::mem::take(&mut self.install_when_found)
-                && let Some(setup) = self.update_setup.clone()
-            {
-                self.install_update(setup);
-            }
         }
         if let Some(done) = self.installing.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.installing = None;

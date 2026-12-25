@@ -1695,7 +1695,7 @@ pub struct Raw {
 
 pub fn read_raw(path: &std::path::Path) -> Result<Raw, String> {
     let bad = || tf("{0}: повреждённый файл снимка", &[("0", &path.display())]);
-    let mut d = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut d = crate::mem::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if d.len() < 18 || &d[..8] != b"SNAPRAW1" {
         return Err(bad());
     }

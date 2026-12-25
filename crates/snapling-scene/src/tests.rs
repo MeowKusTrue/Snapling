@@ -499,6 +499,9 @@ fn toast_buttons_fit_the_toast() {
             ),
             (ToastKind::Error { retry: true }, 3),
             (ToastKind::Error { retry: false }, 2),
+            (ToastKind::Memory(MemoryCard::Failed), 3),
+            (ToastKind::Memory(MemoryCard::Low), 2),
+            (ToastKind::Memory(MemoryCard::ShortReplay), 3),
         ] {
             let buttons = toast_buttons(s, kind);
             assert_eq!(buttons.len(), n, "{kind:?}");

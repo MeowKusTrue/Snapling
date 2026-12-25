@@ -61,6 +61,7 @@ mod hdr;
 pub mod hide;
 mod input_fx;
 pub mod live_area;
+pub mod mem;
 pub mod menu;
 mod monitors;
 pub use monitors::{Monitor, foreground_monitor, monitor_area, monitor_list};
@@ -1213,6 +1214,8 @@ pub fn capture_virtual_screen(cursor: bool) -> Result<Image, String> {
     if w <= 0 || h <= 0 {
         return Err(t("пустой виртуальный экран").into());
     }
+    // The bitmap, its copy here and what is drawn over it.
+    snapling_core::mem::need(w as u64 * h as u64 * 16)?;
     let bgra = grab(x, y, w, h, cursor)?;
     Ok(Image {
         x,

@@ -1218,6 +1218,9 @@ fn env() -> Result<&'static ort::environment::Environment, String> {
 }
 
 pub(crate) fn session(file: &Path) -> Result<Session, String> {
+    // The weights, and as much again for what the runtime makes of them.
+    let size = std::fs::metadata(file).map_or(0, |m| m.len());
+    snapling_core::mem::need(size * 2 + (32 << 20))?;
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get().min(4));
     Session::builder(env()?)
         .map_err(err)?

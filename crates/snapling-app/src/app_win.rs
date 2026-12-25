@@ -3,13 +3,14 @@ use snapling_core::config::{
     Action, AppAudio, Config, Engine, Format, Record as RecordCfg, RecordFormat, ReplayCfg, Save,
     Scale, SoundCfg, Theme, TrayIcon, UploadHost,
 };
+use snapling_core::fmp4::{Fit, replay_fit};
 use snapling_core::hotkey::{self, Hotkey};
 use snapling_core::i18n::{t, tf};
 use snapling_core::preset::Preset;
 use snapling_core::selection::{Point, Rect};
 use snapling_core::sound::{self, Sound};
-use snapling_core::{annotate, history, storage};
-use snapling_scene::{MenuIcon, MenuRow, MenuThumb, ToastAction, ToastKind};
+use snapling_core::{annotate, history, mem, storage};
+use snapling_scene::{MemoryCard, MenuIcon, MenuRow, MenuThumb, ToastAction, ToastKind};
 use snapling_win::overlay::Outcome;
 use snapling_win::rec_ui::Ask;
 use snapling_win::record::Recording;
@@ -107,7 +108,9 @@ fn is_mp4(p: &Path) -> bool {
     p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
 }
 
-static EXPORTS: Mutex<Vec<Result<Exported, (String, PathBuf)>>> = Mutex::new(Vec::new());
+/// Why an export failed, its source, and whether it was a GIF and for sharing.
+type ExportFailed = (String, PathBuf, bool, bool);
+static EXPORTS: Mutex<Vec<Result<Exported, ExportFailed>>> = Mutex::new(Vec::new());
 static EXPORT_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Link of the last upload, from its thread.
 static UPLOADED: Mutex<Option<Result<String, String>>> = Mutex::new(None);
@@ -175,6 +178,14 @@ thread_local! {
     static REPLAY_RESULTS: Results = Results::default();
     /// What the replay was started with; a change restarts it.
     static REPLAY_KEY: RefCell<Option<ReplayKey>> = const { RefCell::new(None) };
+    /// End of the replay before: the next one waits for its memory.
+    static STOPPING: Cell<Option<std::thread::JoinHandle<()>>> = const { Cell::new(None) };
+    /// What the running replay got from the system.
+    static REPLAY_FIT: Cell<Option<Fit>> = const { Cell::new(None) };
+    /// What «Try again» of a failed shot repeats.
+    static LAST_ACTION: Cell<Option<Action>> = const { Cell::new(None) };
+    /// A card asked for the settings window.
+    static ASK_SETTINGS: Cell<bool> = const { Cell::new(false) };
     /// The replay runs because a game is in front, not because `[replay] enabled`.
     static GAME_ON: Cell<bool> = const { Cell::new(false) };
     /// When the game left the front; the replay stops 10 s later.
@@ -1448,6 +1459,20 @@ pub fn history_hooks() -> crate::history_ui::Hooks {
 fn capture_failed(e: String) {
     error!("capture: {e}");
     play(Sound::Error);
+    if let Some(why) = mem::details(&e) {
+        // Taken now: the card stays while other actions come and go.
+        let again = LAST_ACTION.get();
+        return notify_memory(
+            MemoryCard::Failed,
+            t("Скриншот не сделан: не хватает памяти"),
+            why,
+            move || {
+                if let Some(a) = again {
+                    run_action(a);
+                }
+            },
+        );
+    }
     notify_error(t("Не удалось сделать снимок"), &e, false);
 }
 
@@ -1780,6 +1805,68 @@ fn notify_warn(title: &str, key: &str) {
     snapling_win::toast::warn(title.to_string(), key.to_string());
 }
 
+/// Not enough memory for something. In a game there is no card, as with any failure.
+fn notify_memory(card: MemoryCard, title: &str, sub: &str, again: impl Fn() + 'static) {
+    if snapling_win::fullscreen_game() || is_recording() {
+        snapling_win::toast::close();
+        return;
+    }
+    snapling_win::toast::show(
+        None,
+        ToastKind::Memory(card),
+        title.to_string(),
+        sub.to_string(),
+        Box::new(move |action, _| match action {
+            ToastAction::Retry => again(),
+            ToastAction::Tasks => {
+                // Through the shell: the Task Manager asks for more rights than a child gets.
+                let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+                open_path(&Path::new(&root).join("System32").join("Taskmgr.exe"));
+            }
+            ToastAction::Settings => ASK_SETTINGS.set(true),
+            _ => {}
+        }),
+    );
+}
+
+/// The replay runs, but shorter than asked.
+fn short_replay(fit: Fit) {
+    let asked = REPLAY_KEY.with_borrow(|k| k.as_ref().map_or(0, |k| k.8.seconds));
+    let title = tf(
+        "Повтор короче: {a} из {b}",
+        &[("a", &length(fit.seconds)), ("b", &length(asked))],
+    );
+    let sub = format!(
+        "{} {}",
+        t("На всю длину не хватило памяти."),
+        snapling_win::mem::blame()
+    );
+    notify_memory(MemoryCard::ShortReplay, &title, sub.trim(), replay_again);
+}
+
+fn replay_again() {
+    if let Ok(cfg) = Config::load_or_create(&crate::ui::config_path()) {
+        // A restart drops what is recorded: only for a longer replay.
+        if let Some(fit) = REPLAY_FIT.get().filter(|_| replay_running()) {
+            let free = snapling_win::mem::free().saturating_add(fit.bytes);
+            if replay_fit(fit.rate, &cfg.replay, free).is_none_or(|f| f.seconds <= fit.seconds) {
+                return short_replay(fit);
+            }
+        }
+        REPLAY_KEY.set(None);
+        apply_replay(&cfg);
+    }
+}
+
+/// `2 мин`, `45 с`.
+pub(crate) fn length(secs: u32) -> String {
+    if secs >= 60 && secs.is_multiple_of(60) {
+        tf("{n} мин", &[("n", &(secs / 60))])
+    } else {
+        tf("{n} с", &[("n", &secs)])
+    }
+}
+
 /// A real failure in plain words; `raw` stays in the log. `retry`: starts the replay again.
 fn notify_error(title: &str, raw: &str, retry: bool) {
     if snapling_win::fullscreen_game() || is_recording() {
@@ -1801,12 +1888,7 @@ fn notify_error(title: &str, raw: &str, retry: bool) {
         title.to_string(),
         sub.to_string(),
         Box::new(|action, _| match action {
-            ToastAction::Retry => {
-                if let Ok(cfg) = Config::load_or_create(&crate::ui::config_path()) {
-                    REPLAY_KEY.set(None);
-                    apply_replay(&cfg);
-                }
-            }
+            ToastAction::Retry => replay_again(),
             ToastAction::Log => open_path(&app_dir("LOCALAPPDATA").join("snapling.log")),
             _ => {}
         }),
@@ -1917,8 +1999,10 @@ fn restart_replay(cfg: &Config) {
     let was_on = replay_running();
     snapling_win::replay_ui::hide();
     if let Some(old) = REPLAY.with(|x| x.borrow_mut().take()) {
-        std::thread::spawn(move || old.stop());
+        STOPPING.set(Some(std::thread::spawn(move || old.stop())));
     }
+    snapling_win::replay_ui::set_fit(None, 0);
+    REPLAY_FIT.set(None);
     if key.is_none() {
         if was_on {
             play(Sound::ReplayOff);
@@ -1929,7 +2013,13 @@ fn restart_replay(cfg: &Config) {
         play(Sound::ReplayOn);
     }
     let results = REPLAY_RESULTS.with(|r| r.clone());
-    let run = Replay::start(r, cfg.replay, snapling_win::record::this_thread(), results);
+    let run = Replay::start(
+        r,
+        cfg.replay,
+        snapling_win::record::this_thread(),
+        results,
+        STOPPING.take(),
+    );
     REPLAY.with(|x| *x.borrow_mut() = Some(run));
     info!(
         "replay on: {} s, {} fps",
@@ -2088,7 +2178,7 @@ fn export_video(src: Option<PathBuf>, gif: bool, share: bool, frame: Option<snap
                     private: 0,
                 }
             })
-            .map_err(|e| (e, src.clone())),
+            .map_err(|e| (e, src.clone(), gif, share)),
         );
         EXPORT_BUSY.store(false, std::sync::atomic::Ordering::Relaxed);
         snapling_win::record::wake(thread);
@@ -2192,16 +2282,25 @@ fn poll_exports() {
                 };
                 notify_video(&title, x.path, false, None, x.frame);
             }
-            Err((e, _)) if e == snapling_win::export::TOO_LONG => {
+            Err((e, ..)) if e == snapling_win::export::TOO_LONG => {
                 play(Sound::Error);
                 let mb = RECORD.get().share_mb;
                 let title = tf("Слишком длинное видео для {n} МБ", &[("n", &mb)]);
                 notify_warn(&title, "");
             }
-            Err((e, _)) if e == snapling_win::export::CANCELLED => info!("export cancelled"),
-            Err((e, _)) => {
+            Err((e, ..)) if e == snapling_win::export::CANCELLED => info!("export cancelled"),
+            Err((e, src, gif, share)) => {
                 error!("export: {e}");
                 play(Sound::Error);
+                if let Some(why) = mem::details(&e) {
+                    notify_memory(
+                        MemoryCard::Failed,
+                        t("Видео не обработано: не хватает памяти"),
+                        &format!("{} {why}", t("Исходник цел.")),
+                        move || export_video(Some(src.clone()), gif, share, None),
+                    );
+                    continue;
+                }
                 notify_error(t("Не удалось обработать видео"), &e, false);
             }
         }
@@ -2248,14 +2347,29 @@ fn poll_replay() {
             }
         }
     }
+    let fit = REPLAY.with(|r| r.borrow().as_ref().and_then(|run| run.take_fit()));
+    if let Some(fit) = fit {
+        let mb = (fit.bytes >> 20) as u32;
+        info!("replay holds {mb} MB for {} s", fit.seconds);
+        snapling_win::replay_ui::set_fit(fit.short.then_some(fit.seconds), mb);
+        REPLAY_FIT.set(Some(fit));
+        if fit.short {
+            short_replay(fit);
+        }
+    }
     let error = REPLAY.with(|r| r.borrow().as_ref().and_then(|run| run.error()));
     if let Some(e) = error {
         error!("replay: {e}");
         if let Some(run) = REPLAY.with(|r| r.borrow_mut().take()) {
-            std::thread::spawn(move || run.stop());
+            STOPPING.set(Some(std::thread::spawn(move || run.stop())));
         }
         snapling_win::replay_ui::hide();
+        snapling_win::replay_ui::set_fit(None, 0);
         play(Sound::Error);
+        if let Some(why) = mem::details(&e) {
+            let title = t("Повтор не включился: не хватает памяти");
+            return notify_memory(MemoryCard::Failed, title, why, replay_again);
+        }
         notify_error(t("Повтор остановлен"), &e, true);
     }
 }
@@ -2425,6 +2539,7 @@ fn finish_jobs() {
 }
 
 fn run_action(a: Action) {
+    LAST_ACTION.set(Some(a));
     info!("action {a:?}");
     match a {
         Action::Record => {
@@ -2910,6 +3025,20 @@ pub fn run() {
                     snapling_win::menu::refresh(menu_rows(&cfg, is_recording(), menu_open));
                 }
                 if ticks.is_multiple_of(5) {
+                    if crate::crash::take_spent() {
+                        warn!("memory is out, the spare block is gone");
+                        notify_memory(
+                            MemoryCard::Low,
+                            t("Память почти кончилась"),
+                            &format!(
+                                "{} {}",
+                                t("Закрой что-нибудь тяжёлое."),
+                                snapling_win::mem::blame()
+                            ),
+                            || {},
+                        );
+                    }
+                    crate::crash::refill();
                     retry_hotkeys();
                     poll_game(&cfg);
                     snapling_win::refresh_taskbar_light();
@@ -2958,6 +3087,9 @@ pub fn run() {
                     menu_light(&cfg),
                 );
             }
+        }
+        if ASK_SETTINGS.take() {
+            settings_window.open("--settings");
         }
         match snapling_win::replay_ui::asked() {
             Some(BadgeAsk::Save) => {

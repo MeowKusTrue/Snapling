@@ -139,7 +139,7 @@ pub fn save(image: &Path, base: &Pixmap, app: &str, doc: &Doc) -> Result<PathBuf
 pub fn load(path: &Path) -> Result<Project, String> {
     let name = path.display();
     let bad = || tf("{0}: проект повреждён", &[("0", &name)]);
-    let data = std::fs::read(path).map_err(|e| format!("{name}: {e}"))?;
+    let data = crate::mem::read(path).map_err(|e| format!("{name}: {e}"))?;
     let file: File = serde_json::from_slice(&data).map_err(|_| bad())?;
     if file.snapling_project > VERSION {
         return Err(tf(
@@ -148,7 +148,8 @@ pub fn load(path: &Path) -> Result<Project, String> {
         ));
     }
     let png = unb64(&file.original).ok_or_else(bad)?;
-    let img = image::load_from_memory(&png)
+    crate::mem::need(u64::from(file.width) * u64::from(file.height) * 8)?;
+    let img = crate::mem::soft(|| image::load_from_memory(&png))
         .map_err(|_| bad())?
         .into_rgba8();
     if img.dimensions() != (file.width, file.height) {

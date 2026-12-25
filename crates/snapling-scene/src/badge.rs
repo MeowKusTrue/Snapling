@@ -24,6 +24,7 @@ const HAIR: [u8; 4] = [255, 255, 255, 26];
 const DARK: [u8; 4] = [0x18, 0x18, 0x1B, 255];
 const ACCENT: [u8; 4] = [0xFF, 0x8A, 0x1F, 255];
 const TRACK: [u8; 4] = [0x2C, 0x2C, 0x31, 255];
+const AMBER: [u8; 4] = [0xF2, 0xB8, 0x4B, 255];
 const OK: [u8; 4] = [0x4A, 0xDE, 0x80, 255];
 
 /// What the badge shows.
@@ -32,6 +33,8 @@ pub struct Badge<'a> {
     pub since: &'a str,
     /// Unfolded span, `с 21:32:10 · 5:00`.
     pub span: &'a str,
+    /// After the span when the buffer is shorter than asked, `из 5:00`; may be empty.
+    pub of: &'a str,
     /// Share of the buffer filled, 0..1.
     pub fill: f32,
     pub title: &'a str,
@@ -97,7 +100,9 @@ fn full_contents(pm: &mut PixmapMut<'_>, b: &Badge<'_>, s: f32) {
     x += bar + 10.0 * s;
     let room = tools_x(s) - 6.0 * s - x;
     let span = fit_text(&f.mono, b.span, 11.5 * s, room);
-    text(pm, &f.mono, &span, x, cy, 11.5 * s, FG_MUTED);
+    let end = x + text(pm, &f.mono, &span, x, cy, 11.5 * s, FG_MUTED) + 6.0 * s;
+    let of = fit_text(&f.mono, b.of, 11.5 * s, x + room - end);
+    text(pm, &f.mono, &of, end, cy, 11.5 * s, AMBER);
     for (i, spot) in TOOLS.iter().enumerate() {
         let cx = tools_x(s) + (i as f32 + 0.5) * TOOL_W * s;
         let hot = b.over == Some(*spot);

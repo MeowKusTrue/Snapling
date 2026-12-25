@@ -160,6 +160,8 @@ fn validate_args(args: &[std::ffi::OsString]) -> Result<(), String> {
     ) || (cfg!(windows) && flag == "--cut");
     let window = matches!(flag, "--settings" | "--welcome" | "--gallery");
     let window = window || flag == "--print-paths";
+    // Internal: the message of a process that ran out of memory.
+    let oom = cfg!(windows) && flag == "--oom" && args.len() == 3;
     #[cfg(not(windows))]
     let action = app_unix::ACTIONS.contains(&flag);
     #[cfg(windows)]
@@ -167,7 +169,8 @@ fn validate_args(args: &[std::ffi::OsString]) -> Result<(), String> {
     let doctor = cfg!(target_os = "linux")
         && flag == "--doctor"
         && (args.len() == 2 || (args.len() == 3 && args[2] == "--json"));
-    let valid = doctor || (file_arg && args.len() == 3) || ((window || action) && args.len() == 2);
+    let valid =
+        oom || doctor || (file_arg && args.len() == 3) || ((window || action) && args.len() == 2);
     if valid {
         Ok(())
     } else {
@@ -231,6 +234,14 @@ fn main() {
     }
     let cfg = snapling_core::config::Config::load_or_create(&ui::config_path());
     ui::apply_language(&cfg.map_or("auto".to_string(), |c| c.ui.language));
+    #[cfg(windows)]
+    {
+        if args.len() == 3 && args[1] == "--oom" {
+            return crash::dialog(args[2] == "tray");
+        }
+        snapling_core::mem::set_probe(snapling_win::mem::check);
+        crash::arm(args.len() == 1);
+    }
     if args.len() == 3 && args[1] == "--edit" {
         return editor::run(std::path::Path::new(&args[2]), hooks());
     }

@@ -223,7 +223,7 @@ pub fn show(img: Option<Image>, kind: ToastKind, title: String, sub: String, on_
 fn arm(hwnd: HWND, kind: ToastKind) {
     unsafe {
         match kind {
-            ToastKind::Error { .. } => {}
+            ToastKind::Error { .. } | ToastKind::Memory(_) => {}
             ToastKind::Progress { .. } => {
                 SetTimer(Some(hwnd), 2, 150, None);
             }

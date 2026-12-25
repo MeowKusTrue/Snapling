@@ -6,7 +6,7 @@ use crate::audio::Mixer;
 use crate::gpu_rec::{self, Dest, Fail, NO_FRAME, NO_HW};
 use crate::record::{Flags, MediaGuard, start_media, wake};
 use snapling_core::config::{Record, RecordFormat, ReplayCfg};
-use snapling_core::fmp4::Ring;
+use snapling_core::fmp4::{Fit, Ring, replay_fit, replay_least, replay_rate};
 use snapling_core::i18n::{t, tf};
 use std::io::Write;
 use std::path::PathBuf;
@@ -162,29 +162,52 @@ pub struct Replay {
     flags: Arc<Flags>,
     ring: Arc<Mutex<Ring>>,
     error: Arc<Mutex<Option<String>>>,
+    fit: Arc<Mutex<Option<Fit>>>,
     results: Results,
     notify: u32,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// Clips being written: they hold pieces of the ring.
+    saving: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
 impl Replay {
     /// Records the monitor of `rec`; sound is the system sound of `rec` and the microphone of
     /// `rep`. `notify` is the thread that gets `WM_JOB_DONE` when a save ends or the replay gives
-    /// up; save results land in `results`, which the caller owns and drains.
-    pub fn start(rec: Record, rep: ReplayCfg, notify: u32, results: Results) -> Self {
+    /// up; save results land in `results`, which the caller owns and drains. `before` is the end
+    /// of the replay this one follows: its memory comes back first.
+    pub fn start(
+        rec: Record,
+        rep: ReplayCfg,
+        notify: u32,
+        results: Results,
+        before: Option<std::thread::JoinHandle<()>>,
+    ) -> Self {
         let max = (rep.max_mb.clamp(16, 4096) as usize) << 20;
         let ring = Arc::new(Mutex::new(Ring::new(rep.seconds.clamp(15, 1800), max)));
         let flags = Arc::new(Flags::default());
         let error = Arc::new(Mutex::new(None));
-        let job = (flags.clone(), ring.clone(), error.clone());
-        let thread = std::thread::spawn(move || run(rec, rep, job, notify));
+        let fit = Arc::new(Mutex::new(None));
+        let job = Job {
+            flags: flags.clone(),
+            ring: ring.clone(),
+            error: error.clone(),
+            fit: fit.clone(),
+        };
+        let thread = std::thread::spawn(move || {
+            if let Some(t) = before {
+                let _ = t.join();
+            }
+            run(rec, rep, job, notify);
+        });
         Self {
             flags,
             ring,
             error,
+            fit,
             results,
             notify,
             thread: Some(thread),
+            saving: Mutex::default(),
         }
     }
 
@@ -196,7 +219,8 @@ impl Replay {
             .as_ref()
             .and_then(|s| Some((s.frags.first()?.at, s.frags.last()?.at)));
         let (results, notify) = (self.results.clone(), self.notify);
-        std::thread::spawn(move || {
+        let (failed, spare) = (results.clone(), path.clone());
+        let work = move || {
             let res = write_out(snapshot, &path, Instant::now());
             if res.is_err() {
                 let _ = std::fs::remove_file(&path);
@@ -224,7 +248,23 @@ impl Replay {
             }
             locked(&results).push(res);
             wake(notify);
-        });
+        };
+        match std::thread::Builder::new().spawn(work) {
+            Ok(t) => {
+                let mut saving = locked(&self.saving);
+                saving.retain(|t| !t.is_finished());
+                saving.push(t);
+            }
+            Err(e) => {
+                locked(&failed).push(Err(format!("{}: {e}", spare.display())));
+                wake(notify);
+            }
+        }
+    }
+
+    /// What the replay got from the system, once: `WM_JOB_DONE` comes when it is known.
+    pub fn take_fit(&self) -> Option<Fit> {
+        locked(&self.fit).take()
     }
 
     pub fn error(&self) -> Option<String> {
@@ -238,6 +278,9 @@ impl Replay {
     pub fn stop(mut self) {
         self.flags.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        for t in locked(&self.saving).drain(..) {
             let _ = t.join();
         }
         *locked(&self.ring) = Ring::new(15, 0);
@@ -276,7 +319,39 @@ fn write_out(
     })
 }
 
-type Job = (Arc<Flags>, Arc<Mutex<Ring>>, Arc<Mutex<Option<String>>>);
+struct Job {
+    flags: Arc<Flags>,
+    ring: Arc<Mutex<Ring>>,
+    error: Arc<Mutex<Option<String>>>,
+    fit: Arc<Mutex<Option<Fit>>>,
+}
+
+/// Takes the memory of the whole replay at once: a shorter one when there is little.
+fn hold(ring: &Mutex<Ring>, rate: u64, mut rep: ReplayCfg) -> Result<Fit, String> {
+    let mut short = false;
+    loop {
+        let free = crate::mem::free();
+        let Some(fit) = replay_fit(rate, &rep, free) else {
+            return Err(crate::mem::why(replay_least(rate), free));
+        };
+        short |= fit.short;
+        if locked(ring).reserve(fit.seconds, fit.bytes as usize) {
+            return Ok(Fit { short, ..fit });
+        }
+        // Somebody was faster.
+        if fit.seconds <= 15 {
+            return Err(crate::mem::why(
+                replay_least(rate),
+                free.min(replay_least(rate) - 1),
+            ));
+        }
+        rep.seconds = match fit.seconds / 2 {
+            n if n >= 60 => n / 60 * 60,
+            n => n,
+        };
+        short = true;
+    }
+}
 
 fn pause(flags: &Flags) -> bool {
     let until = Instant::now() + PAUSE;
@@ -293,7 +368,13 @@ fn transient(why: &str) -> bool {
     why == NO_FRAME || why == t("изменилось разрешение экрана") || why == t("захват экрана закрыт")
 }
 
-fn run(rec: Record, rep: ReplayCfg, (flags, ring, error): Job, notify: u32) {
+fn run(rec: Record, rep: ReplayCfg, job: Job, notify: u32) {
+    let Job {
+        flags,
+        ring,
+        error,
+        fit,
+    } = job;
     let give_up = |why: String| {
         *locked(&error) = Some(why);
         wake(notify);
@@ -316,6 +397,7 @@ fn run(rec: Record, rep: ReplayCfg, (flags, ring, error): Job, notify: u32) {
         ..rec
     };
     let mut fails = 0;
+    let mut held = false;
     while !flags.stop.load(Ordering::Relaxed) {
         let Some(area) = crate::monitors::monitor_area(rec.monitor) else {
             if !pause(&flags) {
@@ -323,6 +405,15 @@ fn run(rec: Record, rep: ReplayCfg, (flags, ring, error): Job, notify: u32) {
             }
             continue;
         };
+        if !held {
+            let size = (area.width.max(2) as u32, area.height.max(2) as u32);
+            match hold(&ring, replay_rate(size, &cfg, cfg.fps), rep) {
+                Ok(got) => *locked(&fit) = Some(got),
+                Err(e) => return give_up(e),
+            }
+            held = true;
+            wake(notify);
+        }
         let began = Instant::now();
         let (mix, _) = Mixer::start(
             crate::audio::system_sound(cfg.system_audio, cfg.app_audio),
@@ -445,7 +536,7 @@ mod live {
         let results = Results::default();
         let path = std::env::temp_dir().join("snapling-replay-bench.mp4");
         let before = cpu();
-        let run = Replay::start(rec, rep, 0, results.clone());
+        let run = Replay::start(rec, rep, 0, results.clone(), None);
         std::thread::sleep(Duration::from_secs(u64::from(secs)));
         let used = (cpu() - before) as f64 / 1e7;
         let ring = run.bytes();
@@ -501,7 +592,7 @@ mod live {
         let a = std::env::temp_dir().join("snapling-both-replay.mp4");
         let b = std::env::temp_dir().join("snapling-both-record.mp4");
         let _rm = crate::Rm(vec![a.clone(), b.clone()]);
-        let run = Replay::start(rec, rep, 0, results.clone());
+        let run = Replay::start(rec, rep, 0, results.clone(), None);
         let area = snapling_core::selection::Rect {
             left: 0,
             top: 0,

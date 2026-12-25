@@ -29,6 +29,21 @@ pub enum ToastAction {
     Log,
     /// Error: closes the card.
     Close,
+    /// Memory: the Task Manager.
+    Tasks,
+    /// Memory: the settings.
+    Settings,
+}
+
+/// What is wrong with the memory, and so what helps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryCard {
+    /// Something was not done for want of it.
+    Failed,
+    /// It is nearly gone, the app lives on its spare block.
+    Low,
+    /// The replay got less than it wanted.
+    ShortReplay,
 }
 
 /// What the notification says, and so what it offers.
@@ -55,6 +70,8 @@ pub enum ToastKind {
     Countdown { left: u8, total: u8 },
     /// A real failure, stays until closed; `retry`: offers to start again.
     Error { retry: bool },
+    /// Not enough memory.
+    Memory(MemoryCard),
     /// «Not now»: one line; `sub` is the key that helps, may be empty.
     Warn,
     /// Plain status line without buttons.
@@ -159,6 +176,10 @@ const MORE: Def = (
 );
 const CANCEL: Def = (ToastAction::Cancel, n("Отмена"), "", &[]);
 const RETRY: Def = (ToastAction::Retry, n("Запустить снова"), "", &[]);
+const AGAIN: Def = (ToastAction::Retry, n("Повторить"), "", &[]);
+const TRY_AGAIN: Def = (ToastAction::Retry, n("Попробовать снова"), "", &[]);
+const TASKS: Def = (ToastAction::Tasks, n("Диспетчер задач"), "", &[]);
+const SETTINGS: Def = (ToastAction::Settings, n("Настройки"), "", &[]);
 const LOG: Def = (ToastAction::Log, n("Лог"), "", &[]);
 const CLOSE: Def = (
     ToastAction::Close,
@@ -288,7 +309,7 @@ pub fn toast_size(s: f32, kind: ToastKind, title: &str, sub: &str) -> (u32, u32)
             let end = count_cancel(s, total).right() as f32 + 5.0 * s;
             (end, PILL_H * s)
         }
-        ToastKind::Error { .. } => (ERROR_W * s, ERROR_H * s),
+        ToastKind::Error { .. } | ToastKind::Memory(_) => (ERROR_W * s, ERROR_H * s),
         ToastKind::Warn => {
             let key = if sub.is_empty() {
                 0.0
@@ -361,8 +382,14 @@ pub(crate) fn toast_buttons(s: f32, kind: ToastKind) -> Vec<ToastButton> {
             row(s, x, y * s, 26.0 * s, &[CANCEL], None)
         }
         ToastKind::Countdown { total, .. } => vec![button(count_cancel(s, total), CANCEL)],
-        ToastKind::Error { retry } => {
-            let defs: &[Def] = if retry { &[RETRY, LOG] } else { &[LOG] };
+        ToastKind::Error { .. } | ToastKind::Memory(_) => {
+            let defs: &[Def] = match kind {
+                ToastKind::Error { retry: true } => &[RETRY, LOG],
+                ToastKind::Memory(MemoryCard::Failed) => &[AGAIN, TASKS],
+                ToastKind::Memory(MemoryCard::Low) => &[TASKS],
+                ToastKind::Memory(MemoryCard::ShortReplay) => &[TRY_AGAIN, SETTINGS],
+                _ => &[LOG],
+            };
             let mut v = row(s, 46.0 * s, 60.0 * s, 28.0 * s, defs, None);
             let x = (ERROR_W - 34.0) * s;
             v.push(button(r(x, 10.0 * s, 24.0 * s, 24.0 * s), CLOSE));
@@ -562,6 +589,15 @@ fn draw_buttons(pm: &mut PixmapMut<'_>, tt: &Toast<'_>) {
                 let c = [0xFF, 0xB0, 0x66, 255];
                 text(pm, &f.semibold, &b.label, x + 10.0 * s, cy, 12.0 * s, c);
             }
+            (ToastKind::Memory(card), a)
+                if a == ToastAction::Retry
+                    || card == MemoryCard::Low && a == ToastAction::Tasks =>
+            {
+                let bg = if on { [0xFF, 0x9D, 0x42, 255] } else { ACCENT };
+                fill(pm, rr(b.rect, 6.0 * s), bg, None);
+                let c = [0x14, 0x14, 0x16, 255];
+                text(pm, &f.semibold, &b.label, x + 10.0 * s, cy, 12.0 * s, c);
+            }
             (_, ToastAction::Retry) => {
                 let bg = if on { [255, 255, 255, 255] } else { FG };
                 fill(pm, rr(b.rect, 6.0 * s), bg, None);
@@ -600,7 +636,10 @@ pub fn draw_toast(pm: &mut PixmapMut<'_>, tt: &Toast<'_>) {
     let f = fonts();
     let (w, h) = (pm.width() as f32, pm.height() as f32);
     let (bg, line, rad) = match tt.kind {
-        ToastKind::Error { .. } => ([0x1E, 0x14, 0x16, 250], [0xEF, 0x68, 0x68, 89], 12.0 * s),
+        ToastKind::Error { .. } | ToastKind::Memory(MemoryCard::Failed) => {
+            ([0x1E, 0x14, 0x16, 250], [0xEF, 0x68, 0x68, 89], 12.0 * s)
+        }
+        ToastKind::Memory(_) => (CARD, [0xF2, 0xB8, 0x4B, 89], 12.0 * s),
         ToastKind::Pill | ToastKind::Countdown { .. } => (CARD, [255, 255, 255, 26], h / 2.0),
         _ => (CARD, LINE, 12.0 * s),
     };
@@ -676,14 +715,23 @@ pub fn draw_toast(pm: &mut PixmapMut<'_>, tt: &Toast<'_>) {
                 keycap(pm, s, tt.sub, w - 16.0 * s - keycap_w(s, tt.sub), h / 2.0);
             }
         }
-        ToastKind::Error { .. } => {
+        ToastKind::Error { .. } | ToastKind::Memory(_) => {
+            let mild = matches!(
+                tt.kind,
+                ToastKind::Memory(MemoryCard::Low | MemoryCard::ShortReplay)
+            );
             let paths = [CIRCLE, "M 12 7 V 13", "M 12 16.5 V 16.6"];
-            icon(pm, &paths, 26.0 * s, 22.0 * s, 20.0 * s, RED);
+            let ink = if mild { AMBER } else { RED };
+            icon(pm, &paths, 26.0 * s, 22.0 * s, 20.0 * s, ink);
             let max = w - 46.0 * s - 40.0 * s;
             let title = fit_text(&f.semibold, tt.title, 14.0 * s, max);
             text(pm, &f.semibold, &title, 46.0 * s, 22.0 * s, 14.0 * s, FG);
             let sub = fit_text(&f.regular, tt.sub, 12.0 * s, w - 62.0 * s);
-            let c = [0xC9, 0xA3, 0xA3, 255];
+            let c = if mild {
+                [0xA1, 0xA1, 0xAA, 255]
+            } else {
+                [0xC9, 0xA3, 0xA3, 255]
+            };
             text(pm, &f.regular, &sub, 46.0 * s, 42.0 * s, 12.0 * s, c);
             draw_buttons(pm, tt);
         }

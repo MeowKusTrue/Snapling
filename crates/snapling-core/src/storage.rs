@@ -266,9 +266,7 @@ mod tests {
 /// Written to `*.part` first and renamed, so a crash never leaves a half-written image.
 /// Image file → BGRA, for copying or editing a saved shot.
 pub fn load_bgra(path: &Path) -> Result<(Vec<u8>, u32, u32), String> {
-    let img = image::open(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?
-        .into_rgba8();
+    let img = crate::mem::open_image(path)?.into_rgba8();
     let (w, h) = img.dimensions();
     let mut px = img.into_raw();
     px.as_chunks_mut::<4>()
@@ -280,8 +278,7 @@ pub fn load_bgra(path: &Path) -> Result<(Vec<u8>, u32, u32), String> {
 
 /// Small RGBA preview no larger than `max` on either side.
 pub fn thumbnail(path: &Path, max: u32) -> Result<(Vec<u8>, u32, u32), String> {
-    let img = image::open(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?
+    let img = crate::mem::open_image(path)?
         .thumbnail(max, max)
         .into_rgba8();
     let (w, h) = img.dimensions();
@@ -330,7 +327,7 @@ pub fn thumb_save(file: &Path, px: &[u8], w: u32, h: u32) {
 
 /// A preview from the cache folder.
 pub fn thumb_read(file: &Path) -> Option<(Vec<u8>, u32, u32)> {
-    let img = image::open(file).ok()?.into_rgba8();
+    let img = crate::mem::open_image(file).ok()?.into_rgba8();
     let (w, h) = img.dimensions();
     Some((img.into_raw(), w, h))
 }

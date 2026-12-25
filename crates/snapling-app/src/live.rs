@@ -221,6 +221,12 @@ fn said(done: Result<(), String>, tell: Tell, stop: Stop) {
         && !stop()
     {
         tracing::warn!("live translate: {text}");
+        let low = snapling_core::mem::details(&text).is_some();
+        let text = if low {
+            t("Не хватает памяти").to_string()
+        } else {
+            text
+        };
         tell(Found::Failed { text, fetch: false });
     }
 }

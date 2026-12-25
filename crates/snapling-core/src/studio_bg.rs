@@ -730,13 +730,11 @@ fn contours(w: usize, h: usize, u: f32, travel: (f32, f32)) -> Option<Mask> {
 
 /// A picture covering `w`×`h`.
 fn picture(path: &str, w: usize, h: usize, bgr: bool) -> Option<Vec<Px>> {
-    let img = image::ImageReader::open(path)
+    let file = image::ImageReader::open(path)
         .ok()?
         .with_guessed_format()
-        .ok()?
-        .decode()
-        .ok()?
-        .into_rgb8();
+        .ok()?;
+    let img = crate::mem::soft(|| file.decode()).ok()?.into_rgb8();
     let (iw, ih) = (img.width() as usize, img.height() as usize);
     if iw == 0 || ih == 0 {
         return None;

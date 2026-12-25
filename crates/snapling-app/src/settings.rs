@@ -29,12 +29,13 @@ pub struct MonitorOpt {
     pub primary: bool,
 }
 
-/// Memory the replay needs, and how many seconds fit when that is more than the limit.
-fn replay_mb(
+/// What the replay takes from the system when it starts now.
+#[cfg(windows)]
+fn replay_plan(
     rec: &snapling_core::config::Record,
     rep: &snapling_core::config::ReplayCfg,
     monitors: &[MonitorOpt],
-) -> (u64, Option<u64>) {
+) -> (Option<snapling_core::fmp4::Fit>, u64) {
     let size = monitors
         .iter()
         .find(|m| {
@@ -46,21 +47,43 @@ fn replay_mb(
         })
         .or_else(|| monitors.iter().find(|m| m.primary))
         .map_or((1920, 1080), |m| m.size);
-    let (w, h) = snapling_core::fmp4::out_size(size.0, size.1, rec.scale);
-    let busy = u64::from(rep.fps.min(60) + rep.fps.saturating_sub(60) / 2);
-    let bits = ((u64::from(w) * u64::from(h) * busy) << rec.quality.min(2)) / 10;
-    let per_second = if rec.video_mbps > 0 {
-        u64::from(rec.video_mbps.min(200)) * 125_000
-    } else {
-        bits.clamp(500_000, 80_000_000) / 8
+    // The running replay gives its memory back before the next one starts.
+    let free = snapling_win::mem::free()
+        .saturating_add(u64::from(snapling_win::replay_ui::taken_mb()) << 20);
+    let rate = snapling_core::fmp4::replay_rate(size, rec, rep.fps);
+    (snapling_core::fmp4::replay_fit(rate, rep, free), free)
+}
+
+/// The line under the length of the replay, and the warning when memory is short.
+#[cfg(windows)]
+fn replay_words(
+    rec: &snapling_core::config::Record,
+    rep: &snapling_core::config::ReplayCfg,
+    monitors: &[MonitorOpt],
+) -> (String, Option<String>) {
+    use snapling_win::mem::size;
+    let (fit, free) = replay_plan(rec, rep, monitors);
+    let have = || tf("Свободно {n}.", &[("n", &size(free))]);
+    let Some(fit) = fit else {
+        let text = t("Повтору не хватит даже на 15 секунд, он не включится.");
+        return (String::new(), Some(format!("{} {text}", have())));
     };
-    let total = per_second * u64::from(rep.seconds);
-    let cap = u64::from(rep.max_mb) * 1_000_000;
-    if total > cap {
-        (cap / 1_000_000, Some(cap / per_second))
-    } else {
-        (total / 1_000_000, None)
+    let span = crate::app_win::length(fit.seconds);
+    let mut hint = tf("Займёт {n} сразу при включении", &[("n", &size(fit.bytes))]);
+    if fit.short {
+        let text = tf(
+            "На всю длину не хватит, повтор будет хранить последние {n}.",
+            &[("n", &span)],
+        );
+        return (hint, Some(format!("{} {text}", have())));
     }
+    if fit.seconds < rep.seconds {
+        hint = tf(
+            "{hint}. Из-за лимита поместится {n}",
+            &[("hint", &hint), ("n", &span)],
+        );
+    }
+    (hint, None)
 }
 
 fn record_summary(ui: &mut egui::Ui, rec: &snapling_core::config::Record, monitors: &[MonitorOpt]) {
@@ -2412,16 +2435,10 @@ impl Settings {
                 }
                 if rep.enabled || (cfg!(windows) && rep.auto_games) {
                     divider(ui);
-                    let hint = if cfg!(windows) {
-                        match replay_mb(rec, rep, &monitors) {
-                            (_, Some(secs)) => {
-                                tf("упрётся в лимит памяти: ≈ {n} с", &[("n", &secs)])
-                            }
-                            (mb, None) => tf("≈ {n} МБ памяти", &[("n", &mb)]),
-                        }
-                    } else {
-                        String::new()
-                    };
+                    #[cfg(windows)]
+                    let (hint, low) = replay_words(rec, rep, &monitors);
+                    #[cfg(not(windows))]
+                    let (hint, low) = (String::new(), None::<String>);
                     row(ui, t("Длина"), &hint, |ui| {
                         let all = [15, 30, 60, 120, 300, 600, 1800];
                         let now = all.iter().position(|v| *v == rep.seconds).unwrap_or(2);
@@ -2439,12 +2456,24 @@ impl Settings {
                             store.set("replay", "seconds", i64::from(all[i]));
                         }
                     });
+                    if let Some(low) = low {
+                        let p = ui::pal(ui.ctx());
+                        Frame::new()
+                            .fill(p.warn_bg)
+                            .corner_radius(8)
+                            .inner_margin(Margin::symmetric(14, 10))
+                            .outer_margin(Margin::symmetric(16, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.colored_label(p.warn, low);
+                            });
+                    }
                     if cfg!(windows) {
                         divider(ui);
                         row(
                             ui,
                             t("Лимит памяти"),
-                            t("Кольцо не растёт выше; старое вытесняется."),
+                            t("Больше этого повтор не займёт."),
                             |ui| {
                                 let all = [256, 512, 1024, 2048, 4096];
                                 let now = all.iter().position(|v| *v == rep.max_mb);

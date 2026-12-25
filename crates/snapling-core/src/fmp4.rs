@@ -1,7 +1,8 @@
-use crate::config::Scale;
+use crate::config::{Record, ReplayCfg, Scale};
+use crate::mem;
 use std::collections::VecDeque;
 use std::io::{self, Write};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy)]
@@ -393,14 +394,14 @@ pub fn info(m: &[u8], tracks: &[Track]) -> Info {
 #[derive(Clone)]
 pub struct Fragment {
     pub moof: Vec<u8>,
-    pub mdat: Arc<[u8]>,
+    pub mdat: Arc<Pieces>,
     pub at: Instant,
     pub video_key: bool,
 }
 
 impl Fragment {
     fn len(&self) -> usize {
-        self.moof.len() + self.mdat.len()
+        self.moof.len() + self.mdat.len
     }
 }
 
@@ -415,14 +416,66 @@ impl Snapshot {
         let mut n = self.init.len() as u64;
         for f in &self.frags {
             w.write_all(&f.moof)?;
-            w.write_all(&f.mdat)?;
+            for p in &f.mdat.list {
+                w.write_all(&p.data)?;
+            }
             n += f.len() as u64;
         }
         Ok(n)
     }
 }
 
+const PIECE: usize = 64 << 10;
+
+/// Pieces of [`PIECE`] bytes taken from the system beforehand, so that nobody else can take them
+/// in the middle of a game.
+struct Pool {
+    free: Vec<Vec<u8>>,
+    /// Pieces handed out beyond the reserve; as many are given back to the system later.
+    extra: usize,
+}
+
+type Home = Arc<Mutex<Pool>>;
+
+fn pool(home: &Home) -> MutexGuard<'_, Pool> {
+    home.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn piece() -> Option<Vec<u8>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(PIECE).ok().map(|()| v)
+}
+
+struct Piece {
+    data: Vec<u8>,
+    home: Option<Home>,
+}
+
+impl Drop for Piece {
+    fn drop(&mut self) {
+        if let Some(home) = &self.home {
+            let mut data = std::mem::take(&mut self.data);
+            let mut p = pool(home);
+            if p.extra > 0 {
+                p.extra -= 1;
+            } else {
+                data.clear();
+                p.free.push(data);
+            }
+        }
+    }
+}
+
+/// Bytes of a fragment cut into pieces.
+pub struct Pieces {
+    list: Vec<Piece>,
+    len: usize,
+}
+
 pub struct Ring {
+    home: Option<Home>,
+    /// A fragment was lost: the next ones make no picture until a key frame.
+    gap: bool,
     seconds: u32,
     max_bytes: usize,
     init: Vec<u8>,
@@ -440,6 +493,8 @@ pub struct Ring {
 impl Ring {
     pub fn new(seconds: u32, max_bytes: usize) -> Self {
         Self {
+            home: None,
+            gap: false,
             seconds,
             max_bytes,
             init: Vec::new(),
@@ -456,7 +511,72 @@ impl Ring {
     }
 
     pub fn clear(&mut self) {
+        let home = self.home.take();
         *self = Self::new(self.seconds, self.max_bytes);
+        self.home = home;
+    }
+
+    /// Takes `bytes` from the system now for fragments of the last `seconds`. `false`: it could
+    /// not, and nothing is held.
+    pub fn reserve(&mut self, seconds: u32, bytes: usize) -> bool {
+        let n = bytes.div_ceil(PIECE);
+        let taken = mem::soft(|| {
+            let mut free = Vec::new();
+            free.try_reserve_exact(n).ok()?;
+            for _ in 0..n {
+                free.push(piece()?);
+            }
+            Some(free)
+        });
+        let Some(free) = taken else {
+            return false;
+        };
+        self.seconds = seconds;
+        self.home = Some(Arc::new(Mutex::new(Pool { free, extra: 0 })));
+        true
+    }
+
+    /// A copy of `self.buf[..end]`; the oldest fragments make room for it.
+    fn store(&mut self, end: usize) -> Option<Pieces> {
+        let n = end.div_ceil(PIECE);
+        if let Some(home) = self.home.clone() {
+            // A fragment that is being saved frees nothing yet, so it stays.
+            while pool(&home).free.len() < n
+                && self
+                    .frags
+                    .front()
+                    .is_some_and(|f| Arc::strong_count(&f.mdat) == 1)
+            {
+                self.drop_oldest();
+            }
+        }
+        let mut list = Vec::with_capacity(n);
+        for part in self.buf[..end].chunks(PIECE) {
+            let held = self.home.as_ref().and_then(|h| pool(h).free.pop());
+            let mut data = match held {
+                Some(v) => v,
+                None => {
+                    let v = mem::soft(piece)?;
+                    if let Some(h) = &self.home {
+                        pool(h).extra += 1;
+                    }
+                    v
+                }
+            };
+            data.extend_from_slice(part);
+            list.push(Piece {
+                data,
+                home: self.home.clone(),
+            });
+        }
+        Some(Pieces { list, len: end })
+    }
+
+    fn drop_oldest(&mut self) {
+        if let Some(f) = self.frags.pop_front() {
+            self.bytes -= f.len();
+            self.evicted += f.len() as u64;
+        }
     }
 
     pub fn bytes(&self) -> usize {
@@ -487,7 +607,8 @@ impl Ring {
         };
         let off = end - bytes.len();
         if end > self.buf.len() {
-            if self.buf.try_reserve_exact(end - self.buf.len()).is_err() {
+            let more = end - self.buf.len();
+            if mem::soft(|| self.buf.try_reserve_exact(more)).is_err() {
                 self.buf.clear();
                 return false;
             }
@@ -525,11 +646,20 @@ impl Ring {
                     ));
                 }
                 (b"mdat", true) => {
-                    if let Some(moof) = self.pending.take() {
+                    let moof = self.pending.take();
+                    let key = moof.as_ref().is_some_and(|m| video_key(m, &self.tracks));
+                    // Without memory for one fragment the ring goes on from the next key frame.
+                    let mdat = if self.gap && !key {
+                        None
+                    } else {
+                        self.store(b.end)
+                    };
+                    self.gap = mdat.is_none();
+                    if let (Some(moof), Some(mdat)) = (moof, mdat) {
                         let f = Fragment {
-                            video_key: video_key(&moof, &self.tracks),
+                            video_key: key,
                             moof,
-                            mdat: Arc::from(&self.buf[..b.end]),
+                            mdat: Arc::new(mdat),
                             at: now,
                         };
                         self.bytes += f.len();
@@ -551,10 +681,7 @@ impl Ring {
             if !(old || (self.bytes > self.max_bytes && self.frags.len() > 1)) {
                 break;
             }
-            let n = f.len();
-            self.frags.pop_front();
-            self.bytes -= n;
-            self.evicted += n as u64;
+            self.drop_oldest();
         }
     }
 
@@ -602,6 +729,66 @@ impl Ring {
             frags,
         })
     }
+}
+
+/// Bytes a second of the replay of a `w`×`h` screen takes.
+pub fn replay_rate((w, h): (u32, u32), rec: &Record, fps: u32) -> u64 {
+    let (w, h) = out_size(w, h, rec.scale);
+    let busy = u64::from(fps.min(60) + fps.saturating_sub(60) / 2);
+    let bits = ((u64::from(w) * u64::from(h) * busy) << rec.quality.min(2)) / 10;
+    if rec.video_mbps > 0 {
+        u64::from(rec.video_mbps.min(200)) * 125_000
+    } else {
+        bits.clamp(500_000, 80_000_000) / 8
+    }
+}
+
+/// What a replay takes from the system when it starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fit {
+    pub bytes: u64,
+    pub seconds: u32,
+    /// Free memory cut it, not the limit of the settings.
+    pub short: bool,
+    /// Bytes a second it was counted for.
+    pub rate: u64,
+}
+
+/// Kept for games and everything else.
+const OTHERS: u64 = 384 << 20;
+
+/// What a replay of `seconds` holds: bitrate runs over its average, and the last piece of every
+/// fragment is half empty.
+fn held(rate: u64, seconds: u64) -> u64 {
+    (rate + rate / 10 + PIECE as u64) * seconds
+}
+
+/// Free memory without which no replay starts.
+pub fn replay_least(rate: u64) -> u64 {
+    OTHERS + held(rate, 15)
+}
+
+/// Memory for `rep` at `rate` bytes a second when `free` bytes are left in the system; `None`:
+/// not even 15 seconds fit.
+pub fn replay_fit(rate: u64, rep: &ReplayCfg, free: u64) -> Option<Fit> {
+    let asked = rate;
+    let rate = held(rate, 1);
+    let cap = u64::from(rep.max_mb.clamp(16, 4096)) << 20;
+    let wanted = u64::from(rep.seconds.clamp(15, 1800));
+    let seconds = wanted.min((cap / rate).max(1));
+    let usable = free.saturating_sub(OTHERS);
+    let (seconds, short) = match usable / rate {
+        n if n >= seconds => (seconds, false),
+        n if n >= 60 => (n / 60 * 60, true),
+        n if n >= 15 => (n / 15 * 15, true),
+        _ => return None,
+    };
+    Some(Fit {
+        bytes: (seconds * rate).min(cap),
+        seconds: seconds as u32,
+        short,
+        rate: asked,
+    })
 }
 
 pub fn out_size(w: u32, h: u32, s: Scale) -> (u32, u32) {
@@ -850,6 +1037,71 @@ mod tests {
         }
         assert_eq!(r.frags.len(), 2);
         assert_eq!(r.bytes(), 2 * size);
+    }
+
+    #[test]
+    fn a_reserved_ring_keeps_to_its_memory() {
+        let t0 = Instant::now();
+        let mut r = Ring::new(100, 1 << 30);
+        assert!(r.reserve(100, 3 * PIECE));
+        let mut pos = 0;
+        feed(&mut r, &mut pos, &head(), t0);
+        let left = |r: &Ring| pool(r.home.as_ref().unwrap()).free.len();
+        for i in 0..5u32 {
+            feed(&mut r, &mut pos, &vfrag(i * 90000, true), t0);
+        }
+        assert_eq!(r.frags.len(), 3, "one piece each");
+        assert_eq!(left(&r), 0);
+
+        // A clip being saved keeps its pieces; the ring goes on with others and returns them.
+        let clip = r.snapshot().unwrap();
+        feed(&mut r, &mut pos, &vfrag(5 * 90000, true), t0);
+        assert_eq!(r.frags.len(), 4);
+        let mut out = Vec::new();
+        clip.write_to(&mut out).unwrap();
+        assert!(out.len() > head().len());
+        feed(&mut r, &mut pos, &vfrag(6 * 90000, true), t0);
+        assert_eq!(r.frags.len(), 3);
+        r.clear();
+        assert_eq!(left(&r), 3);
+        assert_eq!(pool(r.home.as_ref().unwrap()).extra, 0);
+    }
+
+    #[test]
+    fn a_lost_fragment_waits_for_a_key_frame() {
+        let t0 = Instant::now();
+        let mut r = Ring::new(100, 1 << 30);
+        let mut pos = 0;
+        feed(&mut r, &mut pos, &head(), t0);
+        feed(&mut r, &mut pos, &vfrag(0, true), t0);
+        r.gap = true;
+        feed(&mut r, &mut pos, &vfrag(90000, false), t0);
+        assert_eq!(r.frags.len(), 1, "no key frame yet");
+        feed(&mut r, &mut pos, &vfrag(180_000, true), t0);
+        feed(&mut r, &mut pos, &vfrag(270_000, false), t0);
+        assert_eq!(r.frags.len(), 3);
+        assert!(!r.gap);
+    }
+
+    #[test]
+    fn a_replay_shrinks_to_the_memory_left() {
+        let rep = ReplayCfg {
+            seconds: 300,
+            max_mb: 2048,
+            ..ReplayCfg::default()
+        };
+        let rate = 3_000_000;
+        let full = replay_fit(rate, &rep, 8 << 30).unwrap();
+        assert_eq!((full.seconds, full.short), (300, false));
+        assert!(full.bytes > 900_000_000 && full.bytes <= 2048 << 20);
+        let less = replay_fit(rate, &rep, 900 << 20).unwrap();
+        assert_eq!((less.seconds, less.short), (120, true));
+        assert_eq!(replay_fit(rate, &rep, 400 << 20), None);
+        assert_eq!(replay_fit(rate, &rep, replay_least(rate) - 1), None);
+        assert!(replay_fit(rate, &rep, replay_least(rate)).is_some());
+        let tight = ReplayCfg { max_mb: 256, ..rep };
+        let cut = replay_fit(rate, &tight, 8 << 30).unwrap();
+        assert!(!cut.short && cut.seconds < 90 && cut.bytes <= 256 << 20);
     }
 
     #[test]

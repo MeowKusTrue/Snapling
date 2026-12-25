@@ -8,17 +8,18 @@ use snapling_scene::{BADGE_DOT, Badge, BadgeSpot, badge_size, badge_spot, draw_b
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GetCursorPos, HWND_TOPMOST, KillTimer, MA_NOACTIVATE, PostMessageW, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetTimer, SetWindowDisplayAffinity, SetWindowPos,
-    ShowWindow, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_TIMER, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    DefWindowProcW, FindWindowW, GetCursorPos, GetPropW, HWND_TOPMOST, KillTimer, MA_NOACTIVATE,
+    PostMessageW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetPropW, SetTimer,
+    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WM_APP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_TIMER, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::w;
 
@@ -73,6 +74,8 @@ thread_local! {
     static HWND_BADGE: Cell<HWND> = Cell::new(HWND::default());
     static STATE: RefCell<State> = RefCell::new(State::default());
     static ASKED: Cell<Option<BadgeAsk>> = const { Cell::new(None) };
+    /// Seconds the replay holds when memory gave fewer than asked.
+    static FIT: Cell<Option<u32>> = const { Cell::new(None) };
     static GAME_HIDDEN: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -243,12 +246,23 @@ fn render() {
         let (Some(w), Some(h)) = (dim(r.right - r.left), dim(r.bottom - r.top)) else {
             return;
         };
+        let limit = FIT.get().unwrap_or(st.seconds).max(1);
         let have = st
             .begin
             .map_or(0, |b| b.elapsed().as_secs())
-            .min(u64::from(st.seconds));
+            .min(u64::from(limit));
         let (short, long) = since(have);
-        let span = format!("{} · {}", tf("с {время}", &[("время", &long)]), clock(have));
+        // Both do not fit; the folded badge has the start anyway.
+        let span = if limit < st.seconds {
+            clock(have)
+        } else {
+            format!("{} · {}", tf("с {время}", &[("время", &long)]), clock(have))
+        };
+        let of = if limit < st.seconds {
+            tf("из {n}", &[("n", &clock(u64::from(st.seconds)))])
+        } else {
+            String::new()
+        };
         let saved = st.saved.is_some();
         let key = (have, saved, st.over, st.open.to_bits(), r, long.clone());
         if st.drawn.as_ref() == Some(&key) {
@@ -258,7 +272,8 @@ fn render() {
         let badge = Badge {
             since: &short,
             span: &span,
-            fill: have as f32 / st.seconds.max(1) as f32,
+            of: &of,
+            fill: have as f32 / limit as f32,
             title: t("Повтор"),
             save: if saved {
                 t("Сохранено")
@@ -330,6 +345,26 @@ pub fn hide() {
             let _ = KillTimer(Some(hwnd), id);
         }
         let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+/// Window property with the megabytes the replay took from the system.
+const TAKEN: windows::core::PCWSTR = w!("SnaplingReplayMb");
+
+/// What the replay got: `short` are its seconds when they are fewer than asked.
+pub fn set_fit(short: Option<u32>, mb: u32) {
+    FIT.set(short);
+    let hwnd = HWND_BADGE.get();
+    if !hwnd.is_invalid() {
+        let _ = unsafe { SetPropW(hwnd, TAKEN, Some(HANDLE(mb as usize as *mut _))) };
+    }
+}
+
+/// Megabytes held by the replay of the running tray, asked from any process.
+pub fn taken_mb() -> u32 {
+    unsafe {
+        FindWindowW(w!("SnaplingReplayBadge"), None)
+            .map_or(0, |h| GetPropW(h, TAKEN).0 as usize as u32)
     }
 }
 

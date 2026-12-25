@@ -541,6 +541,7 @@ fn run<T>(
     background: bool,
     job: impl FnOnce(&Path) -> Result<T, String>,
 ) -> Result<(PathBuf, u64, T), String> {
+    snapling_core::mem::need(256 << 20)?;
     if background {
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
     }

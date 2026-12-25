@@ -111,7 +111,7 @@ pub(crate) struct Panel {
     rows: Vec<(Rect, LangRow, bool)>,
 }
 
-const H: f32 = 44.0;
+pub(crate) const H: f32 = 44.0;
 const CELL: f32 = 32.0;
 const PAD: f32 = 6.0;
 const PX: f32 = 13.0;

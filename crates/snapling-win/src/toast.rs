@@ -371,6 +371,18 @@ fn poll_progress(hwnd: HWND) {
 
 /// Puts a freshly drawn transparent buffer on a layered window.
 pub(crate) fn blit(hwnd: HWND, w: u32, h: u32, draw: impl FnOnce(&mut tiny_skia::PixmapMut<'_>)) {
+    blit_at(hwnd, None, w, h, draw);
+}
+
+/// Moves the window to `at` with its new picture, in one step.
+pub(crate) fn blit_at(
+    hwnd: HWND,
+    at: Option<(i32, i32)>,
+    w: u32,
+    h: u32,
+    draw: impl FnOnce(&mut tiny_skia::PixmapMut<'_>),
+) {
+    let at = at.map(|(x, y)| POINT { x, y });
     let bmi = BITMAPINFO {
         bmiHeader: dib_header(w, -(h as i32)),
         ..Default::default()
@@ -412,7 +424,7 @@ pub(crate) fn blit(hwnd: HWND, w: u32, h: u32, draw: impl FnOnce(&mut tiny_skia:
         let _ = UpdateLayeredWindow(
             hwnd,
             None,
-            None,
+            at.as_ref().map(std::ptr::from_ref),
             Some(&size),
             Some(dc),
             Some(&POINT::default()),

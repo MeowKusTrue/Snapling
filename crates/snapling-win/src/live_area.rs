@@ -2,7 +2,7 @@
 //! None of the windows get into a capture, so the reader sees only what is under them.
 
 use crate::overlay::{reader, target};
-use crate::toast::{blit, helper_window, under_point};
+use crate::toast::{blit_at, helper_window, under_point};
 use crate::{grab, lparam_point};
 use snapling_core::i18n::t;
 use snapling_core::selection::Rect;
@@ -17,10 +17,10 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetCursorPos, HWND_TOPMOST, KillTimer, MA_NOACTIVATE, PostMessageW, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetTimer, SetWindowDisplayAffinity, SetWindowPos,
-    ShowWindow, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WM_APP, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_TIMER, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowDisplayAffinity,
+    SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WM_APP, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_TIMER, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 use windows::core::{PCWSTR, w};
 
@@ -38,6 +38,8 @@ static FOLLOW: OnceLock<FollowFn> = OnceLock::new();
 /// The reader that is wanted; the others end.
 static RUN: AtomicU64 = AtomicU64::new(0);
 static FOUND: Mutex<Vec<(u64, Found)>> = Mutex::new(Vec::new());
+/// The picture the bar asks about: the yes is for its model, whatever is on screen by then.
+static ASKED: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
 struct Watch {
     area: Area,
@@ -49,6 +51,16 @@ struct Watch {
     bar_on: bool,
     hover: Option<Control>,
     near: Instant,
+    /// The capture overlay is open.
+    hidden: bool,
+}
+
+/// What has to be painted anew; the bar always is.
+#[derive(Clone, Copy, PartialEq)]
+enum Paint {
+    Bar,
+    Text,
+    All,
 }
 
 thread_local! {
@@ -97,12 +109,39 @@ pub fn start(rect: Rect) -> Result<(), String> {
             bar_on: false,
             hover: None,
             near: Instant::now(),
+            hidden: false,
         });
     });
     unsafe { SetTimer(Some(bar), 1, 100, None) };
     launch(Act::Read);
-    show();
+    show(Paint::All);
     Ok(())
+}
+
+/// Out of the way of the capture overlay, and back after it.
+pub(crate) fn suspend(on: bool) {
+    let paused = WATCH.with(|w| {
+        let mut w = w.borrow_mut();
+        w.as_mut().map(|w| {
+            w.hidden = on;
+            w.area.paused
+        })
+    });
+    match paused {
+        Some(_) if on => {
+            RUN.fetch_add(1, Ordering::Relaxed);
+            for hwnd in WINDOWS.get().into_iter().flatten() {
+                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+            }
+        }
+        Some(paused) => {
+            if !paused {
+                launch(Act::Read);
+            }
+            show(Paint::All);
+        }
+        None => {}
+    }
 }
 
 pub fn close() {
@@ -144,12 +183,21 @@ fn launch(act: Act) {
             }
             let _ = unsafe { PostMessageW(Some(HWND(bar as _)), WM_FOUND, WPARAM(0), LPARAM(0)) };
         };
-        let mut seen = Seen::new();
+        let mut seen = Seen::default();
         let mut last = Vec::new();
         let mut act = act;
+        let mut asked_about = match act {
+            Act::Fetch => ASKED.lock().map(|mut a| std::mem::take(&mut *a)).ok(),
+            Act::Read => None,
+        }
+        .filter(|b| b.len() == rect.width as usize * rect.height as usize * 4);
         while !stop() && !asked.get() {
             let t0 = Instant::now();
-            match grab(rect.left, rect.top, rect.width, rect.height, false) {
+            let shot = match asked_about.take() {
+                Some(bgra) => Ok(bgra),
+                None => grab(rect.left, rect.top, rect.width, rect.height, false),
+            };
+            match shot {
                 Ok(bgra) if bgra != last => {
                     let look = Lookup {
                         seq: run,
@@ -162,10 +210,21 @@ fn launch(act: Act) {
                         act: std::mem::take(&mut act),
                     };
                     follow(&look, &mut seen, &tell, &stop);
-                    last = look.bgra;
+                    if asked.get()
+                        && let Ok(mut a) = ASKED.lock()
+                    {
+                        a.clone_from(&look.bgra);
+                    }
+                    // An unsure text is read once more even if the picture stands still.
+                    last = if seen.maybe.is_none() {
+                        look.bgra
+                    } else {
+                        Vec::new()
+                    };
                 }
                 Ok(_) => {}
-                Err(text) => tell(Found::Failed { text, fetch: false }),
+                // The lock screen, a UAC question: it passes.
+                Err(_) => std::thread::sleep(Duration::from_secs(1)),
             }
             // At most half of the time goes to reading: a game runs next to it.
             std::thread::sleep(t0.elapsed().clamp(PAUSE, Duration::from_secs(3)));
@@ -173,35 +232,45 @@ fn launch(act: Act) {
     });
 }
 
-fn put(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
+/// Moves, paints and shows a window.
+fn put(
+    hwnd: HWND,
+    at: (i32, i32),
+    (w, h): (i32, i32),
+    draw: impl FnOnce(&mut tiny_skia::PixmapMut<'_>),
+) {
+    blit_at(hwnd, Some(at), w as u32, h as u32, draw);
+    let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
     unsafe {
-        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
 }
 
-/// Places and paints all three windows.
-fn show() {
+fn show(paint: Paint) {
     let Some([frame, text, bar_window]) = WINDOWS.get() else {
         return;
     };
     WATCH.with(|w| {
         let mut w = w.borrow_mut();
-        let Some(w) = w.as_mut() else { return };
+        let Some(w) = w.as_mut().filter(|w| !w.hidden) else {
+            return;
+        };
         let (a, s, work) = (w.rect, w.scale, w.work);
-        let (fw, fh) = (a.width + EDGE * 2, a.height + EDGE * 2);
-        blit(frame, fw as u32, fh as u32, |pm| {
-            draw_edge(pm, w.area.paused, s)
-        });
-        put(frame, a.left - EDGE, a.top - EDGE, fw, fh);
-
+        if paint == Paint::All {
+            let size = (a.width + EDGE * 2, a.height + EDGE * 2);
+            put(frame, (a.left - EDGE, a.top - EDGE), size, |pm| {
+                draw_edge(pm, w.area.paused, s)
+            });
+        }
         let gap = (8.0 * s) as i32;
         let (mut above, mut below) = (a.top - EDGE - gap, a.bottom() + EDGE + gap);
         if !w.area.beside {
-            blit(text, a.width as u32, a.height as u32, |pm| {
-                w.area.draw_over(pm)
-            });
-            put(text, a.left, a.top, a.width, a.height);
+            if paint != Paint::Bar {
+                put(text, (a.left, a.top), (a.width, a.height), |pm| {
+                    w.area.draw_over(pm)
+                });
+            }
         } else {
             let width = a.width.max((280.0 * s) as i32).min(work.right - work.left);
             if let Some((lines, h)) = w.area.beside(width as f32, s) {
@@ -214,31 +283,36 @@ fn show() {
                     above -= h + gap;
                     (above + gap).max(work.top)
                 };
-                blit(text, width as u32, h as u32, |pm| {
-                    draw_beside(pm, &lines, s)
-                });
-                put(text, x, y, width, h);
+                if paint != Paint::Bar {
+                    put(text, (x, y), (width, h), |pm| draw_beside(pm, &lines, s));
+                }
             } else {
                 let _ = unsafe { ShowWindow(text, SW_HIDE) };
             }
         }
 
+        // The row of buttons keeps its place when the menu opens.
+        let (row, menu) = w.area.bar_height(s);
+        let (row, menu) = (row.ceil() as i32, menu.ceil() as i32);
+        let over = above - row >= work.top;
+        let top = if over {
+            above - row
+        } else {
+            below.min(work.bottom - row).max(work.top)
+        };
+        let up = (over && top - menu >= work.top) || top + row + menu > work.bottom;
         let langs = reader().map_or_else(Vec::new, |r| (r.langs)(""));
         let room = (work.right - work.left) as f32 - 16.0 * s;
-        let bar = w.area.bar(&langs, room, s);
-        let (bw, bh) = (bar.width as i32, bar.height as i32);
-        let x = a.left.min(work.right - bw).max(work.left);
-        let y = if above - bh >= work.top {
-            above - bh
-        } else {
-            below.min(work.bottom - bh).max(work.top)
-        };
-        w.bar_at = (x, y);
+        let bar = w.area.bar(&langs, room, up, s);
+        let size = (bar.width as i32, bar.height as i32);
+        w.bar_at = (
+            a.left.min(work.right - size.0).max(work.left),
+            if up { top - menu } else { top },
+        );
         if w.bar_on {
-            blit(bar_window, bar.width, bar.height, |pm| {
+            put(bar_window, w.bar_at, size, |pm| {
                 draw_bar(pm, &bar, w.hover, s)
             });
-            put(bar_window, x, y, bw, bh);
         } else {
             let _ = unsafe { ShowWindow(bar_window, SW_HIDE) };
         }
@@ -252,45 +326,51 @@ fn tick() {
     let _ = unsafe { GetCursorPos(&mut p) };
     let changed = WATCH.with(|w| {
         let mut w = w.borrow_mut();
-        let Some(w) = w.as_mut() else { return false };
-        let reach = (48.0 * w.scale) as i32;
-        let within = |l: i32, t: i32, r: i32, b: i32| {
-            (l - reach..r + reach).contains(&p.x) && (t - reach..b + reach).contains(&p.y)
+        let Some(w) = w.as_mut().filter(|w| !w.hidden) else {
+            return false;
         };
-        let a = w.rect;
-        let on_bar = w.bar.as_ref().filter(|_| w.bar_on).is_some_and(|b| {
-            let (x, y) = w.bar_at;
-            within(x, y, x + b.width as i32, y + b.height as i32)
+        let within = |r: Rect, reach: i32| {
+            (r.left - reach..r.right() + reach).contains(&p.x)
+                && (r.top - reach..r.bottom() + reach).contains(&p.y)
+        };
+        let reach = (48.0 * w.scale) as i32;
+        let bar = w.bar.as_ref().filter(|_| w.bar_on).map(|b| Rect {
+            left: w.bar_at.0,
+            top: w.bar_at.1,
+            width: b.width as i32,
+            height: b.height as i32,
         });
-        if on_bar || within(a.left, a.top, a.right(), a.bottom()) || w.area.asks() {
+        let near = within(w.rect, reach) || bar.is_some_and(|b| within(b, reach));
+        if near {
             w.near = Instant::now();
         }
-        let on = w.near.elapsed() < LINGER;
-        let left = w.hover.is_some() && !on_bar;
-        if left {
-            w.hover = None;
+        let gone = w.near.elapsed() >= LINGER;
+        if gone {
+            w.area.close_menu();
         }
+        let left = !bar.is_some_and(|b| within(b, 0)) && w.hover.take().is_some();
+        let on = !gone || w.area.asks();
         std::mem::replace(&mut w.bar_on, on) != on || left
     });
     if changed {
-        show();
+        show(Paint::Bar);
     }
 }
 
 fn take_found() {
     let all = FOUND.lock().map(|mut f| std::mem::take(&mut *f));
     let run = RUN.load(Ordering::Relaxed);
-    let mut any = false;
+    let (mut any, mut text) = (false, false);
     WATCH.with(|w| {
         if let Some(w) = w.borrow_mut().as_mut() {
             for (_, found) in all.unwrap_or_default().into_iter().filter(|f| f.0 == run) {
-                w.area.found(found);
+                text |= w.area.found(found);
                 any = true;
             }
         }
     });
     if any {
-        show();
+        show(if text { Paint::Text } else { Paint::Bar });
     }
 }
 
@@ -313,7 +393,7 @@ fn press(lp: LPARAM) {
         Some(Todo::Close) => return close(),
         _ => {}
     }
-    show();
+    show(Paint::All);
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -330,7 +410,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 std::mem::replace(&mut w.hover, hit) != hit
             });
             if changed {
-                show();
+                show(Paint::Bar);
             }
         }
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },

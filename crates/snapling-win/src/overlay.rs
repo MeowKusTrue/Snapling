@@ -366,6 +366,7 @@ pub fn show(
         })
     });
     RETAKEN.set(0);
+    crate::live_area::suspend(true);
     with(pump);
     unsafe {
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
@@ -428,6 +429,7 @@ fn finish(hwnd: HWND, out: Option<Outcome>) {
         let _ = ShowWindow(hwnd, SW_HIDE);
         let _ = DeleteObject(s.back.into());
     }
+    crate::live_area::suspend(false);
     if let Some(cb) = s.on_done {
         cb(result);
     }

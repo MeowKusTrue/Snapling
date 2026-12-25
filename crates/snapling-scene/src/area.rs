@@ -8,7 +8,12 @@ use snapling_core::annotate::{Element, Kind};
 use tiny_skia::StrokeDash;
 
 /// Lines as last read, with their places.
-pub type Seen = Vec<(String, [u32; 4])>;
+#[derive(Default)]
+pub struct Seen {
+    pub lines: Option<Vec<(String, [u32; 4])>>,
+    /// Almost the same ones: another read tells whether the text has changed.
+    pub maybe: Option<Vec<(String, [u32; 4])>>,
+}
 
 /// What a press on the bar asks for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -21,6 +26,7 @@ pub enum Todo {
     Close,
 }
 
+const GAP: f32 = 6.0;
 const PLATE: [u8; 3] = [12, 16, 24];
 
 pub struct Area {
@@ -101,11 +107,21 @@ impl Area {
 
     /// The user has something to answer or to wait for: the bar does not hide.
     pub fn asks(&self) -> bool {
-        self.menu.is_some()
-            || matches!(
-                self.state,
-                State::Missing { .. } | State::Fetching { .. } | State::Failed { .. }
-            )
+        matches!(
+            self.state,
+            State::Missing { .. } | State::Fetching { .. } | State::Failed { .. }
+        )
+    }
+
+    pub fn close_menu(&mut self) {
+        self.menu = None;
+    }
+
+    /// Height of the bar and of its open menu with the gap.
+    pub fn bar_height(&self, s: f32) -> (f32, f32) {
+        let menu = self.menu.as_ref();
+        let menu = menu.map_or(0.0, |m| live::menu_size(m.len(), s).1 + GAP * s);
+        (live::H * s, menu)
     }
 
     pub fn press(&mut self, c: Option<Control>, langs: impl Fn(&str) -> Vec<LangRow>) -> Todo {
@@ -150,7 +166,8 @@ impl Area {
         Todo::Stay
     }
 
-    pub fn bar(&self, langs: &[LangRow], room: f32, s: f32) -> Bar {
+    /// `up`: the menu opens above the bar.
+    pub fn bar(&self, langs: &[LangRow], room: f32, up: bool, s: f32) -> Bar {
         let to = self
             .to
             .or_else(|| langs.iter().map(|r| r.lang).find(|l| l.code == self.target));
@@ -190,12 +207,14 @@ impl Area {
         bits.extend(live::lang_bit(None, to));
         bits.push(live::press(Control::Close, t("Закрыть")));
         live::fit(&mut bits, room, s);
-        let mut panel = Panel::new(bits, 0.0, 0.0, s);
-        let (mut width, mut height) = (panel.rect.width, panel.rect.height);
+        let (row, menu) = self.bar_height(s);
+        let top = if up { menu } else { 0.0 };
+        let mut panel = Panel::new(bits, 0.0, top, s);
+        let (mut width, mut height) = (panel.rect.width, panel.rect.bottom());
         if let Some(rows) = &self.menu {
-            panel.open(rows, to, 0.0, height as f32 + 6.0 * s, s);
+            panel.open(rows, to, 0.0, if up { 0.0 } else { row + GAP * s }, s);
             if let Some(m) = panel.menu {
-                (width, height) = (width.max(m.right()), m.bottom());
+                (width, height) = (width.max(m.right()), height.max(m.bottom()));
             }
         }
         Bar {
@@ -328,7 +347,7 @@ mod tests {
         let (text, height) = a.beside(300.0, 1.0).expect("text");
         assert!(text.len() == 2 && height >= 54);
         let press = |a: &mut Area, c| {
-            let bar = a.bar(&langs(""), 2000.0, 1.0);
+            let bar = a.bar(&langs(""), 2000.0, true, 1.0);
             let r = bar.buttons.iter().find(|b| b.1 == c).expect("button").0;
             let hit = bar.at(Point {
                 x: r.left + 2,
@@ -343,7 +362,7 @@ mod tests {
         assert_eq!(press(&mut a, Control::Beside), Todo::Stay);
         assert!(a.beside && !a.asks());
         assert_eq!(press(&mut a, Control::Lang), Todo::Stay);
-        assert!(a.asks());
+        assert!(a.menu.is_some());
         assert_eq!(press(&mut a, Control::SetLang(0)), Todo::Read(Act::Read));
         a.found(Found::Missing {
             what: "Модель".into(),
@@ -398,7 +417,7 @@ mod tests {
                 put(y, pm);
                 y += h as i32 + 8;
             }
-            let bar = a.bar(&langs(""), 900.0, 1.0);
+            let bar = a.bar(&langs(""), 900.0, false, 1.0);
             let mut pm = tiny_skia::Pixmap::new(bar.width, bar.height).unwrap();
             draw_bar(&mut pm.as_mut(), &bar, Some(Control::Pause), 1.0);
             put(y, pm);

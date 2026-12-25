@@ -231,37 +231,52 @@ pub(crate) fn follow(look: &Lookup, seen: &mut Seen, tell: Tell, stop: Stop) {
     said(translate(look, Some(seen), tell, stop), tell, stop);
 }
 
-/// Whether two reads show the same text in the same places; the reader slips on a moving picture.
-fn same_text(a: &Seen, b: &Seen) -> bool {
+type Read = Vec<(String, [u32; 4])>;
+
+/// Whether two reads show the same text in the same places, but for slips of the reader.
+fn alike(a: &Read, b: &Read) -> bool {
     let near = |a: [u32; 4], b: [u32; 4]| a[0].abs_diff(b[0]) < 12 && a[1].abs_diff(b[1]) < 12;
     a.len() == b.len()
         && a.iter()
             .zip(b)
-            .all(|((a, at), (b, bt))| near(*at, *bt) && same_line(a, b))
+            .all(|((a, at), (b, bt))| near(*at, *bt) && alike_line(a, b))
 }
 
-fn same_line(a: &str, b: &str) -> bool {
-    let plain = |s: &str| -> Vec<char> {
-        s.chars()
-            .filter(|c| c.is_alphanumeric())
-            .flat_map(char::to_lowercase)
-            .collect()
-    };
-    let digits = |s: &[char]| {
-        s.iter()
-            .copied()
-            .filter(|c| c.is_numeric())
-            .collect::<Vec<_>>()
-    };
+fn plain(line: &str) -> Vec<char> {
+    line.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn equal(a: &Read, b: &Read) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| plain(&a.0) == plain(&b.0))
+}
+
+fn alike_line(a: &str, b: &str) -> bool {
     let (a, b) = (plain(a), plain(b));
-    let long = a.len().max(b.len());
+    let (short, long) = (a.len().min(b.len()), a.len().max(b.len()));
     let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
-    let tail = a
-        .iter()
-        .rev()
-        .zip(b.iter().rev())
-        .take_while(|(x, y)| x == y);
-    a == b || (digits(&a) == digits(&b) && (head + tail.count()) * 10 >= long * 9)
+    let tail = a.iter().rev().zip(b.iter().rev());
+    let tail = tail.take(short - head).take_while(|(x, y)| x == y).count();
+    (head + tail) * 10 >= long * 9
+}
+
+/// Takes in a read; `true`: the text is new. One that only looks like the old text has to be read
+/// twice: it is a slip of the reader or a line still being typed.
+fn is_new(seen: &mut Seen, now: Read) -> bool {
+    let sure = seen.maybe.take().is_some_and(|m| equal(&m, &now));
+    if let Some(old) = seen.lines.as_ref().filter(|old| alike(old, &now)) {
+        if equal(old, &now) {
+            return false;
+        }
+        if !sure {
+            seen.maybe = Some(now);
+            return false;
+        }
+    }
+    seen.lines = Some(now);
+    true
 }
 
 fn translate(look: &Lookup, seen: Option<&mut Seen>, tell: Tell, stop: Stop) -> Result<(), String> {
@@ -279,15 +294,14 @@ fn translate(look: &Lookup, seen: Option<&mut Seen>, tell: Tell, stop: Stop) -> 
     let found = paddle::recognize_boxes(&models, &look.bgra, w, h, stop)?;
     let read = t0.elapsed();
     if let Some(seen) = seen {
-        let now: Seen = found
+        let now = found
             .iter()
             .filter(|(s, _)| s.chars().any(char::is_alphabetic))
             .cloned()
             .collect();
-        if !seen.is_empty() && same_text(seen, &now) {
+        if !is_new(seen, now) {
             return Ok(());
         }
-        *seen = now;
     }
     let mut placing = Placing::new(&look.bgra, w, h, found);
     let ways = snapling_translate::plan(&placing.texts, look.target);
@@ -356,19 +370,45 @@ fn translate(look: &Lookup, seen: Option<&mut Seen>, tell: Tell, stop: Stop) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::same_line;
+    use super::*;
 
     #[test]
     fn a_slip_of_the_reader_is_not_a_new_line() {
+        let read = |s: &str| -> Read {
+            let all = (!s.is_empty()).then(|| (s.to_string(), [10, 10, 300, 20]));
+            all.into_iter().collect()
+        };
+        let mut seen = Seen::default();
         let line = "The bridge is gone. We take the river.";
-        assert!(same_line(line, "The bridge is gone, We take the river"));
-        assert!(same_line(line, "The bridqe is gone. We take the river."));
-        assert!(!same_line(line, "Stay close and keep the light low."));
-        assert!(!same_line(
-            "Wave 12 is coming, get ready now",
-            "Wave 13 is coming, get ready now"
+        assert!(is_new(&mut seen, read(line)));
+        assert!(!is_new(
+            &mut seen,
+            read("The bridge is gone, We take the river")
         ));
-        assert!(!same_line("Yes", "No"));
+        assert!(!is_new(
+            &mut seen,
+            read("The bridqe is gone. We take the river.")
+        ));
+        assert!(!is_new(&mut seen, read(line)) && seen.maybe.is_none());
+        assert!(is_new(
+            &mut seen,
+            read("Stay close and keep the light low.")
+        ));
+        // Alike, but it stays: another line.
+        for (old, new) in [
+            ("The bridge is gone. We take the riv", line),
+            ("I can do this job now", "I can't do this job now"),
+            (
+                "Wave 12 is coming, get ready",
+                "Wave 13 is coming, get ready",
+            ),
+        ] {
+            assert!(is_new(&mut seen, read(old)));
+            assert!(!is_new(&mut seen, read(new)) && seen.maybe.is_some());
+            assert!(is_new(&mut seen, read(new)), "{new}");
+        }
+        assert!(is_new(&mut seen, read("Go!")) && is_new(&mut seen, read("Go! Go!")));
+        assert!(is_new(&mut seen, read("")) && !is_new(&mut seen, read("")));
     }
 }
 

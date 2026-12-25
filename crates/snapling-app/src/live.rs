@@ -423,7 +423,6 @@ fn watch_live() {
         .split(',')
         .map(|v| v.parse().unwrap())
         .collect();
-    let langs = |from: &str| langs(from);
     overlay::on_lookup(overlay::Reader {
         read,
         langs,
@@ -452,14 +451,39 @@ fn watch_live() {
         height: at[3],
     })
     .unwrap();
+    pump(20);
+    live_area::close();
+}
+
+#[cfg(all(test, windows))]
+fn pump(seconds: u64) {
     use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW};
     let t0 = Instant::now();
-    while t0.elapsed() < Duration::from_secs(20) {
+    while t0.elapsed() < Duration::from_secs(seconds) {
         let mut msg = MSG::default();
         while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
             unsafe { DispatchMessageW(&msg) };
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    live_area::close();
+}
+
+/// `SNAP_SRC=<png>`: the capture overlay over a picture, for a script on a desktop of its own.
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "opens the overlay"]
+fn overlay_live() {
+    use snapling_win::overlay;
+    let png = std::env::var("SNAP_SRC").expect("SNAP_SRC");
+    let img = crate::app_win::load_image(Path::new(&png)).unwrap();
+    overlay::init().unwrap();
+    overlay::on_lookup(overlay::Reader {
+        read,
+        langs,
+        copy: |_| true,
+        stop_fetch,
+    });
+    overlay::set_translate(true, "ru");
+    overlay::show(img, None, |_| {}).unwrap();
+    pump(24);
 }

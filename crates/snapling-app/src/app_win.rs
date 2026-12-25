@@ -1385,7 +1385,7 @@ pub fn settings_hooks() -> crate::settings::Hooks {
     }
 }
 
-fn load_image(path: &Path) -> Result<snapling_win::Image, String> {
+pub(crate) fn load_image(path: &Path) -> Result<snapling_win::Image, String> {
     let (bgra, width, height) = storage::load_bgra(path)?;
     Ok(snapling_win::Image {
         x: 0,

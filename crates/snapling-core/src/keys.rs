@@ -17,7 +17,7 @@ pub enum Key {
 }
 
 /// What the key pill shows right now.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Typed {
     pub text: String,
     typing: bool,
@@ -31,6 +31,25 @@ impl Typed {
             hide,
             ..Self::default()
         }
+    }
+
+    /// Plain typing, one line of text; otherwise the caps of a combo.
+    pub fn is_typing(&self) -> bool {
+        self.typing
+    }
+
+    /// The caps to draw: «Ctrl», «Shift», «S».
+    pub fn caps(&self) -> Vec<String> {
+        if self.typing {
+            return vec![self.text.clone()];
+        }
+        // The key itself may be a plus.
+        let (mods, key) = match self.text.strip_suffix('+') {
+            Some(mods) => (mods, "+"),
+            None => self.text.rsplit_once('+').unwrap_or(("", &self.text)),
+        };
+        let mods = mods.split('+').filter(|m| !m.is_empty());
+        mods.chain([key]).map(str::to_string).collect()
     }
 
     pub fn reset(&mut self) {
@@ -118,8 +137,11 @@ mod tests {
         };
         assert!(t.press(KeysMode::Shortcuts, m, Key::Char('s')));
         assert_eq!(t.text, "Ctrl+Shift+S");
+        assert_eq!(t.caps(), ["Ctrl", "Shift", "S"]);
+        assert!(t.press(KeysMode::Shortcuts, m, Key::Char('+')));
+        assert_eq!(t.caps(), ["Ctrl", "Shift", "+"]);
         assert!(t.press(KeysMode::Shortcuts, NONE, Key::Named("Esc".into())));
-        assert_eq!(t.text, "Esc");
+        assert_eq!((t.text.as_str(), t.caps().len()), ("Esc", 1));
         let win = Mods { win: true, ..NONE };
         t.press(KeysMode::Shortcuts, win, Key::Char(' '));
         assert_eq!(t.text, "Win+Space");

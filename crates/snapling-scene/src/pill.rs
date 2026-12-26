@@ -82,6 +82,129 @@ pub fn draw_pill(
     }
 }
 
+/// The keys pressed during a recording, letters `px` high: a plate with a cap for each, or with
+/// the text being typed. Premultiplied BGRA, width, height.
+pub fn draw_keys(caps: &[String], typing: bool, px: f32) -> Option<(Vec<u8>, u32, u32)> {
+    let f = &fonts().semibold;
+    let (cap_h, gap, pad) = (px * 2.1, px * 0.4, px * 0.5);
+    let widths: Vec<f32> = caps
+        .iter()
+        .map(|c| {
+            let w = text_w(f, c, px);
+            if typing { w } else { (w + px * 1.3).max(cap_h) }
+        })
+        .collect();
+    let inner = widths.iter().sum::<f32>() + gap * (caps.len().max(1) - 1) as f32;
+    let side = if typing { px * 0.9 } else { pad };
+    let (w, h) = (inner + side * 2.0, cap_h + pad * 2.0);
+    let (iw, ih) = (w.ceil() as u32, h.ceil() as u32);
+    let mut buf = vec![0u8; iw as usize * ih as usize * 4];
+    let mut pm = PixmapMut::from_bytes(&mut buf, iw, ih)?;
+    let id = Transform::identity();
+    let box_ = |pm: &mut PixmapMut<'_>, r: (f32, f32, f32, f32), rad: f32, c: [u8; 4]| {
+        if let Some(p) = rrect(r.0, r.1, r.2, r.3, rad) {
+            pm.fill_path(&p, &paint(c), FillRule::Winding, id, None);
+        }
+    };
+    box_(&mut pm, (0.0, 0.0, w, h), px * 0.7, [0x0C, 0x0C, 0x0E, 209]);
+    let mut x = side;
+    for (cap, cw) in caps.iter().zip(widths) {
+        let mid = pad + cap_h / 2.0;
+        if typing {
+            text(&mut pm, f, cap, x, mid, px, FG);
+        } else {
+            let edge = (px * 0.16).max(2.0);
+            let line = (px * 0.06).max(1.0);
+            let rad = px * 0.45;
+            // The foot of the cap, its light edge and its face.
+            box_(&mut pm, (x, pad, cw, cap_h), rad, [0x05, 0x05, 0x06, 255]);
+            let face = (x, pad, cw, cap_h - edge);
+            box_(&mut pm, face, rad, [0x55, 0x55, 0x5C, 255]);
+            let inside = (x + line, pad + line, cw - line * 2.0, face.3 - line * 2.0);
+            box_(&mut pm, inside, rad - line, [0x2B, 0x2B, 0x30, 255]);
+            let tw = text_w(f, cap, px);
+            let mid = mid - edge / 2.0;
+            text(&mut pm, f, cap, x + (cw - tw) / 2.0, mid, px, FG);
+        }
+        x += cw + gap;
+    }
+    Some((buf, iw, ih))
+}
+
+/// Size of the bar of a long shot at scale 1, and of its buttons: the mode, then «done».
+pub const LONG_SIZE: (f32, f32) = (536.0, 52.0);
+const LONG_BTN: [f32; 2] = [96.0, 84.0];
+const LONG_GAP: f32 = 8.0;
+
+/// Left edge and width of a button of the bar.
+fn long_rect(i: usize, s: f32) -> (f32, f32) {
+    let done = LONG_SIZE.0 - LONG_GAP - LONG_BTN[1];
+    let left = [done - LONG_GAP - LONG_BTN[0], done][i];
+    (left * s, LONG_BTN[i] * s)
+}
+
+/// Button of the bar under `x`: 0 the mode, 1 done.
+pub fn long_button(x: f32, s: f32) -> Option<usize> {
+    (0..2).find(|&i| {
+        let (left, w) = long_rect(i, s);
+        (left..left + w).contains(&x)
+    })
+}
+
+/// Bar of a long shot: what to do now, how many rows there are, and two buttons. `warn`: the
+/// place is lost.
+pub fn draw_long(
+    pm: &mut PixmapMut<'_>,
+    label: &str,
+    rows: &str,
+    buttons: [&str; 2],
+    warn: bool,
+    s: f32,
+) {
+    const WARN: [u8; 4] = [0xF2, 0xB8, 0x4B, 255];
+    let (w, h) = (pm.width() as f32, pm.height() as f32);
+    let id = Transform::identity();
+    if let Some(p) = rrect(0.5, 0.5, w - 1.0, h - 1.0, h / 2.0) {
+        let edge = if warn { [0xF2, 0xB8, 0x4B, 140] } else { HAIR };
+        pm.fill_path(&p, &paint(SURFACE), FillRule::Winding, id, None);
+        pm.stroke_path(&p, &paint(edge), &stroke(1.0), id, None);
+    }
+    let f = fonts();
+    let mid = h / 2.0;
+    let arrow = ["M 12 4 V 20", "M 7 15 L 12 20 L 17 15"];
+    let color = if warn { WARN } else { ORANGE };
+    icon(pm, &arrow, 25.0 * s, mid, 18.0 * s, color);
+    let right = long_rect(0, s).0 - 12.0 * s;
+    let rw = text_w(&f.mono, rows, 12.0 * s);
+    text(pm, &f.mono, rows, right - rw, mid, 12.0 * s, FG_MUTED);
+    let x = 44.0 * s;
+    let label = fit_text(&f.semibold, label, 13.5 * s, right - rw - 10.0 * s - x);
+    text(pm, &f.semibold, &label, x, mid, 13.5 * s, FG);
+    for (i, b) in buttons.into_iter().enumerate() {
+        let (left, bw) = long_rect(i, s);
+        let bh = 34.0 * s;
+        let (fill, ink) = if i == 1 {
+            (ORANGE, DARK)
+        } else {
+            ([0x2B, 0x2B, 0x2F, 255], FG)
+        };
+        if let Some(p) = rrect(left, mid - bh / 2.0, bw, bh, bh / 2.0) {
+            pm.fill_path(&p, &paint(fill), FillRule::Winding, id, None);
+        }
+        let b = fit_text(&f.semibold, b, 13.0 * s, bw - 12.0 * s);
+        let tw = text_w(&f.semibold, &b, 13.0 * s);
+        text(
+            pm,
+            &f.semibold,
+            &b,
+            left + (bw - tw) / 2.0,
+            mid,
+            13.0 * s,
+            ink,
+        );
+    }
+}
+
 /// Frame around what is being recorded: red corners and a thin outline, inside the 4 px band.
 pub fn draw_rec_frame(pm: &mut PixmapMut<'_>) {
     let (w, h) = (pm.width() as f32, pm.height() as f32);

@@ -399,10 +399,21 @@ pub(crate) fn toast_buttons(s: f32, kind: ToastKind) -> Vec<ToastButton> {
     }
 }
 
+/// Where the picture is on the cards that have one.
+pub fn toast_thumb(s: f32, kind: ToastKind) -> Option<Rect> {
+    let (gap, size) = match kind {
+        ToastKind::Shot { .. } => (12.0, SHOT_THUMB),
+        ToastKind::Video { .. } => (10.0, VIDEO_THUMB),
+        ToastKind::File => (10.0, TOAST_THUMB),
+        _ => return None,
+    };
+    Some(r(gap * s, gap * s, size.0 * s, size.1 * s))
+}
+
 /// The button under a point of the notification; the thumbnail of a shot opens the editor.
 pub fn toast_at(s: f32, kind: ToastKind, p: Point) -> Option<ToastAction> {
-    let thumb = r(12.0 * s, 12.0 * s, SHOT_THUMB.0 * s, SHOT_THUMB.1 * s);
-    if matches!(kind, ToastKind::Shot { .. }) && thumb.contains(p) {
+    let thumb = toast_thumb(s, kind).is_some_and(|r| r.contains(p));
+    if matches!(kind, ToastKind::Shot { .. }) && thumb {
         return Some(ToastAction::Editor);
     }
     toast_buttons(s, kind)

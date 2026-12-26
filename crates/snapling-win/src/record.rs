@@ -616,6 +616,17 @@ fn record(area: Rect, rec: Record, path: PathBuf, flags: &Flags) -> Result<Finis
             Sink::Mp4(made.map_err(|e| e.to_string())?)
         }
     };
+    let keys = (!mp4 && rec.keys != snapling_core::config::KeysMode::Off)
+        .then(|| {
+            crate::input_fx::Fx::start(&Record {
+                clicks: false,
+                zoom: false,
+                ..rec
+            })
+        })
+        .flatten();
+    let mut key_stamp = crate::input_fx::KeyStamp::default();
+    let shrink = w as f32 / snapling_core::record::gif_size(w, h).0 as f32;
     // The overlay has just closed: its last frame must not open the recording.
     std::thread::sleep(Duration::from_millis(150));
     mix.skip();
@@ -637,6 +648,9 @@ fn record(area: Rect, rec: Record, path: PathBuf, flags: &Flags) -> Result<Finis
             let from = Instant::now();
             while paused.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(30));
+                if let Some(fx) = &keys {
+                    fx.clear();
+                }
                 mix.skip();
             }
             held += from.elapsed();
@@ -645,7 +659,7 @@ fn record(area: Rect, rec: Record, path: PathBuf, flags: &Flags) -> Result<Finis
             continue;
         }
         let tick = Instant::now();
-        let frame = match grab(area.left, area.top, area.width, area.height, cursor) {
+        let mut frame = match grab(area.left, area.top, area.width, area.height, cursor) {
             Ok(f) => f,
             Err(e) => {
                 if last_grab.elapsed() >= GRAB_TIMEOUT {
@@ -657,6 +671,9 @@ fn record(area: Rect, rec: Record, path: PathBuf, flags: &Flags) -> Result<Finis
             }
         };
         last_grab = tick;
+        if let Some(fx) = &keys {
+            key_stamp.draw(fx, &mut frame, w, h, shrink);
+        }
         // From the last frame's start to this one's: the grab itself is not counted twice.
         let ms = tick.duration_since(prev).as_millis().max(1) as u32;
         prev = tick;
@@ -720,17 +737,35 @@ fn record(area: Rect, rec: Record, path: PathBuf, flags: &Flags) -> Result<Finis
 }
 
 const WHEEL_NOTCH: i32 = 120;
-const SCROLL_NOTCHES: i32 = 3;
+/// Between looks at the page.
+const LOOK: Duration = Duration::from_millis(40);
+/// Nothing new for this long after the wheel: the end of the page.
+const PAGE_END: Duration = Duration::from_millis(900);
 const SCROLL_WAIT: Duration = Duration::from_millis(180);
 /// Rows of a long shot, about 30 screens: the clipboard and most viewers give up beyond it.
 const MAX_ROWS: usize = 32_000;
 
-fn wheel_down() {
+/// A long shot in progress, shared with its bar.
+pub(crate) mod long {
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
+    /// The user turns the wheel.
+    pub static HAND: AtomicBool = AtomicBool::new(false);
+    /// 0 goes on, 1 done, 2 cancelled.
+    pub static END: AtomicU8 = AtomicU8::new(0);
+    pub static ROWS: AtomicUsize = AtomicUsize::new(0);
+    /// The view does not touch the page made so far.
+    pub static LOST: AtomicBool = AtomicBool::new(false);
+    /// The pointer left the area, so nothing is scrolled.
+    pub static AWAY: AtomicBool = AtomicBool::new(false);
+}
+
+/// `notches` above zero scroll down.
+fn wheel(notches: i32) {
     let input = INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
             mi: MOUSEINPUT {
-                mouseData: (-WHEEL_NOTCH * SCROLL_NOTCHES) as u32,
+                mouseData: (-WHEEL_NOTCH * notches) as u32,
                 dwFlags: MOUSEEVENTF_WHEEL,
                 ..Default::default()
             },
@@ -739,13 +774,14 @@ fn wheel_down() {
     unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
 }
 
-/// Scrolls the window under `area` and stitches it, on its own thread. Ends at the end of the
-/// page, on Esc, or when frames stop lining up. The result arrives through `done`.
+/// Stitches the window under `area` while it scrolls, on its own thread: by itself down to the
+/// end of the page, or after the wheel of the user until «done». `None`: cancelled.
 pub fn long_shot(
     area: Rect,
     notify: u32,
-    done: impl FnOnce(Result<Image, String>) + Send + 'static,
+    done: impl FnOnce(Result<Option<Image>, String>) + Send + 'static,
 ) {
+    reset_long(area.height as usize);
     std::thread::spawn(move || {
         let res = scroll_and_stitch(area);
         done(res);
@@ -753,44 +789,121 @@ pub fn long_shot(
     });
 }
 
-fn scroll_and_stitch(area: Rect) -> Result<Image, String> {
+fn scroll_and_stitch(area: Rect) -> Result<Option<Image>, String> {
     let mut home = POINT::default();
     let _ = unsafe { GetCursorPos(&mut home) };
     let res = stitch_page(area);
-    let _ = unsafe { SetCursorPos(home.x, home.y) };
+    if !long::HAND.load(Ordering::Relaxed) {
+        let _ = unsafe { SetCursorPos(home.x, home.y) };
+    }
     res
 }
 
-fn stitch_page(area: Rect) -> Result<Image, String> {
-    let _ = unsafe { SetCursorPos(area.left + area.width / 2, area.top + area.height / 2) };
+/// Called before the thread starts, so that its bar never shows the last shot.
+fn reset_long(rows: usize) {
+    long::HAND.store(false, Ordering::Relaxed);
+    long::END.store(0, Ordering::Relaxed);
+    long::ROWS.store(rows, Ordering::Relaxed);
+    long::LOST.store(false, Ordering::Relaxed);
+    long::AWAY.store(false, Ordering::Relaxed);
+}
+
+fn stitch_page(area: Rect) -> Result<Option<Image>, String> {
+    let centre = || unsafe {
+        let _ = SetCursorPos(area.left + area.width / 2, area.top + area.height / 2);
+    };
+    let over_page = || {
+        let mut p = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut p) };
+        area.contains(snapling_core::selection::Point { x: p.x, y: p.y })
+            && !crate::rec_ui::over_pill(p)
+    };
+    let escape = || unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) } != 0;
+    escape();
+    centre();
     std::thread::sleep(SCROLL_WAIT);
     let shot = || grab(area.left, area.top, area.width, area.height, false);
     let mut stitched = Stitcher::new(&shot()?, area.width as u32, area.height as u32);
+    // A step must leave a part of the old view on screen.
+    let mut notches = (area.height / 250).clamp(1, 3);
+    // When the wheel was turned, and when the page last moved after it.
+    let mut turned: Option<(Instant, Option<Instant>)> = None;
+    let mut was_hand = false;
+    let mut seen = Instant::now();
     while stitched.rows() < MAX_ROWS {
-        if unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) } < 0 {
-            break;
+        match long::END.load(Ordering::Relaxed) {
+            0 if escape() => return Ok(None),
+            0 => {}
+            1 => break,
+            _ => return Ok(None),
         }
-        wheel_down();
-        std::thread::sleep(SCROLL_WAIT);
-        let moved = matches!(stitched.add(&shot()?), Added::Grew(_));
-        if !moved && !grew(&mut stitched, &shot) {
-            break;
+        let hand = long::HAND.load(Ordering::Relaxed);
+        if was_hand && !hand {
+            centre();
+            std::thread::sleep(LOOK);
+            turned = None;
+        }
+        was_hand = hand;
+        let away = !hand && !over_page();
+        long::AWAY.store(away, Ordering::Relaxed);
+        if away {
+            turned = None;
+            seen = Instant::now();
+            std::thread::sleep(LOOK);
+            continue;
+        }
+        if !hand && turned.is_none() {
+            wheel(notches);
+            turned = Some((Instant::now(), None));
+        }
+        std::thread::sleep(LOOK);
+        // The screen may be away for a moment; what is stitched is worth the wait.
+        let view = match shot() {
+            Ok(v) => v,
+            Err(_) if seen.elapsed() < GRAB_TIMEOUT => continue,
+            Err(_) => break,
+        };
+        seen = Instant::now();
+        let added = stitched.add(&view);
+        long::ROWS.store(stitched.rows(), Ordering::Relaxed);
+        if hand {
+            long::LOST.store(added == Added::Lost, Ordering::Relaxed);
+            continue;
+        }
+        let Some((at, moved)) = turned.as_mut() else {
+            continue;
+        };
+        if matches!(added, Added::Grew(_)) {
+            long::LOST.store(false, Ordering::Relaxed);
+            *moved = Some(Instant::now());
+        }
+        match *moved {
+            // Smooth scrolling goes on for a while after the wheel.
+            Some(m) if m.elapsed() >= SCROLL_WAIT => turned = None,
+            Some(_) => {}
+            None if at.elapsed() < PAGE_END => {}
+            None if added != Added::Lost => break,
+            None if notches > 1 => {
+                // Too far at once: back, and in small steps from here.
+                wheel(-notches);
+                std::thread::sleep(PAGE_END);
+                notches = 1;
+                turned = None;
+            }
+            None => {
+                long::LOST.store(true, Ordering::Relaxed);
+                long::HAND.store(true, Ordering::Relaxed);
+            }
         }
     }
     let (bgra, width, height) = stitched.finish();
-    Ok(Image {
+    Ok(Some(Image {
         x: area.left,
         y: area.top,
         width,
         height,
         bgra,
-    })
-}
-
-/// Pages with smooth scrolling are still moving after the wait: looks again before giving up.
-fn grew(stitched: &mut Stitcher, shot: &impl Fn() -> Result<Vec<u8>, String>) -> bool {
-    std::thread::sleep(SCROLL_WAIT);
-    shot().is_ok_and(|f| matches!(stitched.add(&f), Added::Grew(_)))
+    }))
 }
 
 #[cfg(test)]
@@ -933,6 +1046,57 @@ mod live {
             done.sound_errors,
             path.display()
         );
+    }
+
+    /// `SNAP_AREA=l,t,w,h SNAP_OUT=<dir> [SNAP_HAND=1] cargo test -p snapling-win long_live --
+    /// --ignored --nocapture`: a long shot of the window there, by itself or by a «hand» that also
+    /// goes back.
+    #[test]
+    #[ignore]
+    fn long_live() {
+        use super::*;
+        crate::set_dpi_aware();
+        let n: Vec<i32> = std::env::var("SNAP_AREA")
+            .unwrap()
+            .split(',')
+            .map(|v| v.trim().parse().unwrap())
+            .collect();
+        let area = Rect {
+            left: n[0],
+            top: n[1],
+            width: n[2],
+            height: n[3],
+        };
+        reset_long(area.height as usize);
+        let hand = std::env::var_os("SNAP_HAND").is_some();
+        if hand {
+            long::HAND.store(true, Ordering::Relaxed);
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(500));
+                for turn in [1, 1, 1, -1, -1, 1, 1, 1, 1, 1] {
+                    wheel(turn);
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+                long::END.store(1, Ordering::Relaxed);
+            });
+        }
+        let img = scroll_and_stitch(area).unwrap().unwrap();
+        let lost = long::LOST.load(Ordering::Relaxed);
+        println!("{}x{}, lost {lost}", img.width, img.height);
+        snapling_core::storage::save_bgra(
+            &img.bgra,
+            img.width,
+            img.height,
+            std::path::Path::new(&std::env::var_os("SNAP_OUT").unwrap()),
+            std::path::Path::new(if hand {
+                "long_by_hand"
+            } else {
+                "long_by_itself"
+            }),
+            snapling_core::config::Format::Png,
+            90,
+        )
+        .unwrap();
     }
 
     fn area_640() -> snapling_core::selection::Rect {

@@ -9,6 +9,7 @@ use snapling_core::i18n::{t, tf};
 use snapling_core::preset::Preset;
 use snapling_core::selection::{Point, Rect};
 use snapling_core::sound::{self, Sound};
+use snapling_core::table;
 use snapling_core::{annotate, history, mem, storage};
 use snapling_scene::{MemoryCard, MenuIcon, MenuRow, MenuThumb, ToastAction, ToastKind};
 use snapling_win::overlay::Outcome;
@@ -56,7 +57,7 @@ const LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
 const CONFIG_POLL_MS: u32 = 400;
 
 /// Result of a long shot, from its thread.
-type LongDone = (Result<snapling_win::Image, String>, String);
+type LongDone = (Result<Option<snapling_win::Image>, String>, String);
 static LONG_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LONG_SHOT: Mutex<Option<LongDone>> = Mutex::new(None);
 /// What «Compress» or «GIF» made: the file, its size, whether it is a GIF, the second a GIF was
@@ -902,6 +903,7 @@ fn notify(
     let app = app.to_string();
     let file = saved.is_some();
     let path = move || saved.as_ref().and_then(|s| s.lock().ok()?.clone());
+    let source = path.clone();
     let (kind, sub) = match (video, path()) {
         (Some(secs), Some(p)) => {
             let kind = video_kind(&p, copied && note.is_empty(), Some(secs));
@@ -953,6 +955,29 @@ fn notify(
             _ => {}
         }),
     );
+    snapling_win::toast::draggable(Box::new(move |img| source().or_else(|| drag_copy(img?))));
+}
+
+/// A shot that is saved nowhere, as a file to drag out; the folder is emptied at the next start.
+fn drag_copy(img: &snapling_win::Image) -> Option<PathBuf> {
+    let now = history::time_string(snapling_win::local_stamp()).replace(':', "-");
+    let dir = edit_dir();
+    let name = PathBuf::from(format!("Snapling {now}"));
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| e.to_string())
+        .and_then(|()| {
+            storage::save_bgra(
+                &img.bgra,
+                img.width,
+                img.height,
+                &dir,
+                &name,
+                snapling_core::config::Format::Png,
+                90,
+            )
+        })
+        .inspect_err(|e| warn!("drag: {e}"))
+        .ok()
 }
 
 /// Where an upload goes, without a path or a login.
@@ -1106,8 +1131,16 @@ pub(crate) fn models_dir() -> PathBuf {
     app_dir("LOCALAPPDATA").join("models")
 }
 
-/// Text of a shot. Missing PaddleOCR model → asks before downloading; refused → Windows OCR.
 fn read_text(img: &snapling_win::Image, lang: &str, paddle: bool) -> Result<String, String> {
+    read_words(img, lang, paddle).map(|r| r.0)
+}
+
+/// Text of a shot and the places of its words. Missing PaddleOCR model → asks before downloading; refused → Windows OCR.
+fn read_words(
+    img: &snapling_win::Image,
+    lang: &str,
+    paddle: bool,
+) -> Result<(String, Vec<table::Word>), String> {
     use snapling_translate::paddle as engine;
     let models = models_dir();
     let windows = || snapling_win::ocr::recognize(&img.bgra, img.width, img.height, lang);
@@ -1149,22 +1182,24 @@ fn translate(img: snapling_win::Image) {
             }
         };
         remember_text(&img, &text);
-        text_window(&text, "--translate");
+        text_window(&text, "--translate", None);
     });
 }
 
-/// The text window process; it deletes the file after reading.
-fn text_window(text: &str, mode: &str) {
+/// The text window process; it deletes the files after reading. `table`: the same text as cells.
+fn text_window(text: &str, mode: &str, table: Option<&str>) {
     let nanos = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let path = edit_dir().join(format!("{nanos}.txt"));
     let started = std::fs::create_dir_all(edit_dir())
         .and_then(|()| std::fs::write(&path, text))
+        .and_then(|()| table.map_or(Ok(()), |t| std::fs::write(path.with_extension("tsv"), t)))
         .and_then(|()| std::env::current_exe())
         .and_then(|exe| std::process::Command::new(exe).arg(mode).arg(&path).spawn());
     if let Err(e) = started {
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("tsv"));
         error!("translate window: {e}");
         snapling_win::warn(&tf(
             "Не удалось открыть окно перевода.
@@ -1337,7 +1372,7 @@ pub fn settings_hooks() -> crate::settings::Hooks {
         snipping_owns: snapling_win::snipping_owns_printscreen,
         free_printscreen: snapling_win::free_printscreen,
         models: models_dir(),
-        can_update: std::env::current_exe().is_ok_and(|e| crate::portable_dir(&e).is_none()),
+        can_update: true,
         gallery: history_hooks,
         run_update: |setup| {
             if snapling_win::Busy::any() {
@@ -1415,6 +1450,7 @@ pub fn history_hooks() -> crate::history_ui::Hooks {
         copy_image: |path| snapling_win::copy_image(&load_image(path)?),
         copy_text: snapling_win::copy_text,
         copy_file: snapling_win::copy_file,
+        drag_file: Some(snapling_win::drag_file),
         edit: |path, app| {
             if let Some(saved) = snapling_core::project::find(path) {
                 let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -1929,6 +1965,7 @@ fn notify_video(title: &str, file: PathBuf, clip: bool, secs: Option<u32>, frame
     } else {
         (None, ToastKind::File)
     };
+    let source = file.clone();
     snapling_win::toast::show(
         img,
         kind,
@@ -1943,6 +1980,7 @@ fn notify_video(title: &str, file: PathBuf, clip: bool, secs: Option<u32>, frame
             _ => {}
         }),
     );
+    snapling_win::toast::draggable(Box::new(move |_| Some(source.clone())));
 }
 
 /// Starts, restarts or stops the replay to match the config, and its badge.
@@ -2529,7 +2567,8 @@ fn finish_jobs() {
     if let Some((res, app)) = long {
         snapling_win::rec_ui::hide();
         match res {
-            Ok(img) => {
+            Ok(None) => info!("long shot cancelled"),
+            Ok(Some(img)) => {
                 info!("long shot {}x{}", img.width, img.height);
                 deliver(img, Instant::now(), app, "long", false);
             }
@@ -2697,13 +2736,13 @@ fn recognize(img: snapling_win::Image) {
     let (paddle, panel) = (OCR_PADDLE.get(), OCR_PANEL.get());
     std::thread::spawn(move || {
         let t0 = Instant::now();
-        match read_text(&img, &lang, paddle) {
-            Ok(text) if text.trim().is_empty() => {
+        match read_words(&img, &lang, paddle) {
+            Ok((text, _)) if text.trim().is_empty() => {
                 info!("ocr: no text");
                 play(Sound::Error);
                 NO_TEXT.store(true, Ordering::Relaxed);
             }
-            Ok(text) => {
+            Ok((text, words)) => {
                 info!(
                     "ocr: {} chars in {} ms",
                     text.chars().count(),
@@ -2718,7 +2757,8 @@ fn recognize(img: snapling_win::Image) {
                     }
                 }
                 if panel {
-                    text_window(&text, "--text");
+                    let cells = table::table(&words).map(|t| table::tsv(&t));
+                    text_window(&text, "--text", cells.as_deref());
                 }
             }
             Err(e) => {
@@ -2829,14 +2869,31 @@ pub(crate) fn run_update(setup: &Path, relaunch: bool) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const NO_WINDOW: u32 = 0x0800_0000;
     std::fs::File::open(setup).map_err(|e| e.to_string())?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let portable = crate::portable_dir(&exe).is_some();
+    // Unpacked while everything still works: a bad archive closes nothing.
+    let fresh = portable.then(|| unpack(setup)).transpose()?;
     // The installer refuses while the tray runs and cannot replace a running exe: the
     // others go first, this process leaves only after the installer has started.
     let others = format!("PID ne {}", std::process::id());
     let _ = std::process::Command::new("taskkill")
-        .args(["/F", "/IM", "snapling.exe", "/FI", &others])
+        .args(["/F", "/IM"])
+        // A portable copy may have another name.
+        .arg(exe.file_name().unwrap_or("snapling.exe".as_ref()))
+        .args(["/FI", &others])
         .creation_flags(NO_WINDOW)
         .status();
     std::thread::sleep(std::time::Duration::from_millis(500));
+    if let Some(fresh) = fresh {
+        replace_files(&fresh, &exe)?;
+        if relaunch && let Err(e) = std::process::Command::new(&exe).spawn() {
+            // Not allowed to run here: the old one goes back to its place.
+            let _ = std::fs::remove_file(&exe);
+            let _ = std::fs::rename(old_exe(&exe), &exe);
+            return Err(e.to_string());
+        }
+        std::process::exit(0);
+    }
     match std::process::Command::new(setup)
         .args([
             "/VERYSILENT",
@@ -2852,9 +2909,90 @@ pub(crate) fn run_update(setup: &Path, relaunch: bool) -> Result<(), String> {
     }
 }
 
+/// The folder of a portable version from its archive; the program in it has started once.
+fn unpack(zip: &Path) -> Result<PathBuf, String> {
+    use std::os::windows::process::CommandExt;
+    const NO_WINDOW: u32 = 0x0800_0000;
+    let to = zip.with_extension("new");
+    let _ = std::fs::remove_dir_all(&to);
+    std::fs::create_dir_all(&to).map_err(|e| e.to_string())?;
+    // Part of Windows since 10; by its full path, so that nothing else is run in its place.
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let done = std::process::Command::new(Path::new(&root).join(r"System32\tar.exe"))
+        .arg("-xf")
+        .arg(zip)
+        .arg("-C")
+        .arg(&to)
+        .creation_flags(NO_WINDOW)
+        .status();
+    let dir = to.join("Snapling");
+    let works = done.is_ok_and(|s| s.success())
+        && std::process::Command::new(dir.join("snapling.exe"))
+            .arg("--version")
+            .status()
+            .is_ok_and(|s| s.success());
+    if works {
+        Ok(dir)
+    } else {
+        Err(t("Архив обновления не распаковался").into())
+    }
+}
+
+/// Where the program goes while a new one takes its place: a running exe can only be renamed.
+fn old_exe(exe: &Path) -> PathBuf {
+    exe.with_extension("old")
+}
+
+/// Puts the new portable files over the old ones; settings in `data` are not touched. When the
+/// program itself cannot be replaced, the old one is back in its place.
+fn replace_files(fresh: &Path, exe: &Path) -> Result<(), String> {
+    let old = old_exe(exe);
+    let _ = std::fs::remove_file(&old);
+    let fail = |e: std::io::Error| {
+        tf(
+            "Не удалось заменить файлы в папке программы ({e})",
+            &[("e", &e)],
+        )
+    };
+    // Whole and on the disk before the old one moves: power may go at any moment.
+    let part = exe.with_extension("part");
+    let copied = std::fs::copy(fresh.join("snapling.exe"), &part).and_then(|_| {
+        let file = std::fs::OpenOptions::new().write(true).open(&part)?;
+        file.sync_all()
+    });
+    if let Err(e) = copied.and_then(|()| std::fs::rename(exe, &old)) {
+        let _ = std::fs::remove_file(&part);
+        return Err(fail(e));
+    }
+    if let Err(e) = std::fs::rename(&part, exe) {
+        let _ = std::fs::rename(&old, exe);
+        return Err(fail(e));
+    }
+    let dir = exe.parent().unwrap_or(exe);
+    for name in ["LICENSE.txt", "THIRD_PARTY_NOTICES.md"] {
+        let _ = std::fs::copy(fresh.join(name), dir.join(name));
+    }
+    Ok(())
+}
+
+/// After an update: the old program can be deleted only once it has left, so this also waits for
+/// it to let go of the hotkeys.
+fn drop_old_exe() {
+    let Ok(old) = std::env::current_exe().map(|e| old_exe(&e)) else {
+        return;
+    };
+    for _ in 0..50 {
+        if !old.exists() || std::fs::remove_file(&old).is_ok() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 pub fn run() {
     snapling_win::set_dpi_aware();
     init_log();
+    drop_old_exe();
     // `SNAP_SECOND` lets a debug build run beside the installed one.
     let second = cfg!(debug_assertions) && std::env::var_os("SNAP_SECOND").is_some();
     if !second && !snapling_win::single_instance() {
@@ -3241,4 +3379,33 @@ pub fn run() {
     }
     crate::update_win::on_exit();
     info!("exit");
+}
+
+#[cfg(test)]
+mod portable_tests {
+    use super::*;
+
+    #[test]
+    fn portable_files_change_places() {
+        let dir = std::env::temp_dir().join(format!("snapling-swap-{}", std::process::id()));
+        let fresh = dir.join("fresh");
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        std::fs::create_dir_all(&fresh).unwrap();
+        // The user may have given the program another name.
+        let exe = dir.join("my snap.exe");
+        std::fs::write(&exe, "old").unwrap();
+        std::fs::write(dir.join("data/config.toml"), "mine").unwrap();
+        let read = |p: &Path| std::fs::read_to_string(p).unwrap();
+        // Nothing to put in its place: the old one stays.
+        assert!(replace_files(&fresh, &exe).is_err());
+        assert_eq!(read(&exe), "old");
+        std::fs::write(fresh.join("snapling.exe"), "new").unwrap();
+        std::fs::write(fresh.join("LICENSE.txt"), "text").unwrap();
+        replace_files(&fresh, &exe).unwrap();
+        assert_eq!(read(&exe), "new");
+        assert_eq!(read(&old_exe(&exe)), "old");
+        assert_eq!(read(&dir.join("LICENSE.txt")), "text");
+        assert_eq!(read(&dir.join("data/config.toml")), "mine");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

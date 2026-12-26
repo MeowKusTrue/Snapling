@@ -239,7 +239,11 @@ pub fn run_pin(path: &Path) {
 }
 
 /// OCR has one engine here: PaddleOCR, its model fetched on first use.
-fn read_text(bgra: &[u8], width: u32, height: u32) -> Result<String, String> {
+fn read_words(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<(String, Vec<snapling_core::table::Word>), String> {
     let models = models_dir();
     // The user asked for text: the model (~11 MB, once) comes without a question.
     if !paddle::installed(&models) {
@@ -250,8 +254,8 @@ fn read_text(bgra: &[u8], width: u32, height: u32) -> Result<String, String> {
 }
 
 fn recognize(cfg: &Config, img: &Shot, translate: bool) {
-    let text = match read_text(&img.bgra, img.width, img.height) {
-        Ok(t) if t.trim().is_empty() => return play(cfg, Sound::Error),
+    let (text, words) = match read_words(&img.bgra, img.width, img.height) {
+        Ok((t, _)) if t.trim().is_empty() => return play(cfg, Sound::Error),
         Ok(t) => t,
         Err(e) => return fail(cfg, &tf("Не удалось распознать текст.\n{e}", &[("e", &e)])),
     };
@@ -268,6 +272,10 @@ fn recognize(cfg: &Config, img: &Shot, translate: bool) {
     let flag = if translate { "--translate" } else { "--text" };
     let opened = temp_file("txt").and_then(|path| {
         std::fs::write(&path, &text).map_err(|e| e.to_string())?;
+        if let Some(t) = snapling_core::table::table(&words).filter(|_| !translate) {
+            let cells = snapling_core::table::tsv(&t);
+            std::fs::write(path.with_extension("tsv"), cells).map_err(|e| e.to_string())?;
+        }
         spawn_self(flag, &path)
     });
     if let Err(e) = opened {
@@ -858,6 +866,7 @@ pub fn history_hooks() -> crate::history_ui::Hooks {
         },
         copy_text: unix::copy_text,
         copy_file: unix::copy_file,
+        drag_file: None,
         edit: |path, _| {
             if let Some(saved) = snapling_core::project::find(path) {
                 return spawn_self("--edit", &saved);
@@ -876,7 +885,7 @@ pub fn history_hooks() -> crate::history_ui::Hooks {
         pin: |path| spawn_self("--pin", path),
         recognize: |path| {
             let (bgra, w, h) = storage::load_bgra(path)?;
-            read_text(&bgra, w, h)
+            read_words(&bgra, w, h).map(|r| r.0)
         },
         open_folder: || match save_dir(&config().save).and_then(|d| storage::prepare_dir(&d)) {
             Ok(d) => unix::open(&d),

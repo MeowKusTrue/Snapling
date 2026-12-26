@@ -3,8 +3,11 @@
 
 use crate::{Image, dib_header};
 use snapling_core::config::Corner;
-use snapling_scene::{Toast, ToastAction, ToastKind, draw_toast, toast_at, toast_size};
+use snapling_scene::{
+    Toast, ToastAction, ToastKind, draw_toast, toast_at, toast_size, toast_thumb,
+};
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -32,6 +35,8 @@ use windows::core::{PCWSTR, w};
 const MARGIN: f32 = 16.0;
 
 type OnClick = Box<dyn FnOnce(ToastAction, Option<Image>)>;
+/// The file behind the picture of a card, written when there is none yet.
+type FileOf = Box<dyn Fn(Option<&Image>) -> Option<PathBuf>>;
 
 /// Corner, monitor and the dropped position of `Corner::Free`.
 static PLACE: Mutex<(Corner, i32, Option<[i32; 2]>)> = Mutex::new((Corner::BottomRight, -1, None));
@@ -46,6 +51,9 @@ struct State {
     scale: f32,
     hover: Option<ToastAction>,
     on_click: OnClick,
+    file: Option<FileOf>,
+    /// The pointer is on a picture that can be dragged out.
+    hint: bool,
 }
 
 thread_local! {
@@ -208,6 +216,8 @@ pub fn show(img: Option<Image>, kind: ToastKind, title: String, sub: String, on_
             scale,
             hover: None,
             on_click,
+            file: None,
+            hint: false,
         })
     });
     render(hwnd);
@@ -217,6 +227,45 @@ pub fn show(img: Option<Image>, kind: ToastKind, title: String, sub: String, on_
         let _ = KillTimer(Some(hwnd), 2);
     }
     arm(hwnd, kind);
+}
+
+/// The picture of the card just shown can be dragged into a chat or a folder as a file.
+pub fn draggable(file: FileOf) {
+    STATE.with(|s| {
+        if let Some(s) = s.borrow_mut().as_mut() {
+            s.file = Some(file);
+        }
+    });
+}
+
+/// The point of the window is on a picture that gives a file.
+fn on_picture(p: snapling_core::selection::Point) -> bool {
+    STATE.with(|s| {
+        s.borrow().as_ref().is_some_and(|s| {
+            s.file.is_some() && toast_thumb(s.scale, s.kind).is_some_and(|r| r.contains(p))
+        })
+    })
+}
+
+/// Hands the file over to the window under the pointer; returns when the button is released.
+fn drag_out(hwnd: HWND) {
+    let path = STATE.with(|s| {
+        let s = s.borrow();
+        let s = s.as_ref()?;
+        s.file.as_ref()?(s.img.as_ref())
+    });
+    unsafe {
+        let _ = KillTimer(Some(hwnd), 1);
+    }
+    let dropped = path.map_or(Ok(false), |p| crate::drag_file(&p));
+    if let Err(e) = dropped {
+        let title = snapling_core::i18n::t("Не удалось перетащить файл");
+        message(title.into(), e, true);
+    } else if dropped == Ok(true) {
+        hide(hwnd);
+    } else if let Some(kind) = STATE.with(|s| s.borrow().as_ref().map(|s| s.kind)) {
+        arm(hwnd, kind);
+    }
 }
 
 /// Starts the timer of `kind` over.
@@ -237,11 +286,15 @@ fn arm(hwnd: HWND, kind: ToastKind) {
     }
 }
 
-fn set_hover(hwnd: HWND, hover: Option<ToastAction>) {
+fn set_hover(hwnd: HWND, hover: Option<ToastAction>, hint: bool) {
     let changed = STATE.with(|s| {
-        s.borrow_mut()
-            .as_mut()
-            .is_some_and(|s| std::mem::replace(&mut s.hover, hover) != hover)
+        s.borrow_mut().as_mut().is_some_and(|s| {
+            let old = (
+                std::mem::replace(&mut s.hover, hover),
+                std::mem::replace(&mut s.hint, hint),
+            );
+            old != (hover, hint)
+        })
     });
     if changed {
         render(hwnd);
@@ -447,7 +500,11 @@ fn render(hwnd: HWND) {
             let toast = Toast {
                 scale: s.scale,
                 title: &s.title,
-                sub: &s.sub,
+                sub: if s.hint {
+                    snapling_core::i18n::t("Тяните в чат или папку")
+                } else {
+                    &s.sub
+                },
                 shot: s.img.as_ref().map(|i| (&i.bgra[..], i.width, i.height)),
                 hover: s.hover,
                 kind: s.kind,
@@ -499,6 +556,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             if let Some((from, corner, moved)) = DRAG.get() {
                 let now = cursor_pos();
                 let (dx, dy) = (now.x - from.x, now.y - from.y);
+                let start = snapling_core::selection::Point {
+                    x: from.x - corner.x,
+                    y: from.y - corner.y,
+                };
+                if !moved && dx.abs() + dy.abs() > 4 && on_picture(start) {
+                    DRAG.set(None);
+                    let _ = unsafe { ReleaseCapture() };
+                    drag_out(hwnd);
+                    return LRESULT(0);
+                }
                 if moved || dx.abs() + dy.abs() > 4 {
                     DRAG.set(Some((from, corner, true)));
                     unsafe {
@@ -523,11 +590,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 dwHoverTime: 0,
             };
             let _ = unsafe { TrackMouseEvent(&mut track) };
-            set_hover(hwnd, action_at(lp));
+            set_hover(hwnd, action_at(lp), on_picture(crate::lparam_point(lp)));
         }
         // The full life again after the pointer leaves.
         WM_MOUSELEAVE => {
-            set_hover(hwnd, None);
+            set_hover(hwnd, None, false);
             if let Some(kind) = STATE.with(|s| s.borrow().as_ref().map(|s| s.kind)) {
                 arm(hwnd, kind);
             }

@@ -67,10 +67,18 @@ const MIN_OVERLAP: usize = 16;
 /// Rows that may differ inside an overlap: a blinking caret, a playing animation.
 const MISS_RATE: usize = 20;
 
+/// The second look allows this many, but only for frames that share a good part of the view.
+const ROUGH_RATE: usize = 7;
+
+/// Whole pixels at a time: a frame is hashed many times a second.
 fn row_hash(row: &[u8]) -> u64 {
-    row.iter().fold(0xcbf29ce484222325, |h, b| {
-        (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
-    })
+    row.as_chunks::<4>()
+        .0
+        .iter()
+        .fold(0xcbf29ce484222325, |h: u64, px| {
+            let h = (h ^ u64::from(u32::from_le_bytes(*px))).wrapping_mul(0x100000001b3);
+            h ^ (h >> 29)
+        })
 }
 
 /// A shot of equal width that grows down as the page scrolls. Rows that stay put, sticky headers
@@ -79,6 +87,8 @@ pub struct Stitcher {
     width: usize,
     height: usize,
     out: Vec<u8>,
+    /// Hash of every row of `out`.
+    page: Vec<u64>,
     last: Vec<u64>,
 }
 
@@ -88,6 +98,8 @@ pub enum Added {
     Grew(usize),
     /// The picture did not move: the end of the page.
     Same,
+    /// Scrolled back to what is already there.
+    Back,
     /// No overlap: it scrolled too far or the page changed.
     Lost,
 }
@@ -107,9 +119,11 @@ impl Stitcher {
             width: width as usize,
             height: height as usize,
             out: bgra.to_vec(),
+            page: Vec::new(),
             last: Vec::new(),
         };
         s.last = s.hashes(bgra);
+        s.page.clone_from(&s.last);
         s
     }
 
@@ -140,25 +154,80 @@ impl Stitcher {
             .take_while(|(a, b)| a == b)
             .count();
         let end = h - bottom;
+        if self.known(&next[top..end]) {
+            return Added::Back;
+        }
         let Some(shift) = self.find_shift(&next, top, end) else {
-            return Added::Lost;
+            // Something moves on a page that stands still: a video, a caret.
+            let other = self.last.iter().zip(&next).filter(|(a, b)| a != b).count();
+            return if other * 4 <= h {
+                Added::Same
+            } else {
+                Added::Lost
+            };
         };
         let row = self.width * 4;
         self.out.truncate(self.out.len() - bottom * row);
         self.out.extend_from_slice(&bgra[(end - shift) * row..]);
+        self.page.truncate(self.page.len() - bottom);
+        self.page.extend_from_slice(&next[end - shift..]);
         self.last = next;
         Added::Grew(shift)
     }
 
-    /// Smallest move down that lines the scrolled part of two frames up.
+    /// The scrolled part of a frame lies whole inside the page made so far.
+    fn known(&self, band: &[u64]) -> bool {
+        let n = band.len();
+        if n < MIN_OVERLAP * 2 || n > self.page.len() {
+            return false;
+        }
+        let (body, tail) = band.split_at(n - MIN_OVERLAP);
+        // A frame that went down has new rows at its end: those must match without a miss.
+        (0..=self.page.len() - n).rev().any(|at| {
+            let part = &self.page[at..at + n];
+            part[body.len()..] == *tail
+                && body.iter().zip(part).filter(|(a, b)| a != b).count() * 50 <= n
+        })
+    }
+
+    /// Smallest move down that lines the scrolled part of two frames up; when none is close,
+    /// the best of the rough ones.
     fn find_shift(&self, next: &[u64], top: usize, end: usize) -> Option<usize> {
         let band = end.checked_sub(top)?;
-        (1..band.saturating_sub(MIN_OVERLAP) + 1).find(|&shift| {
-            let overlap = band - shift;
-            let misses = (0..overlap)
+        let misses = |shift: usize, limit: usize| {
+            (0..band - shift)
                 .filter(|i| self.last[top + shift + i] != next[top + i])
-                .count();
-            misses * MISS_RATE <= overlap
+                .take(limit + 1)
+                .count()
+        };
+        let close = (1..band.saturating_sub(MIN_OVERLAP) + 1).find(|&shift| {
+            let overlap = band - shift;
+            let limit = overlap / MISS_RATE;
+            // A few empty rows line up with anything.
+            misses(shift, limit) <= limit
+                && (overlap * 4 >= band || {
+                    let rows = &next[top..top + overlap];
+                    rows.iter().collect::<std::collections::HashSet<_>>().len() >= 4
+                })
+        });
+        close.or_else(|| {
+            (1..(band * 3 / 4).min(band.saturating_sub(MIN_OVERLAP) + 1))
+                .filter_map(|shift| {
+                    let overlap = band - shift;
+                    let limit = overlap / ROUGH_RATE;
+                    let n = misses(shift, limit);
+                    let same = (0..overlap).map(|i| (self.last[top + shift + i], next[top + i]));
+                    let mut rows: Vec<u64> = same.filter(|r| r.0 == r.1).map(|r| r.0).collect();
+                    // Mostly empty places line up with each other too.
+                    let varied = n <= limit && {
+                        rows.sort_unstable();
+                        rows.dedup();
+                        rows.len() >= 4
+                    };
+                    varied.then_some((n * 1000 / overlap, shift))
+                })
+                .min()
+                .map(|(_, shift)| shift)
         })
     }
 
@@ -227,6 +296,39 @@ mod tests {
         let mut s = Stitcher::new(&view(0, w, h, 0, 0), w as u32, h as u32);
         assert_eq!(s.add(&view(5000, w, h, 0, 0)), Added::Lost);
         assert_eq!(s.rows(), 100);
+    }
+
+    #[test]
+    fn going_back_adds_nothing_and_the_page_goes_on() {
+        let (w, h) = (40, 200);
+        let mut s = Stitcher::new(&view(0, w, h, 0, 0), w as u32, h as u32);
+        for at in [100, 200, 300] {
+            assert_eq!(s.add(&view(at, w, h, 0, 0)), Added::Grew(100));
+        }
+        assert_eq!(s.add(&view(40, w, h, 0, 0)), Added::Back);
+        assert_eq!(s.add(&view(900, w, h, 0, 0)), Added::Lost);
+        assert_eq!(s.add(&view(280, w, h, 0, 0)), Added::Back);
+        assert_eq!(s.add(&view(380, w, h, 0, 0)), Added::Grew(80));
+        let (px, _, rows) = s.finish();
+        assert_eq!(rows, 580);
+        assert_eq!(px, view(0, w, 580, 0, 0));
+    }
+
+    #[test]
+    fn a_playing_picture_stops_nothing() {
+        let (w, h) = (40, 200);
+        let playing = |at: usize, frame: usize| {
+            let mut v = view(at, w, h, 0, 0);
+            // 20 rows of the page that change on every frame.
+            for y in (120..140).filter(|y| (at..at + h).contains(y)) {
+                v[(y - at) * w * 4..][..w * 4].fill((frame * 50 + y) as u8);
+            }
+            v
+        };
+        let mut s = Stitcher::new(&playing(0, 0), w as u32, h as u32);
+        assert_eq!(s.add(&playing(0, 1)), Added::Same);
+        assert_eq!(s.add(&playing(50, 2)), Added::Grew(50));
+        assert_eq!(s.rows(), 250);
     }
 
     #[test]

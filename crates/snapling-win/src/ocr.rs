@@ -3,6 +3,7 @@
 //! built from memory instead of a temp file.
 
 use snapling_core::i18n::{t, tf};
+use snapling_core::table::Word;
 use windows::Globalization::Language;
 use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
@@ -66,8 +67,14 @@ fn engine(lang: &str) -> windows::core::Result<OcrEngine> {
     OcrEngine::TryCreateFromLanguage(&Language::CreateLanguage(&HSTRING::from(tag))?)
 }
 
-/// Recognized lines joined with `\n`; empty when there is no text. Blocks: call off the UI thread.
-pub fn recognize(bgra: &[u8], width: u32, height: u32, lang: &str) -> Result<String, String> {
+/// Recognized lines joined with `\n`, and every word with its place in the shot; empty when there
+/// is no text. Blocks: call off the UI thread.
+pub fn recognize(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    lang: &str,
+) -> Result<(String, Vec<Word>), String> {
     init();
     let max = OcrEngine::MaxImageDimension().map_err(|e| e.to_string())?;
     if width > max || height > max {
@@ -81,7 +88,7 @@ pub fn recognize(bgra: &[u8], width: u32, height: u32, lang: &str) -> Result<Str
     })?;
     let k = snapling_core::ocr::scale(width, height, max);
     let (bgra, width, height) = snapling_core::ocr::enlarge(bgra, width, height, k);
-    let run = || -> windows::core::Result<String> {
+    let run = || -> windows::core::Result<(String, Vec<Word>)> {
         let w = DataWriter::new()?;
         w.WriteBytes(&bgra)?;
         let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
@@ -92,13 +99,20 @@ pub fn recognize(bgra: &[u8], width: u32, height: u32, lang: &str) -> Result<Str
             BitmapAlphaMode::Premultiplied,
         )?;
         let result = engine.RecognizeAsync(&bitmap)?.join()?;
-        let lines: Vec<String> = result
-            .Lines()?
-            .into_iter()
-            .filter_map(|l| l.Text().ok())
-            .map(|t| t.to_string())
-            .collect();
-        Ok(lines.join("\n"))
+        let (mut lines, mut words) = (Vec::new(), Vec::new());
+        for line in result.Lines()? {
+            if let Ok(text) = line.Text() {
+                lines.push(text.to_string());
+            }
+            for word in line.Words()? {
+                let r = word.BoundingRect()?;
+                words.push(Word {
+                    text: word.Text()?.to_string(),
+                    at: [r.X, r.Y, r.X + r.Width, r.Y + r.Height].map(|v| v / k as f32),
+                });
+            }
+        }
+        Ok((lines.join("\n"), words))
     };
     run().map_err(|e| format!("OCR: {e}"))
 }
@@ -136,7 +150,8 @@ mod tests {
                 continue;
             }
             let (bgra, w, h) = shot(text);
-            let got = recognize(&bgra, w, h, lang).unwrap();
+            let (got, words) = recognize(&bgra, w, h, lang).unwrap();
+            assert!(words.iter().all(|w| w.at[2] <= 900.0 && w.at[3] <= 140.0));
             assert!(got.contains(want), "{lang}: {got:?}");
         }
     }
@@ -199,7 +214,7 @@ mod tests {
                         None,
                     );
                     let got = recognize(pm.data(), w, h, lang).unwrap_or_default();
-                    let d = distance(got.trim(), text) as f32;
+                    let d = distance(got.0.trim(), text) as f32;
                     line[0] += 1.0 - (d / text.chars().count() as f32).min(1.0);
                 }
                 let row: Vec<String> = line
@@ -229,6 +244,6 @@ mod tests {
             return;
         }
         let white = vec![255u8; 200 * 100 * 4];
-        assert_eq!(recognize(&white, 200, 100, "auto").unwrap(), "");
+        assert_eq!(recognize(&white, 200, 100, "auto").unwrap().0, "");
     }
 }

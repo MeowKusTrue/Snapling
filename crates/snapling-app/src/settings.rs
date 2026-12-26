@@ -335,6 +335,24 @@ const FPS: &[u32] = &[
     15, 24, 30, 48, 60, 75, 90, 100, 120, 144, 165, 180, 200, 240, 288, 360,
 ];
 
+/// Keys drawn on a recording: none, combos or everything typed.
+fn keys_row(ui: &mut egui::Ui, store: &mut Store, rec: &mut snapling_core::config::Record) {
+    let hint = if rec.keys == KeysMode::All {
+        t("Видно всё, что печатаете. Поля с паролем скрываются, если программа их помечает.")
+    } else {
+        t("Нажатые клавиши внизу кадра, в MP4 и GIF.")
+    };
+    row(ui, t("Клавиши на записи"), hint, |ui| {
+        let all = [KeysMode::Off, KeysMode::Shortcuts, KeysMode::All];
+        let now = all.iter().position(|k| *k == rec.keys).unwrap_or(0);
+        let items = [t("Выкл"), t("Сочетания"), t("Все")];
+        if let Some(i) = segmented(ui, &items, now, 30.0) {
+            rec.keys = all[i];
+            store.set("record", "keys", all[i].key());
+        }
+    });
+}
+
 /// Few choices: a segmented row; many: a list, so the row never outgrows the page.
 fn fps_pick(ui: &mut egui::Ui, salt: &str, all: &[u32], now: u32) -> Option<u32> {
     if all.len() <= 4 {
@@ -2078,7 +2096,10 @@ impl Settings {
         }
         if tab == Tab::Record && rec.format != RecordFormat::Mp4 {
             caption(ui, t("Эффекты"));
-            ui.label(t("Эффекты работают только в MP4."));
+            if cfg!(windows) {
+                card(ui, |ui| keys_row(ui, store, rec));
+            }
+            ui.label(t("Остальные эффекты работают только в MP4."));
         }
         if tab == Tab::Record && rec.format == RecordFormat::Mp4 {
             caption(ui, t("Эффекты"));
@@ -2111,20 +2132,7 @@ impl Settings {
                         ("record", "clicks"),
                     );
                     divider(ui);
-                    let hint = if rec.keys == KeysMode::All {
-                        t("Видно всё, что печатаете, включая пароли.")
-                    } else {
-                        t("Нажатые клавиши внизу кадра.")
-                    };
-                    row(ui, t("Клавиши на записи"), hint, |ui| {
-                        let all = [KeysMode::Off, KeysMode::Shortcuts, KeysMode::All];
-                        let now = all.iter().position(|k| *k == rec.keys).unwrap_or(0);
-                        let items = [t("Выкл"), t("Сочетания"), t("Все")];
-                        if let Some(i) = segmented(ui, &items, now, 30.0) {
-                            rec.keys = all[i];
-                            store.set("record", "keys", all[i].key());
-                        }
-                    });
+                    keys_row(ui, store, rec);
                     divider(ui);
                     Self::flag(
                         ui,
@@ -3288,6 +3296,9 @@ impl Settings {
             self.update = None;
             self.update_text = match reply {
                 Ok(Some(r)) if snapling_translate::is_newer(&r.tag, snapling_core::VERSION) => {
+                    let portable =
+                        std::env::current_exe().is_ok_and(|e| crate::portable_dir(&e).is_some());
+                    let r = if portable { r.for_portable() } else { r };
                     self.update_page = r
                         .page
                         .starts_with("https://github.com/MeowKusTrue/Snapling/releases/")

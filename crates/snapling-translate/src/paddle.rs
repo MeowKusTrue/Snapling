@@ -8,6 +8,7 @@ use ort::session::Session;
 use ort::value::Tensor;
 use snapling_core::i18n::t;
 use snapling_core::ocr::{enlarge, resize, scale};
+use snapling_core::table::Word;
 use std::path::{Path, PathBuf};
 
 pub const FOLDER: &str = "paddleocr";
@@ -287,9 +288,23 @@ fn columns(rows: &[Row]) -> Vec<String> {
     out
 }
 
-/// Recognized lines joined with `\n`; empty when there is no text. Blocks: call off the UI thread.
-pub fn recognize(models: &Path, bgra: &[u8], width: u32, height: u32) -> Result<String, String> {
-    Ok(lines(read_all(models, bgra, width, height, &|| false)?.0))
+/// Recognized lines joined with `\n`, and every run of words with its place in the shot; empty
+/// when there is no text. Blocks: call off the UI thread.
+pub fn recognize(
+    models: &Path,
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<(String, Vec<Word>), String> {
+    let (found, k) = read_all(models, bgra, width, height, &|| false)?;
+    let words = found
+        .iter()
+        .map(|(b, text)| Word {
+            text: text.trim().to_string(),
+            at: [b.x, b.y, b.x + b.w, b.y + b.h].map(|v| v as f32 / k as f32),
+        })
+        .collect();
+    Ok((lines(found), words))
 }
 
 /// Text and box `[x, y, w, h]` of every line, in the shot's own pixels. Blocks: call off the UI thread.
@@ -480,7 +495,7 @@ mod tests {
                     if px == 14.0 && name == "light" {
                         println!("{got:?}");
                     }
-                    let d = distance(got.trim(), text) as f32;
+                    let d = distance(got.0.trim(), text) as f32;
                     line += 1.0 - (d / text.chars().count() as f32).min(1.0);
                 }
                 println!("{px:>2} {name:<5} {:>6.1}%", line / 7.0 * 100.0);
@@ -511,6 +526,6 @@ mod tests {
         }
         let t0 = std::time::Instant::now();
         let got = recognize(&models, pm.data(), w, h).unwrap();
-        println!("1080p: {:?}, {} chars", t0.elapsed(), got.chars().count());
+        println!("1080p: {:?}, {} chars", t0.elapsed(), got.0.chars().count());
     }
 }

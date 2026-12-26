@@ -792,6 +792,7 @@ pub fn online(
 }
 
 const SETUP: &str = "Snapling-Setup.exe";
+const PORTABLE: &str = "Snapling-portable.zip";
 const RELEASES: &str = "https://api.github.com/repos/MeowKusTrue/Snapling/releases/latest";
 
 /// `tag` is a later version than `current`; both like `v1.2.3`.
@@ -845,9 +846,21 @@ pub struct Release {
     pub setup: Option<(String, String)>,
     /// Bytes of the installer, 0 when unknown.
     pub setup_size: u64,
+    /// The same of the portable archive.
+    pub portable: Option<(String, String)>,
+    pub portable_size: u64,
     pub linux: Option<(String, String)>,
     /// Text of the release page, Markdown.
     pub notes: String,
+}
+
+impl Release {
+    /// For a portable copy: its archive in place of the installer.
+    pub fn for_portable(mut self) -> Self {
+        self.setup = self.portable.clone();
+        self.setup_size = self.portable_size;
+        self
+    }
 }
 
 /// What changed, for people: bullets under the heading of the language, or all of them when the
@@ -894,14 +907,19 @@ fn parse_release(json: &serde_json::Value) -> Option<Release> {
             .as_str()
             .map(str::to_string)
     };
+    let size = |name: &str| {
+        json["assets"]
+            .as_array()
+            .and_then(|a| a.iter().find(|a| a["name"] == name)?["size"].as_u64())
+            .unwrap_or(0)
+    };
     Some(Release {
         tag: json["tag_name"].as_str()?.to_string(),
         page: json["html_url"].as_str()?.to_string(),
         setup: asset(SETUP).zip(asset(&format!("{SETUP}.sha256"))),
-        setup_size: json["assets"]
-            .as_array()
-            .and_then(|a| a.iter().find(|a| a["name"] == SETUP)?["size"].as_u64())
-            .unwrap_or(0),
+        setup_size: size(SETUP),
+        portable: asset(PORTABLE).zip(asset(&format!("{PORTABLE}.sha256"))),
+        portable_size: size(PORTABLE),
         linux: linux_asset_name()
             .and_then(|name| asset(name).zip(asset(&format!("{name}.sha256")))),
         notes: json["body"].as_str().unwrap_or_default().to_string(),
@@ -1049,6 +1067,8 @@ pub fn download_setup_with_proxy(
     std::fs::create_dir_all(dir).map_err(err)?;
     let name = if cfg!(target_os = "linux") {
         linux_asset_name().ok_or_else(|| t("Нет сборки для этой архитектуры").to_string())?
+    } else if setup.0.ends_with(PORTABLE) {
+        PORTABLE
     } else {
         SETUP
     };
@@ -1504,6 +1524,8 @@ mod tests {
         assert_eq!(r.setup.unwrap().1, "https://a/s.sha");
         let bare = serde_json::json!({ "tag_name": "v1", "html_url": "https://h", "assets": [] });
         assert_eq!(parse_release(&bare).unwrap().setup, None);
+        // A release from before the archive had its sum: a portable copy only shows the page.
+        assert_eq!(parse_release(&json).unwrap().for_portable().setup, None);
     }
 
     #[test]

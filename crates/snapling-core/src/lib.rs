@@ -31,6 +31,7 @@ mod studio_bg;
 mod studio_click;
 pub mod studio_comp;
 mod studio_cursor;
+pub mod table;
 pub mod zoom;
 
 pub const APP_NAME: &str = "Snapling";

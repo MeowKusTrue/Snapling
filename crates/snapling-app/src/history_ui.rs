@@ -37,6 +37,8 @@ pub struct Hooks {
     pub copy_text: fn(&str) -> Result<(), String>,
     /// A recording goes to the clipboard as a file.
     pub copy_file: fn(&Path) -> Result<(), String>,
+    /// Drags a file out of the window; blocks until the button is released.
+    pub drag_file: Option<DragFile>,
     /// Opens the saved shot in the editor process.
     pub edit: fn(&Path, &str) -> Result<(), String>,
     /// Shows the file in its folder.
@@ -61,6 +63,8 @@ const THUMB_SIDE: u32 = 480;
 /// Previews kept in the GPU, about 200 MB; the ones on screen come back on the next frame.
 const MAX_PICTURES: usize = 400;
 
+/// `true`: some window took the file.
+pub type DragFile = fn(&Path) -> Result<bool, String>;
 type Picture = (String, Option<ColorImage>, Option<f64>);
 
 fn is_mp4(path: &str) -> bool {
@@ -248,6 +252,57 @@ fn badge(
     );
 }
 
+/// A round button of one tag, filled with the accent when it is the filter.
+fn chip(ui: &mut egui::Ui, label: &str, on: bool) -> egui::Response {
+    let p = ui::pal(ui.ctx());
+    let (fill, line) = if on {
+        (ui::ACCENT.gamma_multiply(0.18), ui::ACCENT)
+    } else {
+        (egui::Color32::TRANSPARENT, p.line)
+    };
+    ui.add(
+        egui::Button::new(RichText::new(label).size(ui::TEXT_XS).color(p.soft))
+            .fill(fill)
+            .stroke(egui::Stroke::new(1.0, line))
+            .corner_radius(14)
+            .min_size(vec2(0.0, 28.0)),
+    )
+}
+
+/// The star on a shot: full when it is a favourite. `true`: pressed.
+fn star(ui: &mut egui::Ui, rect: Rect, on: bool, id: impl egui::AsIdSalt) -> bool {
+    let tip = if on {
+        t("Убрать из избранного")
+    } else {
+        t("В избранное")
+    };
+    let r = ui.interact(rect, ui.id().with(id), Sense::click());
+    r.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, t("Избранное"))
+    });
+    let shade = if r.hovered() { 230 } else { 180 };
+    let paint = ui.painter();
+    paint.rect_filled(rect, 8.0, egui::Color32::from_black_alpha(shade));
+    let c = rect.center() + vec2(0.0, 0.5);
+    let point = |i: usize| {
+        let turn = std::f32::consts::PI * (i as f32 / 5.0 - 0.5);
+        c + egui::Vec2::angled(turn) * if i.is_multiple_of(2) { 8.0 } else { 3.6 }
+    };
+    let points: Vec<_> = (0..10).map(point).collect();
+    if on {
+        // The painter fills only convex shapes: five kites from the middle.
+        for i in (0..10).step_by(2) {
+            let kite = vec![c, points[(i + 9) % 10], points[i], points[i + 1]];
+            let edge = egui::Stroke::new(0.6, ui::ACCENT);
+            paint.add(egui::Shape::convex_polygon(kite, ui::ACCENT, edge));
+        }
+    } else {
+        let line = egui::Stroke::new(1.3, egui::Color32::WHITE);
+        paint.add(egui::Shape::closed_line(points, line));
+    }
+    r.on_hover_text(tip).clicked()
+}
+
 /// First frame of a recording as a cached preview, and its length in seconds.
 type VideoThumb = ((Vec<u8>, u32, u32), Option<f64>);
 
@@ -371,6 +426,11 @@ pub struct History {
     /// 0 is everything, then `Kind` in order.
     kind: usize,
     studio_only: bool,
+    fav_only: bool,
+    /// Only shots with this tag.
+    tag: Option<String>,
+    /// The tag being typed in the panel.
+    new_tag: String,
     now: String,
     status: String,
     tex: HashMap<String, Option<TextureHandle>>,
@@ -398,6 +458,8 @@ pub struct History {
     scroll_to: Option<f32>,
     columns: usize,
     wish: Option<Wish>,
+    /// A file being dragged out: handed over after the frame is drawn.
+    drag: Option<String>,
     /// Recognized text of a shot, while recognition runs.
     reading: Option<Receiver<(Entry, Result<String, String>)>>,
 }
@@ -412,6 +474,9 @@ enum Act {
     Cut(usize),
     Read(usize),
     Remove(usize),
+    Fav(usize),
+    Tag(usize, String),
+    Untag(usize, String),
 }
 
 impl History {
@@ -441,6 +506,9 @@ impl History {
             period: 0,
             kind: 0,
             studio_only: false,
+            fav_only: false,
+            tag: None,
+            new_tag: String::new(),
             status: String::new(),
             tex: HashMap::new(),
             broken: HashSet::new(),
@@ -463,6 +531,7 @@ impl History {
             scroll_to: None,
             columns: 1,
             wish: None,
+            drag: None,
             reading: None,
         }
     }
@@ -487,7 +556,6 @@ impl History {
 
     /// The selection and the top row of the grid stay on their entries.
     fn reload(&mut self) {
-        let same = |a: &Entry, b: &Entry| a.time == b.time && a.path == b.path && a.kind == b.kind;
         let visible = self.visible();
         let top = (self.scroll.0 > 0.0)
             .then(|| {
@@ -504,14 +572,14 @@ impl History {
         self.studio.retain(|_, studio| *studio);
         self.sizes.clear();
         self.cuttable.clear();
-        self.selected = selected.and_then(|s| self.entries.iter().position(|e| same(e, &s)));
+        self.selected = selected.and_then(|s| self.entries.iter().position(|e| e.same(&s)));
         self.big &= self.selected.is_some();
         if let Some((old, top)) = top {
             let visible = self.visible();
             let (lines, _) = self.layout(&visible);
             let new = visible
                 .iter()
-                .position(|v| same(&self.entries[v.0], &top))
+                .position(|v| self.entries[v.0].same(&top))
                 .and_then(|cell| line_of(&lines, cell))
                 .map(|l| lines[l].y);
             if let Some(new) = new.filter(|&new| new != old) {
@@ -543,11 +611,17 @@ impl History {
         list
     }
 
-    /// The kind and studio filters, over what `found` gave.
+    /// The kind, favourite, tag and studio filters, over what `found` gave.
     fn narrow(&mut self, list: &mut Vec<(usize, String)>) {
         let entries = &self.entries;
         if self.kind > 0 {
             list.retain(|v| kind_of(&entries[v.0]) as usize + 1 == self.kind);
+        }
+        if self.fav_only {
+            list.retain(|v| entries[v.0].fav);
+        }
+        if let Some(tag) = &self.tag {
+            list.retain(|v| entries[v.0].tags.contains(tag));
         }
         if self.studio_only {
             let cache = &mut self.studio;
@@ -650,8 +724,8 @@ impl History {
     }
 
     fn keep_text(&mut self, entry: &Entry, text: String) -> String {
-        let saved = history::set_text(&self.hooks.file, entry, &text);
-        if let Some(e) = self.entries.iter_mut().find(|e| *e == entry) {
+        let saved = history::change(&self.hooks.file, entry, |e| e.text.clone_from(&text));
+        if let Some(e) = self.entries.iter_mut().find(|e| e.same(entry)) {
             e.text.clone_from(&text);
         }
         match saved.and_then(|()| (self.hooks.copy_text)(&text)) {
@@ -734,8 +808,41 @@ impl History {
                 self.big = false;
                 t("Убрано из галереи, файл на месте").to_string()
             }),
+            Act::Fav(i) => {
+                let on = !self.entries[i].fav;
+                self.write(i, |e| e.fav = on)
+            }
+            Act::Tag(i, tag) => self.write(i, |e| {
+                e.tag(&tag);
+            }),
+            Act::Untag(i, tag) => {
+                let res = self.write(i, |e| e.tags.retain(|x| *x != tag));
+                // The last one gone: the filter would hide everything.
+                if !self.entries.iter().any(|e| e.tags.contains(&tag)) {
+                    self.tag = self.tag.take().filter(|x| *x != tag);
+                }
+                res
+            }
         };
         self.status = res.unwrap_or_else(|e| tf("Не получилось: {e}", &[("e", &e)]));
+    }
+
+    /// Changes an entry in the file and here.
+    fn write(&mut self, i: usize, work: impl Fn(&mut Entry)) -> Result<String, String> {
+        history::change(&self.hooks.file, &self.entries[i], &work)?;
+        work(&mut self.entries[i]);
+        Ok(String::new())
+    }
+
+    /// Every tag with the number of its shots, the most used first.
+    fn tags(&self) -> Vec<(String, usize)> {
+        let mut out: HashMap<&str, usize> = HashMap::new();
+        for tag in self.entries.iter().flat_map(|e| &e.tags) {
+            *out.entry(tag).or_default() += 1;
+        }
+        let mut out: Vec<_> = out.into_iter().map(|(t, n)| (t.to_string(), n)).collect();
+        out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        out
     }
 
     fn is_recording(e: &Entry) -> bool {
@@ -774,7 +881,7 @@ impl History {
         parts.join(" · ")
     }
 
-    /// Arrows, Enter, Delete and Ctrl+C over the visible shots.
+    /// Arrows, Enter, F, Delete and Ctrl+C over the visible shots.
     fn keys(&mut self, ctx: &egui::Context, visible: &[(usize, String)]) -> Option<Act> {
         if ctx.egui_wants_keyboard_input() || visible.is_empty() {
             return None;
@@ -810,6 +917,9 @@ impl History {
             return Some(Act::Remove(index));
         }
         let step = |k: Key| ctx.input(|i| i.key_pressed(k));
+        if step(Key::F) && ctx.input(|i| i.modifiers.is_none()) {
+            return Some(Act::Fav(index));
+        }
         let (lines, _) = self.layout(visible);
         let to = if step(Key::ArrowRight) {
             at + 1
@@ -947,7 +1057,10 @@ impl History {
         let ctx = ui.ctx().clone();
         let p = ui::pal(&ctx);
         let e = self.entries[index].clone();
-        let r = ui.interact(rect, ui.id().with(("card", index)), Sense::click());
+        let r = ui.interact(rect, ui.id().with(("card", index)), Sense::click_and_drag());
+        if r.drag_started_by(egui::PointerButton::Primary) && !e.path.is_empty() {
+            self.drag = Some(e.path.clone());
+        }
         ui.painter().rect_filled(rect, 12.0, p.card);
         let shot =
             Rect::from_min_size(rect.min + vec2(4.0, 4.0), vec2(rect.width() - 8.0, THUMB_H));
@@ -972,6 +1085,20 @@ impl History {
             None => self.placeholder(ui, shot, &e),
         }
         self.marks(ui, shot, &e, self.selected == Some(index));
+        let hot = r.contains_pointer() || self.selected == Some(index);
+        let mut fav = false;
+        if e.fav || hot {
+            let inset = if kind_of(&e) == Kind::Video {
+                FILM
+            } else {
+                0.0
+            };
+            let at = Rect::from_min_size(
+                pos2(shot.right() - 34.0 - inset, shot.top() + 6.0),
+                vec2(28.0, 28.0),
+            );
+            fav = star(ui, at, e.fav, ("fav", index));
+        }
         let text = Rect::from_min_max(
             pos2(rect.left() + 10.0, shot.bottom() + 4.0),
             pos2(rect.right() - 10.0, rect.bottom() - 4.0),
@@ -1019,7 +1146,9 @@ impl History {
         if self.selected == Some(index) {
             ui::crop_corners(ui.painter(), rect);
         }
-        if r.double_clicked() {
+        if fav {
+            Some(Act::Fav(index))
+        } else if r.double_clicked() {
             Some(Act::Big(index))
         } else {
             r.clicked().then_some(Act::Select(index))
@@ -1115,7 +1244,9 @@ impl History {
         let p = ui::pal(ui.ctx());
         let e = self.entries[index].clone();
         ui.spacing_mut().item_spacing.y = 10.0;
-        let (area, r) = ui.allocate_exact_size(vec2(ui.available_width(), 176.0), Sense::click());
+        // The rest of the panel takes about this much; a low window gets a smaller picture.
+        let high = (ui.available_height() - 424.0).clamp(80.0, 176.0);
+        let (area, r) = ui.allocate_exact_size(vec2(ui.available_width(), high), Sense::click());
         ui.painter().rect_filled(area, 10.0, p.well);
         match self.thumb(&e.path) {
             Some(t) => {
@@ -1153,6 +1284,12 @@ impl History {
                     .color(mark),
             );
             ui.label(RichText::new(name).font(ui::semi(ui::TEXT_M)));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (at, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
+                if star(ui, at, e.fav, "fav-panel") {
+                    *act = Some(Act::Fav(index));
+                }
+            });
         });
         let mut data = vec![Self::title(&e), self.meta(&e)];
         let size = self.sizes.entry(e.path.clone());
@@ -1168,6 +1305,7 @@ impl History {
             let line = format!("«{hit}»");
             ui::short(ui, RichText::new(line).size(ui::TEXT_XS).color(p.warn));
         }
+        self.tag_row(ui, index, &e, act);
         // The buttons read both caches.
         self.is_studio(&e);
         self.can_cut(&e);
@@ -1202,6 +1340,37 @@ impl History {
         }
         ui.add_space((ui.available_height() - foot).max(0.0));
         self.actions(ui, index, act);
+    }
+
+    /// Tags of the shot, each with a cross, and a line for a new one.
+    fn tag_row(&mut self, ui: &mut egui::Ui, index: usize, e: &Entry, act: &mut Option<Act>) {
+        let p = ui::pal(ui.ctx());
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            if !e.tags.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    for tag in &e.tags {
+                        let gone = chip(ui, &format!("{tag}  ×"), false);
+                        if gone.on_hover_text(t("Убрать тег")).clicked() {
+                            *act = Some(Act::Untag(index, tag.clone()));
+                        }
+                    }
+                });
+            }
+            let edit = TextEdit::singleline(&mut self.new_tag)
+                .hint_text(t("Новый тег, Enter"))
+                .margin(Margin::symmetric(10, 7))
+                .background_color(p.well)
+                .desired_width(f32::INFINITY);
+            let r = ui.add(edit);
+            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                let tag = std::mem::take(&mut self.new_tag);
+                if !tag.trim().is_empty() {
+                    *act = Some(Act::Tag(index, tag));
+                }
+                r.request_focus();
+            }
+        });
     }
 
     fn big_view(
@@ -1316,18 +1485,30 @@ impl History {
                 self.kind = i;
             }
             // Off it is only an outline, so as not to look pressed beside the chosen kind.
-            let (fill, line) = if self.studio_only {
-                (ui::ACCENT.gamma_multiply(0.18), ui::ACCENT)
-            } else {
-                (egui::Color32::TRANSPARENT, ui::pal(ui.ctx()).line)
+            let quiet = ui::pal(ui.ctx()).line;
+            let look = |on: bool| {
+                if on {
+                    (ui::ACCENT.gamma_multiply(0.18), ui::ACCENT)
+                } else {
+                    (egui::Color32::TRANSPARENT, quiet)
+                }
             };
-            let studio = egui::Button::new(t("Только студия"))
-                .selected(self.studio_only)
-                .fill(fill)
-                .stroke(egui::Stroke::new(1.0, line))
-                .corner_radius(10)
-                .min_size(vec2(0.0, 38.0));
-            if ui.add(studio).clicked() {
+            let outlined = |label: String, on: bool| {
+                let (fill, line) = look(on);
+                egui::Button::new(label)
+                    .selected(on)
+                    .fill(fill)
+                    .stroke(egui::Stroke::new(1.0, line))
+                    .corner_radius(10)
+                    .min_size(vec2(0.0, 38.0))
+            };
+            let loved = self.entries.iter().filter(|e| e.fav).count();
+            let label = format!("{} {loved}", t("Избранное"));
+            if ui.add(outlined(label, self.fav_only)).clicked() {
+                self.fav_only = !self.fav_only;
+            }
+            let label = t("Только студия").to_string();
+            if ui.add(outlined(label, self.studio_only)).clicked() {
                 self.studio_only = !self.studio_only;
             }
             let periods = [t("За всё время"), t("Сегодня"), t("Неделя")];
@@ -1352,6 +1533,22 @@ impl History {
             if let Some(i) = ui::segmented(ui, &periods, self.period, 32.0) {
                 self.period = i;
             }
+        });
+        let tags = self.tags();
+        if tags.is_empty() {
+            return;
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            egui::ScrollArea::horizontal().show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (tag, n) in tags {
+                    let on = self.tag.as_ref() == Some(&tag);
+                    if chip(ui, &format!("{tag} {n}"), on).clicked() {
+                        self.tag = (!on).then_some(tag);
+                    }
+                }
+            });
         });
     }
 
@@ -1457,8 +1654,6 @@ impl History {
                             });
                     });
                 });
-                ui.add_space(10.0);
-                self.filters(ui, counts);
             });
         egui::Panel::bottom("foot")
             .show_separator_line(false)
@@ -1506,6 +1701,16 @@ impl History {
                         });
                 });
         }
+        // Beside the panel, not over it: its buttons need the height.
+        egui::Panel::top("filters")
+            .show_separator_line(false)
+            .frame(Frame::new().fill(p.bg).inner_margin(Margin {
+                left: 20,
+                right: 12,
+                top: 0,
+                bottom: 12,
+            }))
+            .show(ui, |ui| self.filters(ui, counts));
         egui::CentralPanel::default()
             .frame(Frame::new().fill(p.bg).inner_margin(Margin {
                 left: 20,
@@ -1530,6 +1735,8 @@ impl History {
                             self.period = 0;
                             self.kind = 0;
                             self.studio_only = false;
+                            self.fav_only = false;
+                            self.tag = None;
                         }
                     });
                     return;
@@ -1573,6 +1780,11 @@ impl History {
             });
         if let Some(a) = act {
             self.apply(a);
+        }
+        if let (Some(path), Some(drag)) = (self.drag.take(), self.hooks.drag_file)
+            && let Err(e) = drag(Path::new(&path))
+        {
+            self.status = tf("Не получилось: {e}", &[("e", &e)]);
         }
     }
 }

@@ -534,3 +534,54 @@ fn render_toasts() {
         .unwrap();
     }
 }
+
+/// `SNAP_PREVIEW=<dir> cargo test -p snapling-scene bars_preview`: the bar of a long shot and the
+/// keys of a recording.
+#[test]
+fn bars_preview() {
+    let s = 2.0;
+    let size = ((LONG_SIZE.0 * s) as u32, (LONG_SIZE.1 * s) as u32);
+    let mut out: Vec<(String, Vec<u8>, u32, u32)> = Vec::new();
+    for (name, label, mode, lost) in [
+        ("long_auto", "Прокручиваю", "Вручную", false),
+        ("long_hand", "Крути колесо, я склею", "Авто", false),
+        (
+            "long_lost",
+            "Слишком быстро, прокрути чуть назад",
+            "Авто",
+            true,
+        ),
+    ] {
+        let mut pm = tiny_skia::Pixmap::new(size.0, size.1).unwrap();
+        draw_long(
+            &mut pm.as_mut(),
+            label,
+            "12640 px",
+            [mode, "Готово"],
+            lost,
+            s,
+        );
+        out.push((name.into(), pm.data().to_vec(), size.0, size.1));
+    }
+    let combo = ["Ctrl", "Shift", "S"].map(String::from);
+    let typed = ["Привет, мир".to_string()];
+    for (name, caps, typing) in [
+        ("keys_combo", &combo[..], false),
+        ("keys_typed", &typed, true),
+    ] {
+        let (px, w, h) = draw_keys(caps, typing, 36.0).unwrap();
+        assert_eq!(px.len(), (w * h * 4) as usize);
+        out.push((name.into(), px, w, h));
+    }
+    assert_eq!(long_button(LONG_SIZE.0 - 20.0, 1.0), Some(1));
+    assert_eq!(long_button(LONG_SIZE.0 - 120.0, 1.0), Some(0));
+    assert_eq!(long_button(40.0, 1.0), None);
+    let Some(dir) = std::env::var_os("SNAP_PREVIEW") else {
+        return;
+    };
+    for (name, px, w, h) in out {
+        let (dir, name) = (std::path::Path::new(&dir), std::path::Path::new(&name));
+        let png = snapling_core::config::Format::Png;
+        snapling_core::storage::save_bgra(&px, w, h, dir, name, png, 90).unwrap();
+    }
+}

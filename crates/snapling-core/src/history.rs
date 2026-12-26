@@ -18,6 +18,10 @@ pub struct Entry {
     /// Recognized text, searchable. Entries from OCR alone have an empty `path`.
     #[serde(default)]
     pub text: String,
+    #[serde(default)]
+    pub fav: bool,
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 impl Entry {
@@ -37,7 +41,30 @@ impl Entry {
             app: app.into(),
             kind: kind.into(),
             text: text.into(),
+            fav: false,
+            tags: Vec::new(),
         }
+    }
+
+    /// The same shot, whatever was written on it since: another window may have added a tag.
+    pub fn same(&self, other: &Self) -> bool {
+        self.time == other.time && self.path == other.path && self.kind == other.kind
+    }
+
+    /// Adds a tag without spaces around it; one that is there in any case is not added twice.
+    pub fn tag(&mut self, tag: &str) -> bool {
+        let tag: String = tag
+            .trim()
+            .trim_start_matches('#')
+            .chars()
+            .take(32)
+            .collect();
+        let low = tag.to_lowercase();
+        if tag.is_empty() || self.tags.iter().any(|x| x.to_lowercase() == low) {
+            return false;
+        }
+        self.tags.push(tag);
+        true
     }
 }
 
@@ -100,47 +127,59 @@ pub fn append(file: &Path, e: &Entry) -> Result<(), String> {
 
 /// All readable entries, oldest first; broken lines are skipped.
 pub fn load(file: &Path) -> Vec<Entry> {
-    std::fs::read_to_string(file)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .collect()
+    read(file).unwrap_or_default()
 }
 
-/// Drops the first equal entry. The image file stays on disk.
+/// An error, not an empty list, when the file is there but cannot be read: the answer is about to
+/// be written over it.
+fn read(file: &Path) -> Result<Vec<Entry>, String> {
+    let bytes = match std::fs::read(file) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{}: {e}", file.display())),
+    };
+    let lines = bytes.split(|b| *b == b'\n');
+    Ok(lines
+        .filter_map(|l| serde_json::from_slice(l).ok())
+        .collect())
+}
+
+/// Drops the entry. The image file stays on disk.
 pub fn remove(file: &Path, e: &Entry) -> Result<(), String> {
     locked(file, || {
-        let mut entries = load(file);
-        if let Some(i) = entries.iter().position(|x| x == e) {
+        let mut entries = read(file)?;
+        if let Some(i) = entries.iter().position(|x| x.same(e)) {
             entries.remove(i);
         }
         write_all(file, &entries)
     })
 }
 
-/// Keeps recognized text on the first equal entry, so the search finds it.
-pub fn set_text(file: &Path, e: &Entry, text: &str) -> Result<(), String> {
+/// Changes the entry as it is in the file now.
+pub fn change(file: &Path, e: &Entry, work: impl FnOnce(&mut Entry)) -> Result<(), String> {
     locked(file, || {
-        let mut entries = load(file);
-        if let Some(x) = entries.iter_mut().find(|x| *x == e) {
-            x.text = text.to_string();
+        let mut entries = read(file)?;
+        if let Some(x) = entries.iter_mut().find(|x| x.same(e)) {
+            work(x);
         }
         write_all(file, &entries)
     })
 }
 
-/// Drops entries older than `days`; 0 keeps everything. Returns the dropped ones.
+/// Drops entries older than `days`, but not the favourites; 0 keeps everything. Returns the dropped ones.
 pub fn prune(file: &Path, now: &str, days: u32) -> Result<Vec<Entry>, String> {
     if days == 0 {
         return Ok(Vec::new());
     }
     locked(file, || {
-        let (old, kept): (Vec<Entry>, Vec<Entry>) = load(file)
+        let (mut old, kept): (Vec<Entry>, Vec<Entry>) = read(file)?
             .into_iter()
-            .partition(|e| days_ago(&e.time, now).is_some_and(|d| d > i64::from(days)));
+            .partition(|e| !e.fav && days_ago(&e.time, now).is_some_and(|d| d > i64::from(days)));
         if !old.is_empty() {
             write_all(file, &kept)?;
         }
+        // Saved again over itself: the file belongs to the entry that stays.
+        old.retain(|e| e.path.is_empty() || !kept.iter().any(|k| k.path == e.path));
         Ok(old)
     })
 }
@@ -185,7 +224,7 @@ pub fn when(time: &str, now: &str) -> String {
     }
 }
 
-/// Case-insensitive search over the app, the file name and the recognized text.
+/// Case-insensitive search over the app, the file name, the tags and the recognized text.
 /// `Some` holds the matching text line for the card (empty for other matches).
 pub fn matches(e: &Entry, query: &str) -> Option<String> {
     let q = query.trim().to_lowercase();
@@ -195,7 +234,11 @@ pub fn matches(e: &Entry, query: &str) -> Option<String> {
     if let Some(line) = e.text.lines().find(|l| l.to_lowercase().contains(&q)) {
         return Some(line.trim().chars().take(40).collect());
     }
-    (e.app.to_lowercase().contains(&q) || e.path.to_lowercase().contains(&q)).then(String::new)
+    let tag = q.trim_start_matches('#');
+    (e.tags.iter().any(|t| t.to_lowercase().contains(tag))
+        || e.app.to_lowercase().contains(&q)
+        || e.path.to_lowercase().contains(&q))
+    .then(String::new)
 }
 
 #[cfg(test)]
@@ -215,6 +258,8 @@ mod tests {
             app: "Discord".into(),
             kind: "region".into(),
             text: String::new(),
+            fav: false,
+            tags: Vec::new(),
         };
         append(&f, &e).unwrap();
         std::fs::OpenOptions::new()
@@ -227,8 +272,12 @@ mod tests {
         assert_eq!(load(&f), vec![e.clone(), e.clone()]);
         remove(&f, &e).unwrap();
         assert_eq!(load(&f), vec![e.clone()]);
-        set_text(&f, &e, "счёт").unwrap();
-        assert_eq!(load(&f)[0].text, "счёт");
+        change(&f, &e, |x| x.text = "счёт".into()).unwrap();
+        // Known only by the old look, still the same shot.
+        change(&f, &e, |x| assert!(x.tag(" #Работа ") && !x.tag("работа"))).unwrap();
+        let now = &load(&f)[0];
+        assert_eq!((now.text.as_str(), now.tags.len()), ("счёт", 1));
+        assert!(matches(now, "#раб").is_some() && matches(now, "игра").is_none());
         let _ = std::fs::remove_dir_all(f.parent().unwrap());
     }
 
@@ -245,14 +294,27 @@ mod tests {
             app: String::new(),
             kind: "region".into(),
             text: String::new(),
+            fav: false,
+            tags: Vec::new(),
         };
-        append(&f, &at("2026-01-01T10:00:00")).unwrap();
+        let old = Entry {
+            path: "old".into(),
+            ..at("2026-01-01T10:00:00")
+        };
+        append(&f, &old).unwrap();
+        // An older entry of a file that has a newer one: the file is not for the bin.
+        append(&f, &at("2026-01-02T10:00:00")).unwrap();
         append(&f, &at("2026-10-29T10:00:00")).unwrap();
         append(&f, &at("not a date")).unwrap();
+        let loved = Entry {
+            fav: true,
+            ..at("2025-01-01T10:00:00")
+        };
+        append(&f, &loved).unwrap();
         let now = "2026-10-30T10:00:00";
         assert!(prune(&f, now, 0).unwrap().is_empty());
-        assert_eq!(prune(&f, now, 30).unwrap()[0].time, "2026-01-01T10:00:00");
-        assert_eq!(load(&f).len(), 2, "a broken date stays");
+        assert_eq!(prune(&f, now, 30).unwrap(), [old]);
+        assert_eq!(load(&f).len(), 3, "a broken date and a favourite stay");
         let _ = std::fs::remove_dir_all(f.parent().unwrap());
     }
 
@@ -304,6 +366,8 @@ mod tests {
             app: "Discord".into(),
             kind: "region".into(),
             text: "первая\nСчёт на 2 400".into(),
+            fav: false,
+            tags: Vec::new(),
         };
         assert_eq!(matches(&e, "счёт").as_deref(), Some("Счёт на 2 400"));
         assert_eq!(matches(&e, "disc").as_deref(), Some(""));

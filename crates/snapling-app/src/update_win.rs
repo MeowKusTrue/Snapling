@@ -42,6 +42,8 @@ struct Update {
     step: Step,
     /// The user pressed something: the card follows the download.
     asked: bool,
+    /// «Update» was pressed: installed as soon as it is here, without another question.
+    go: bool,
     /// Cancelled by the user: not downloaded again without them.
     stopped: bool,
 }
@@ -115,8 +117,8 @@ fn news_file() -> PathBuf {
     crate::app_dir("LOCALAPPDATA").join("updated.json")
 }
 
-fn installed() -> bool {
-    std::env::current_exe().is_ok_and(|e| crate::portable_dir(&e).is_none())
+fn portable() -> bool {
+    std::env::current_exe().is_ok_and(|e| crate::portable_dir(&e).is_some())
 }
 
 /// Reads what the last update left and starts looking for the next one.
@@ -166,6 +168,11 @@ fn find(mode: UpdateMode) -> Result<(), String> {
     let Some(release) = snapling_translate::latest_release_with_proxy(&proxies())? else {
         return Ok(());
     };
+    let release = if portable() {
+        release.for_portable()
+    } else {
+        release
+    };
     if !snapling_translate::is_newer(&release.tag, &current()) {
         let _ = std::fs::remove_dir_all(update_dir());
         return Ok(());
@@ -174,7 +181,7 @@ fn find(mode: UpdateMode) -> Result<(), String> {
     if skipped && !snapling_translate::is_important(&release.notes) {
         return Ok(());
     }
-    let ahead = mode != UpdateMode::Notify && release.setup.is_some() && installed();
+    let ahead = mode != UpdateMode::Notify && release.setup.is_some();
     let mut slot = lock();
     let known = slot.as_ref().is_some_and(|u| {
         let start = ahead && !u.stopped;
@@ -201,6 +208,7 @@ fn find(mode: UpdateMode) -> Result<(), String> {
         release,
         step: Step::Found,
         asked,
+        go: false,
         stopped,
     });
     drop(slot);
@@ -246,6 +254,8 @@ fn download() {
             Err(_) if progress.is_cancelled() => Step::Found,
             Err(e) => {
                 warn!("update download: {e}");
+                // Half an hour later the user is busy with something else.
+                u.go = false;
                 Step::Failed(e, now())
             }
         };
@@ -292,10 +302,12 @@ pub fn open_card() {
     CLOSED.set(false);
     state_set_str("update_later", "0");
     set_asked(true);
-    let fetch = lock()
-        .as_ref()
-        .is_some_and(|u| matches!(u.step, Step::Found | Step::Failed(..)));
-    if fetch && installed() {
+    let fetch = lock().as_mut().is_some_and(|u| {
+        // On a download the row only opens the card.
+        u.go |= !matches!(u.step, Step::Loading(_));
+        matches!(u.step, Step::Found | Step::Failed(..))
+    });
+    if fetch {
         download();
     }
 }
@@ -303,6 +315,7 @@ pub fn open_card() {
 fn set_asked(on: bool) {
     if let Some(u) = lock().as_mut() {
         u.asked = on;
+        u.go &= on;
     }
 }
 
@@ -343,12 +356,32 @@ pub fn tick(cfg: &Config) {
         answer(ask);
     }
     let card = card(cfg.ui.update_mode);
-    let quiet = card.is_some()
+    // Asked for already: no second question. Work in progress is waited for.
+    let go = lock()
+        .as_ref()
+        .filter(|u| u.go && matches!(u.step, Step::Ready(..)))
+        .map(|u| number(&u.release.tag).to_string());
+    let quiet = (card.is_some() || go.is_some())
         && (recording_busy()
             || snapling_win::toast::is_open()
             || snapling_win::overlay::is_open()
             || snapling_win::do_not_disturb()
             || snapling_win::game_in_front());
+    if let Some(v) = go
+        && !WAITED.get()
+    {
+        match busy() {
+            Some(why) => {
+                WAIT.set(Some(why));
+                WAITED.set(true);
+            }
+            None if !quiet => {
+                update_ui::show(installing_card(&v));
+                return install(true);
+            }
+            None => {}
+        }
+    }
     match card {
         Some(card) if !quiet => update_ui::show(card),
         _ => update_ui::close(),
@@ -401,6 +434,9 @@ fn answer(ask: UpdateAsk) {
     match ask {
         UpdateAsk::Get | UpdateAsk::Retry => {
             set_asked(true);
+            if let Some(u) = lock().as_mut() {
+                u.go = true;
+            }
             download();
         }
         UpdateAsk::Later => {
@@ -414,7 +450,7 @@ fn answer(ask: UpdateAsk) {
         }
         UpdateAsk::Cancel => {
             if let Some(u) = lock().as_mut() {
-                (u.asked, u.stopped) = (false, true);
+                (u.asked, u.go, u.stopped) = (false, false, true);
                 if let Step::Loading(p) = &u.step {
                     p.cancel();
                 }
@@ -425,6 +461,9 @@ fn answer(ask: UpdateAsk) {
             Some(why) => {
                 WAIT.set(Some(why));
                 WAITED.set(true);
+                if let Some(u) = lock().as_mut() {
+                    u.go = true;
+                }
             }
             None => {
                 update_ui::show(installing_card(number(&tag)));
@@ -466,6 +505,7 @@ fn install(relaunch: bool) {
     if cfg!(debug_assertions) {
         // As long as the real installer takes to start.
         std::thread::sleep(Duration::from_secs(1));
+        set_asked(false);
         return info!("update: a debug build installs nothing");
     }
     let same = snapling_translate::file_sha256(&path).is_ok_and(|now| now == sum);
@@ -486,6 +526,7 @@ fn install(relaunch: bool) {
         if let Some(u) = lock().as_mut() {
             u.step = Step::Failed(e, now());
             u.asked = true;
+            u.go = false;
         }
     }
 }
@@ -530,7 +571,7 @@ fn card(mode: UpdateMode) -> Option<UpdateCard> {
             title: t("Обновлю позже").into(),
             sub: why.into(),
             text: tf(
-                "Версия {v} уже скачана. Предложу перезапуск, когда можно будет.",
+                "Версия {v} уже скачана. Обновлюсь, как только закончите.",
                 &[("v", &v)],
             ),
             buttons: vec![plain(UpdateAsk::Close, t("Понятно"))],
@@ -548,7 +589,7 @@ fn card(mode: UpdateMode) -> Option<UpdateCard> {
     let yours = tf("У вас {0}", &[("0", &current())]);
     match &u.step {
         Step::Found => {
-            let setup = u.release.setup.is_some() && installed();
+            let setup = u.release.setup.is_some();
             // On its way without a question.
             if setup && mode != UpdateMode::Notify && !u.asked {
                 return None;
@@ -580,7 +621,12 @@ fn card(mode: UpdateMode) -> Option<UpdateCard> {
         }
         Step::Loading(p) if u.asked => {
             card.title = tf("Скачиваю {v}", &[("v", &v)]);
-            card.sub = t("Можно продолжать работу").into();
+            card.sub = if u.go {
+                t("Обновлюсь и откроюсь сам")
+            } else {
+                t("Можно продолжать работу")
+            }
+            .into();
             let got = p.megabytes().map_or_else(
                 || t("Скачиваю…").to_string(),
                 |(done, all)| tf("{0} из {1} МБ", &[("0", &mb(done)), ("1", &mb(all))]),
@@ -593,7 +639,7 @@ fn card(mode: UpdateMode) -> Option<UpdateCard> {
             card.title = tf("Версия {v} готова", &[("v", &v)]);
             card.sub = t("Перезапуск займёт около 10 секунд").into();
             card.buttons = vec![
-                primary(UpdateAsk::Restart, t("Перезапустить")),
+                primary(UpdateAsk::Restart, t("Обновить")),
                 plain(UpdateAsk::OnExit, t("При выходе")),
             ];
             let (ask, label) = if u.asked || important {

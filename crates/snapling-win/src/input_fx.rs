@@ -9,33 +9,32 @@ use snapling_core::keys::{Key, Mods, Typed};
 use snapling_core::selection::Rect;
 use snapling_core::zoom::View;
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
+    D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE,
     D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_ROUNDED_RECT,
-    D2D1CreateFactory, ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1DeviceContext, ID2D1Factory1,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Bitmap1,
+    ID2D1BitmapBrush1, ID2D1DeviceContext, ID2D1Factory1, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_TEXTURE2D_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VPIV_DIMENSION_TEXTURE2D,
     ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D, ID3D11VideoDevice,
     ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
 };
-use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_METRICS, DWriteCreateFactory, IDWriteFactory,
-    IDWriteFontCollection, IDWriteTextFormat,
-};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISurface};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+};
+use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation, IUIAutomationElement};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, GetKeyboardLayout, HKL, MAPVK_VK_TO_CHAR, MapVirtualKeyExW,
     ToUnicodeEx,
@@ -46,7 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
     WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_USER,
 };
-use windows::core::{Interface, w};
+use windows::core::Interface;
 use windows_numerics::{Matrix3x2, Vector2};
 
 const RING: Duration = Duration::from_millis(450);
@@ -67,6 +66,10 @@ pub(crate) struct State {
     clicks: Vec<Click>,
     typed: Typed,
     last_key: Option<Instant>,
+    /// How many times everything typed was dropped.
+    forgotten: u32,
+    /// What may be drawn: `typed` once the field it went to is known to be no password.
+    shown: Option<(Typed, Instant)>,
     mode: KeysMode,
     track_clicks: bool,
     zoom: bool,
@@ -78,6 +81,8 @@ pub(crate) struct Fx {
     state: Arc<Mutex<State>>,
     thread: u32,
     join: Option<std::thread::JoinHandle<()>>,
+    /// Ends the thread that looks for password fields.
+    over: Arc<AtomicBool>,
 }
 
 thread_local! {
@@ -251,6 +256,168 @@ unsafe extern "system" fn key_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
     unsafe { CallNextHookEx(None, code, wp, lp) }
 }
 
+/// The focused field and whether it is for a password; `None`: the program does not say.
+fn focused(uia: &IUIAutomation) -> Option<(IUIAutomationElement, bool)> {
+    let field = unsafe { uia.GetFocusedElement() }.ok()?;
+    let secret = unsafe { field.CurrentIsPassword() }.ok()?.as_bool();
+    Some((field, secret))
+}
+
+/// Lets the keys through to the picture once the field they went to has been looked at. Outside
+/// the hook: another program answers here, and it may be slow.
+fn watch_fields(state: &Mutex<State>, over: &AtomicBool) {
+    const LOOK: Duration = Duration::from_millis(30);
+    const IDLE: Duration = Duration::from_millis(200);
+    let uia: Option<IUIAutomation> = unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()
+    };
+    let mut asked = Instant::now();
+    let mut before = uia.as_ref().and_then(focused);
+    while !over.load(Ordering::Relaxed) {
+        std::thread::sleep(LOOK);
+        let Ok((new, forgotten)) = state.lock().map(|s| {
+            let fresh = s.last_key.filter(|at| {
+                let shown = s.shown.as_ref().is_some_and(|(_, t)| t == at);
+                !shown && !s.typed.text.is_empty()
+            });
+            (fresh.map(|at| (s.typed.clone(), at)), s.forgotten)
+        }) else {
+            return;
+        };
+        // Browsers describe their fields only after someone has asked for a while.
+        if new.is_none() && asked.elapsed() < IDLE {
+            continue;
+        }
+        asked = Instant::now();
+        let now = uia.as_ref().and_then(focused);
+        let field = match (&uia, &before, &now) {
+            (_, _, Some((_, true))) => Field::Secret,
+            (Some(u), Some((a, false)), Some((b, false)))
+                if unsafe { u.CompareElements(a, b) }.is_ok_and(|same| same.as_bool()) =>
+            {
+                Field::Plain
+            }
+            _ => Field::Unknown,
+        };
+        before = now;
+        let Ok(mut s) = state.lock() else { return };
+        s.settle(new, field, forgotten);
+    }
+}
+
+/// Where the keys since the last look went.
+#[derive(Clone, Copy, PartialEq)]
+enum Field {
+    Secret,
+    /// The same field before the keys and after them, and it is not for a password.
+    Plain,
+    /// The program does not say, or the focus has moved: the letters may belong to a password.
+    Unknown,
+}
+
+impl State {
+    /// `new`: the keys taken before the look, when `forgotten` was read.
+    fn settle(&mut self, new: Option<(Typed, Instant)>, field: Field, forgotten: u32) {
+        match field {
+            Field::Secret => return self.forget(),
+            // Kept, they would come out with the next letter in an open field.
+            Field::Unknown if self.typed.is_typing() => {
+                self.typed.reset();
+                self.last_key = None;
+            }
+            _ => {}
+        }
+        if let Some((typed, at)) = new
+            && self.forgotten == forgotten
+            && (field == Field::Plain || !typed.is_typing())
+        {
+            self.shown = Some((typed, at));
+        }
+    }
+
+    fn forget(&mut self) {
+        self.typed.reset();
+        self.last_key = None;
+        self.shown = None;
+        self.forgotten += 1;
+    }
+}
+
+impl State {
+    /// The keys on screen now and how solid they are.
+    fn keys(&self, now: Instant) -> Option<(&Typed, f32)> {
+        let (typed, at) = self.shown.as_ref()?;
+        let el = now.duration_since(*at);
+        if el < SHOWN {
+            Some((typed, 1.0))
+        } else if el < SHOWN + FADE {
+            let out = (el - SHOWN).as_secs_f32() / FADE.as_secs_f32();
+            Some((typed, 1.0 - out))
+        } else {
+            None
+        }
+    }
+}
+
+/// Height of the letters on a frame `h` high.
+fn key_px(h: f32) -> f32 {
+    (h * 0.022).max(16.0)
+}
+
+/// The keys on frames in memory, for a GIF.
+#[derive(Default)]
+pub(crate) struct KeyStamp {
+    text: String,
+    pic: Option<(Vec<u8>, u32, u32)>,
+}
+
+impl KeyStamp {
+    /// `shrink`: how many times smaller the frame gets in the file.
+    pub(crate) fn draw(&mut self, fx: &Fx, frame: &mut [u8], w: u32, h: u32, shrink: f32) {
+        let alpha = {
+            let Ok(s) = fx.state.lock() else { return };
+            let Some((typed, alpha)) = s.keys(Instant::now()) else {
+                return;
+            };
+            if self.text != typed.text {
+                let px = key_px(h as f32).max(16.0 * shrink);
+                self.pic = snapling_scene::draw_keys(&typed.caps(), typed.is_typing(), px);
+                self.text.clone_from(&typed.text);
+            }
+            alpha
+        };
+        if let Some((pic, pw, ph)) = &self.pic {
+            stamp(frame, (w, h), pic, (*pw, *ph), alpha);
+        }
+    }
+}
+
+/// Lays a premultiplied picture on the bottom middle of a frame; what does not fit is cut.
+fn stamp(frame: &mut [u8], (w, h): (u32, u32), pic: &[u8], (pw, ph): (u32, u32), alpha: f32) {
+    let left = (i64::from(w) - i64::from(pw)) / 2;
+    let top = (f64::from(h) * 0.94) as i64 - i64::from(ph);
+    let a = (alpha * 256.0) as u32;
+    for (y, row) in pic.chunks_exact(pw as usize * 4).enumerate() {
+        let fy = top + y as i64;
+        if fy < 0 || fy >= i64::from(h) {
+            continue;
+        }
+        for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
+            let fx = left + x as i64;
+            if fx < 0 || fx >= i64::from(w) || px[3] == 0 {
+                continue;
+            }
+            let at = (fy as usize * w as usize + fx as usize) * 4;
+            let keep = 255 - ((u32::from(px[3]) * a) >> 8);
+            for c in 0..3 {
+                let under = u32::from(frame[at + c]) * keep / 255;
+                frame[at + c] = (under + ((u32::from(px[c]) * a) >> 8)).min(255) as u8;
+            }
+        }
+    }
+}
+
 /// The app's own combos from the user's config, read once; they are not shown on the video.
 fn own_hotkeys() -> Vec<Hotkey> {
     use snapling_core::config::{Action, Config, Hotkeys};
@@ -278,6 +445,8 @@ impl Fx {
             clicks: Vec::with_capacity(MAX_CLICKS),
             typed: Typed::hiding(own_hotkeys()),
             last_key: None,
+            forgotten: 0,
+            shown: None,
             mode: rec.keys,
             track_clicks: rec.clicks,
             zoom: rec.zoom,
@@ -307,10 +476,16 @@ impl Fx {
             }
         });
         let thread = rx.recv().ok()?;
+        let over = Arc::new(AtomicBool::new(false));
+        if want_keys {
+            let (state, over) = (state.clone(), over.clone());
+            std::thread::spawn(move || watch_fields(&state, &over));
+        }
         Some(Self {
             state,
             thread,
             join: Some(join),
+            over,
         })
     }
 
@@ -319,8 +494,7 @@ impl Fx {
         if let Ok(mut s) = self.state.lock() {
             s.clicks.clear();
             s.click = None;
-            s.typed.reset();
-            s.last_key = None;
+            s.forget();
         }
     }
 
@@ -330,8 +504,7 @@ impl Fx {
             s.track_clicks = false;
             s.mode = KeysMode::Off;
             s.clicks.clear();
-            s.typed.reset();
-            s.last_key = None;
+            s.forget();
         }
     }
 
@@ -347,6 +520,7 @@ impl Fx {
 
 impl Drop for Fx {
     fn drop(&mut self) {
+        self.over.store(true, Ordering::Relaxed);
         let _ = unsafe { PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0)) };
         if let Some(j) = self.join.take() {
             let _ = j.join();
@@ -416,16 +590,14 @@ pub(crate) struct Painter {
     state: Arc<Mutex<State>>,
     d2d: ID2D1DeviceContext,
     brush: ID2D1SolidColorBrush,
-    format: IDWriteTextFormat,
-    dwrite: IDWriteFactory,
     mt: ID3D11Multithread,
     comp: ID3D11Texture2D,
     pub(crate) view: ID3D11VideoProcessorInputView,
     origin: (i32, i32),
     scale: f32,
     size: (f32, f32),
-    font: f32,
-    text: RefCell<(String, f32)>,
+    /// The keys drawn last: their text, picture and its size.
+    keys: RefCell<Option<(String, ID2D1Bitmap1, f32, f32)>>,
     pub(crate) cam: Option<Cam>,
 }
 
@@ -472,41 +644,19 @@ impl Painter {
         unsafe { d2d.SetTarget(&bitmap) };
         let brush = unsafe { d2d.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, 1.0), None) }?;
 
-        let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }?;
-        let font = (desc.Height as f32 * 0.022).max(16.0);
-        let format = unsafe {
-            dwrite.CreateTextFormat(
-                w!("Segoe UI"),
-                None::<&IDWriteFontCollection>,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                font,
-                w!("en-us"),
-            )
-        }?;
-        unsafe {
-            format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-        }
-        let me = Self {
+        Ok(Self {
             mt: device.cast::<ID3D11Multithread>()?,
             state,
             d2d,
             brush,
-            format,
-            dwrite,
             comp,
             view,
             origin,
             scale: dpi as f32 / 96.0,
             size: (desc.Width as f32, desc.Height as f32),
-            font,
-            text: RefCell::new((String::new(), 0.0)),
+            keys: RefCell::new(None),
             cam: None,
-        };
-        me.measure("Ctrl+Shift+S");
-        Ok(me)
+        })
     }
 
     /// Draws what is visible now: `Some(false)` when nothing is, then `held` goes to the encoder
@@ -534,23 +684,15 @@ impl Painter {
             for (slot, c) in rings.iter_mut().zip(&s.clicks) {
                 *slot = Some(*c);
             }
-            if let Some(t) = s.last_key
-                && !s.typed.text.is_empty()
-            {
-                let el = now.duration_since(t);
-                if el < SHOWN {
-                    key_alpha = 1.0;
-                } else if el < SHOWN + FADE {
-                    key_alpha = 1.0 - (el - SHOWN).as_secs_f32() / FADE.as_secs_f32();
-                }
-                if key_alpha > 0.0 && self.text.borrow().0 != s.typed.text {
-                    fresh = Some(s.typed.text.clone());
+            if let Some((typed, alpha)) = s.keys(now) {
+                key_alpha = alpha;
+                if self.keys.borrow().as_ref().map(|k| &k.0) != Some(&typed.text) {
+                    fresh = Some(typed.clone());
                 }
             }
         }
-        if let Some(text) = fresh {
-            let width = self.measure(&text);
-            *self.text.borrow_mut() = (text, width);
+        if let Some(typed) = fresh {
+            *self.keys.borrow_mut() = self.key_picture(&typed);
         }
         let cam = self.cam.as_ref().filter(|c| c.cam.has_frame());
         if key_alpha <= 0.0 && rings[0].is_none() && cam.is_none() && hidden.is_empty() {
@@ -753,17 +895,26 @@ impl Painter {
         }
     }
 
-    fn measure(&self, text: &str) -> f32 {
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        let mut m = DWRITE_TEXT_METRICS::default();
-        unsafe {
-            self.dwrite
-                .CreateTextLayout(&wide, &self.format, self.size.0, self.size.1)
-                .and_then(|l| l.GetMetrics(&mut m))
-                .map_or(self.font * wide.len() as f32, |()| {
-                    m.widthIncludingTrailingWhitespace
-                })
-        }
+    fn key_picture(&self, typed: &Typed) -> Option<(String, ID2D1Bitmap1, f32, f32)> {
+        let px = key_px(self.size.1);
+        let (pic, w, h) = snapling_scene::draw_keys(&typed.caps(), typed.is_typing(), px)?;
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+            ..Default::default()
+        };
+        let size = D2D_SIZE_U {
+            width: w,
+            height: h,
+        };
+        let data = Some(pic.as_ptr().cast());
+        let bitmap = unsafe { self.d2d.CreateBitmap(size, data, w * 4, &props) }.ok()?;
+        Some((typed.text.clone(), bitmap, w as f32, h as f32))
     }
 
     unsafe fn ring(&self, c: &Click, now: Instant) {
@@ -800,36 +951,23 @@ impl Painter {
     }
 
     unsafe fn pill(&self, alpha: f32) {
-        let cached = self.text.borrow();
-        let wide: Vec<u16> = cached.0.encode_utf16().collect();
-        let (w, h) = (cached.1 + self.font * 1.8, self.font * 1.9);
+        let keys = self.keys.borrow();
+        let Some((_, bitmap, w, h)) = keys.as_ref() else {
+            return;
+        };
         let bottom = self.size.1 * 0.94;
-        let left = (self.size.0 - w) / 2.0;
+        let left = ((self.size.0 - w) / 2.0).round();
+        let top = (bottom - h).round();
         let rect = D2D_RECT_F {
             left,
-            top: bottom - h,
+            top,
             right: left + w,
-            bottom,
+            bottom: top + h,
         };
+        let mode = D2D1_INTERPOLATION_MODE_LINEAR;
         unsafe {
-            self.brush.SetColor(&color(0.0, 0.0, 0.0, 0.7 * alpha));
-            self.d2d.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect,
-                    radiusX: 10.0 * self.scale,
-                    radiusY: 10.0 * self.scale,
-                },
-                &self.brush,
-            );
-            self.brush.SetColor(&color(1.0, 1.0, 1.0, alpha));
-            self.d2d.DrawText(
-                &wide,
-                &self.format,
-                &rect,
-                &self.brush,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
+            self.d2d
+                .DrawBitmap(bitmap, Some(&rect), alpha, mode, None, None);
         }
     }
 }
@@ -894,6 +1032,8 @@ mod live {
             g.typed
                 .press(KeysMode::All, m, snapling_core::keys::Key::Char('s'));
             g.last_key = Some(now);
+            // As if the focused field had been looked at.
+            g.shown = Some((g.typed.clone(), now));
         });
         let res = crate::gpu_rec::record(
             area,
@@ -907,5 +1047,61 @@ mod live {
         poke.join().unwrap();
         assert!(res.is_ok(), "record failed");
         println!("file {}", path.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_land_on_a_frame_and_fade() {
+        let caps = ["Ctrl".to_string(), "S".to_string()];
+        let (pic, pw, ph) = snapling_scene::draw_keys(&caps, false, 20.0).unwrap();
+        let mut frame = vec![200u8; 400 * 300 * 4];
+        stamp(&mut frame, (400, 300), &pic, (pw, ph), 1.0);
+        let at = |x: usize, y: usize| frame[(y * 400 + x) * 4];
+        assert_eq!(at(5, 5), 200, "only the plate changes");
+        assert!(at(200, 282 - ph as usize + 3) < 80, "the plate is dark");
+        // Wider than the frame: cut, not a crash.
+        let mut small = vec![200u8; 40 * 20 * 4];
+        stamp(&mut small, (40, 20), &pic, (pw, ph), 0.5);
+        assert!(small.iter().any(|b| *b != 200));
+    }
+
+    #[test]
+    fn letters_of_a_password_never_come_out() {
+        let mut s = State {
+            clicks: Vec::new(),
+            typed: Typed::hiding(Vec::new()),
+            last_key: None,
+            forgotten: 0,
+            shown: None,
+            mode: KeysMode::All,
+            track_clicks: false,
+            zoom: false,
+            click: None,
+            caps: false,
+        };
+        let press = |s: &mut State, c: char| {
+            s.typed.press(KeysMode::All, Mods::default(), Key::Char(c));
+            s.last_key = Some(Instant::now());
+            Some((s.typed.clone(), s.last_key.unwrap()))
+        };
+        // The program is silent, or the focus has left the field: nothing is kept for later.
+        let new = press(&mut s, 'p');
+        s.settle(new, Field::Unknown, 0);
+        assert!(s.shown.is_none());
+        let new = press(&mut s, 'a');
+        s.settle(new, Field::Plain, 0);
+        assert_eq!(s.shown.as_ref().unwrap().0.text, "a");
+        // Forgotten while the program was answering.
+        let new = press(&mut s, 'b');
+        s.forget();
+        s.settle(new, Field::Plain, 0);
+        assert!(s.shown.is_none());
+        let new = press(&mut s, 'x');
+        s.settle(new, Field::Secret, 1);
+        assert!(s.shown.is_none() && s.typed.text.is_empty());
     }
 }

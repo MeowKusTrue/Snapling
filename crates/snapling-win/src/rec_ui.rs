@@ -1,20 +1,25 @@
 //! What shows during a recording or a long shot: a frame around the area and a pill with the
-//! time. Both stay out of the capture; a click on the pill stops the recording.
+//! time, or the bar of a long shot. Both stay out of the capture.
 
 use crate::lparam_point;
+use crate::record::long;
 use crate::toast::{blit, helper_window, under_point};
-use snapling_core::i18n::t;
+use snapling_core::i18n::{t, tf};
 use snapling_core::selection::Rect;
-use snapling_scene::{PILL_SIZE, draw_pill, draw_rec_frame, pill_button};
+use snapling_scene::{
+    LONG_SIZE, PILL_SIZE, draw_long, draw_pill, draw_rec_frame, long_button, pill_button,
+};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::Instant;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GetWindowRect, HWND_TOPMOST, IsWindowVisible, KillTimer, MA_NOACTIVATE,
-    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetTimer, SetWindowDisplayAffinity, SetWindowPos,
-    ShowWindow, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_TIMER,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    CallNextHookEx, DefWindowProcW, GetWindowRect, HHOOK, HWND_TOPMOST, IsWindowVisible, KillTimer,
+    LLMHF_INJECTED, MA_NOACTIVATE, MSLLHOOKSTRUCT, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SetTimer, SetWindowDisplayAffinity, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    UnhookWindowsHookEx, WDA_EXCLUDEFROMCAPTURE, WH_MOUSE_LL, WINDOW_EX_STYLE, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEWHEEL, WM_TIMER, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 use windows::core::{PCWSTR, w};
 
@@ -35,6 +40,7 @@ thread_local! {
     static PILL: Cell<HWND> = Cell::new(HWND::default());
     static ASKED: Cell<Option<Ask>> = const { Cell::new(None) };
     static SCROLLING: Cell<bool> = const { Cell::new(false) };
+    static WHEEL: Cell<Option<HHOOK>> = const { Cell::new(None) };
     static SCALE: Cell<f32> = const { Cell::new(1.0) };
     static BEGIN: Cell<Option<Instant>> = const { Cell::new(None) };
     /// Since when the recording is paused.
@@ -65,9 +71,6 @@ pub(crate) fn over_pill(p: POINT) -> bool {
 }
 
 fn label() -> (String, Option<String>) {
-    if SCROLLING.get() {
-        return (t("Прокрутка · Esc — стоп").to_string(), None);
-    }
     let secs = BEGIN.get().map_or(0, |b| match PAUSED.get() {
         Some(p) => p.duration_since(b).as_secs(),
         None => b.elapsed().as_secs(),
@@ -78,23 +81,58 @@ fn label() -> (String, Option<String>) {
     )
 }
 
+fn render_long(hwnd: HWND, s: f32) {
+    let on = |v: &std::sync::atomic::AtomicBool| v.load(Ordering::Relaxed);
+    let (hand, lost) = (on(&long::HAND), on(&long::LOST));
+    let label = if lost {
+        t("Слишком быстро, прокрути чуть назад")
+    } else if hand {
+        t("Крути колесо, я склею")
+    } else if on(&long::AWAY) {
+        t("Верни курсор на страницу")
+    } else {
+        t("Прокручиваю")
+    };
+    let rows = tf("{n} px", &[("n", &long::ROWS.load(Ordering::Relaxed))]);
+    let mode = if hand {
+        t("Авто")
+    } else {
+        t("Вручную")
+    };
+    let (w, h) = ((LONG_SIZE.0 * s) as u32, (LONG_SIZE.1 * s) as u32);
+    blit(hwnd, w, h, |pm| {
+        draw_long(pm, label, &rows, [mode, t("Готово")], lost, s)
+    });
+}
+
+/// The user turned the wheel: from here it is theirs.
+extern "system" fn wheel_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code >= 0 && wp.0 as u32 == WM_MOUSEWHEEL {
+        let info = unsafe { &*(lp.0 as *const MSLLHOOKSTRUCT) };
+        // Our own turns are marked as injected.
+        if info.flags & LLMHF_INJECTED == 0 {
+            long::HAND.store(true, Ordering::Relaxed);
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wp, lp) }
+}
+
 fn render_pill() {
     let hwnd = PILL.get();
     let s = SCALE.get();
+    if SCROLLING.get() {
+        return render_long(hwnd, s);
+    }
     let (w, h) = ((PILL_SIZE.0 * s) as u32, (PILL_SIZE.1 * s) as u32);
     let pause = if PAUSED.get().is_some() {
         t("Дальше")
     } else {
         t("Пауза")
     };
-    let buttons: &[&str] = if SCROLLING.get() {
-        &[]
-    } else {
-        &[pause, t("Отменить")]
-    };
+    let buttons = [pause, t("Отменить")];
     let (head, time) = label();
     blit(hwnd, w, h, |pm| {
-        draw_pill(pm, &head, time.as_deref(), buttons, s)
+        draw_pill(pm, &head, time.as_deref(), &buttons, s)
     });
 }
 
@@ -118,7 +156,7 @@ pub fn began(at: Instant) {
     }
 }
 
-/// Marks `area` (desktop pixels). `scrolling`: a long shot, nothing to click.
+/// Marks `area` (desktop pixels). `scrolling`: a long shot, with a bar of its own.
 pub fn show(area: Rect, scrolling: bool) {
     let (frame, pill) = (FRAME.get(), PILL.get());
     if frame.is_invalid() || pill.is_invalid() {
@@ -139,7 +177,8 @@ pub fn show(area: Rect, scrolling: bool) {
     };
     BEGIN.set(Some(Instant::now()));
     PAUSED.set(None);
-    let (pw, ph) = ((PILL_SIZE.0 * s) as i32, (PILL_SIZE.1 * s) as i32);
+    let size = if scrolling { LONG_SIZE } else { PILL_SIZE };
+    let (pw, ph) = ((size.0 * s) as i32, (size.1 * s) as i32);
     let px = (area.left + (area.width - pw) / 2)
         .min(work.right - pw)
         .max(work.left);
@@ -162,13 +201,19 @@ pub fn show(area: Rect, scrolling: bool) {
     unsafe {
         let _ = ShowWindow(frame, SW_SHOWNOACTIVATE);
         let _ = ShowWindow(pill, SW_SHOWNOACTIVATE);
-        SetTimer(Some(pill), 1, 500, None);
+        SetTimer(Some(pill), 1, if scrolling { 100 } else { 500 }, None);
+        if scrolling && WHEEL.get().is_none() {
+            WHEEL.set(SetWindowsHookExW(WH_MOUSE_LL, Some(wheel_proc), None, 0).ok());
+        }
     }
 }
 
 pub fn hide() {
     let (frame, pill) = (FRAME.get(), PILL.get());
     unsafe {
+        if let Some(h) = WHEEL.take() {
+            let _ = UnhookWindowsHookEx(h);
+        }
         let _ = KillTimer(Some(pill), 1);
         let _ = ShowWindow(frame, SW_HIDE);
         let _ = ShowWindow(pill, SW_HIDE);
@@ -184,6 +229,17 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     match msg {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_TIMER => render_pill(),
+        WM_LBUTTONUP if SCROLLING.get() => {
+            match long_button(lparam_point(lp).x as f32, SCALE.get()) {
+                Some(0) => {
+                    long::HAND.fetch_xor(true, Ordering::Relaxed);
+                    long::LOST.store(false, Ordering::Relaxed);
+                }
+                Some(_) => long::END.store(1, Ordering::Relaxed),
+                None => {}
+            }
+            render_pill();
+        }
         WM_LBUTTONUP => {
             let width = PILL_SIZE.0 * SCALE.get();
             let ask = match pill_button(lparam_point(lp).x as f32, width, 2) {

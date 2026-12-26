@@ -6,6 +6,7 @@ use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
 use egui_phosphor::regular as icon;
 use snapling_core::config::{Config, Online};
 use snapling_core::i18n::{t, tf};
+use snapling_core::table;
 use snapling_translate::Progress;
 use snapling_translate::{Direction, LANGS, Lang, Model, detect, lang_name, route, target_for};
 use snapling_translate::{one_line, segments};
@@ -49,6 +50,9 @@ pub fn run(file: &Path, hooks: Hooks, text_only: bool) {
         }
     };
     crate::remove_handoff(file);
+    let cells = file.with_extension("tsv");
+    let table = std::fs::read_to_string(&cells).map_or(Vec::new(), |t| table::cells_of(&t));
+    crate::remove_handoff(&cells);
     let options = eframe::NativeOptions {
         viewport: ui::viewport_saved(
             if text_only { "text" } else { "translate" },
@@ -66,12 +70,10 @@ pub fn run(file: &Path, hooks: Hooks, text_only: bool) {
         options,
         Box::new(move |cc| {
             ui::init(cc);
-            Ok(Box::new(Window::new(
-                text,
-                hooks,
-                text_only,
-                cc.egui_ctx.clone(),
-            )))
+            let mut window = Window::new(text, hooks, text_only, cc.egui_ctx.clone());
+            window.as_table = table::is_mostly(&table) && !table.is_empty();
+            window.table = table;
+            Ok(Box::new(window))
         }),
     );
     if let Err(e) = res {
@@ -160,6 +162,9 @@ struct Window {
     from: Lang,
     to: Lang,
     text_only: bool,
+    /// The text as cells, empty when it is no table, and whether they are shown.
+    table: Vec<Vec<String>>,
+    as_table: bool,
     /// Models this pair lacks: the pane asks to download them.
     need: Vec<&'static Direction>,
     /// Id of the model download, apart from `pending`: translating does not lose it.
@@ -337,6 +342,8 @@ impl Window {
             original,
             translation: String::new(),
             text_only,
+            table: Vec::new(),
+            as_table: false,
             hooks,
             tx,
             rx,
@@ -622,6 +629,51 @@ impl Window {
         self.text_changed();
     }
 
+    fn copy_table(&mut self) {
+        self.status = match (self.hooks.copy_text)(&table::tsv(&self.table)) {
+            Ok(()) => t("Таблица скопирована, вставляйте в Excel").into(),
+            Err(e) => tf("Не удалось скопировать: {e}", &[("e", &e)]),
+        };
+    }
+
+    /// The cells read-only, with lines between them; scrolls both ways.
+    fn table_view(&self, ui: &mut egui::Ui, high: f32) {
+        let p = ui::pal(ui.ctx());
+        let columns = self.table.first().map_or(0, Vec::len);
+        egui::Frame::new()
+            .fill(p.well)
+            .stroke(egui::Stroke::new(1.0, p.line))
+            .corner_radius(10)
+            .inner_margin(egui::Margin::symmetric(0, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                egui::ScrollArea::both()
+                    .auto_shrink(false)
+                    .max_height(high)
+                    .show(ui, |ui| {
+                        egui::Grid::new("cells")
+                            .num_columns(columns)
+                            .striped(true)
+                            .spacing([18.0, 10.0])
+                            .show(ui, |ui| {
+                                for (i, row) in self.table.iter().enumerate() {
+                                    for (j, cell) in row.iter().enumerate() {
+                                        let color = if i == 0 { p.muted } else { p.soft };
+                                        ui.horizontal(|ui| {
+                                            if j == 0 {
+                                                ui.add_space(12.0);
+                                            }
+                                            let text = egui::RichText::new(cell);
+                                            ui.label(text.size(ui::TEXT_S).color(color));
+                                        });
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            });
+    }
+
     fn copy_original(&mut self) {
         self.status = match (self.hooks.copy_text)(&self.original) {
             Ok(()) => t("Текст скопирован в буфер").into(),
@@ -704,6 +756,30 @@ impl eframe::App for Window {
                     });
                 });
                 let gap = ui.spacing().item_spacing.y;
+                if self.text_only && !self.table.is_empty() {
+                    ui.horizontal(|ui| {
+                        let items = [t("Текст"), t("Таблица")];
+                        let now = usize::from(self.as_table);
+                        if let Some(i) = ui::segmented(ui, &items, now, 32.0) {
+                            self.as_table = i == 1;
+                            self.status.clear();
+                        }
+                        let (r, c) = (self.table.len(), self.table[0].len());
+                        let size = tf("строк {r}, колонок {c}", &[("r", &r), ("c", &c)]);
+                        ui.label(egui::RichText::new(size).size(ui::TEXT_XS).color(p.muted));
+                    });
+                }
+                if self.text_only && self.as_table {
+                    let high = (ui.available_height() - 40.0 - 40.0 - gap * 2.0).max(60.0);
+                    self.table_view(ui, high);
+                    if ui::primary(ui, t("Копировать таблицу"), Some(width), 40.0).clicked()
+                    {
+                        self.copy_table();
+                    }
+                    let status = egui::RichText::new(&self.status);
+                    ui.label(status.size(ui::TEXT_XS).color(p.muted));
+                    return;
+                }
                 let high = if self.text_only {
                     (ui.available_height() - 40.0 - 38.0 - 72.0 - gap * 4.0).max(60.0)
                 } else {

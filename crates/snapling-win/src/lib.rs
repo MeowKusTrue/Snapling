@@ -1350,6 +1350,40 @@ pub fn copy_file(path: &std::path::Path) -> Result<(), String> {
     put_clipboard(&[(CF_HDROP.0 as u32, block)])
 }
 
+/// Drags a file out of the window under the pressed button, as the Explorer does; always a copy.
+/// Blocks until the release; `true`: some window took it.
+pub fn drag_file(path: &std::path::Path) -> Result<bool, String> {
+    use windows::Win32::System::Com::IDataObject;
+    use windows::Win32::System::Ole::{
+        DROPEFFECT_COPY, DROPEFFECT_NONE, IDropSource, OleInitialize, OleUninitialize,
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetCapture;
+    use windows::Win32::UI::Shell::{
+        BHID_DataObject, IShellItem, SHCreateItemFromParsingName, SHDoDragDrop,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, PostThreadMessageW, WM_LBUTTONUP};
+    let name = windows::core::HSTRING::from(path.as_os_str());
+    unsafe {
+        let from = GetCapture();
+        OleInitialize(None).map_err(|e| e.to_string())?;
+        let done = (|| {
+            let item: IShellItem = SHCreateItemFromParsingName(&name, None)?;
+            let data: IDataObject = item.BindToHandler(None, &BHID_DataObject)?;
+            SHDoDragDrop(None, &data, None::<&IDropSource>, DROPEFFECT_COPY)
+        })();
+        OleUninitialize();
+        // The loop of the drag drops messages without a window: a job may have ended meanwhile.
+        let me = windows::Win32::System::Threading::GetCurrentThreadId();
+        let _ = PostThreadMessageW(me, record::WM_JOB_DONE, WPARAM(0), LPARAM(0));
+        // The release went to the drag: the window would think the button is still down.
+        if !from.is_invalid() {
+            let _ = PostMessageW(Some(from), WM_LBUTTONUP, WPARAM(0), LPARAM(-1));
+        }
+        done.map(|effect| effect != DROPEFFECT_NONE)
+            .map_err(|e: windows::core::Error| e.to_string())
+    }
+}
+
 /// CF_UNICODETEXT.
 pub fn copy_text(text: &str) -> Result<(), String> {
     let utf16: Vec<u16> = text.encode_utf16().chain([0]).collect();

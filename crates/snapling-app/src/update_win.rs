@@ -16,9 +16,9 @@ use tracing::{info, warn};
 
 /// The tray lives for days: it asks GitHub again after this many seconds, by the clock, so that
 /// a computer that slept asks as soon as it wakes. GitHub allows 60 questions an hour.
-const EVERY: u64 = 30 * 60;
-/// The same after a failed look.
-const RETRY: u64 = 10 * 60;
+const EVERY: u64 = 5 * 60;
+/// A failed download is tried again after this long.
+const RETRY: u64 = 30 * 60;
 /// «Later» keeps quiet this long.
 const LATER: u64 = 20 * 3600;
 /// Nobody is at the computer.
@@ -33,7 +33,8 @@ enum Step {
     Loading(Arc<Progress>),
     /// The installer and its SHA-256, checked again before it runs.
     Ready(PathBuf, String),
-    Failed(String),
+    /// Why, and when.
+    Failed(String, u64),
 }
 
 struct Update {
@@ -133,14 +134,10 @@ pub fn start() {
                 && let Ok(cfg) = Config::load_or_create(&crate::ui::config_path())
                 && cfg.ui.check_updates
             {
-                let wait = match find(cfg.ui.update_mode) {
-                    Ok(()) => EVERY,
-                    Err(e) => {
-                        warn!("update check: {e}");
-                        RETRY
-                    }
-                };
-                next = now() + wait;
+                if let Err(e) = find(cfg.ui.update_mode) {
+                    warn!("update check: {e}");
+                }
+                next = now() + EVERY;
             }
             std::thread::sleep(Duration::from_secs(30));
         }
@@ -184,7 +181,7 @@ fn find(mode: UpdateMode) -> Result<(), String> {
         u.release.tag == release.tag
             && match u.step {
                 Step::Found => !start,
-                Step::Failed(_) => false,
+                Step::Failed(_, at) => now().abs_diff(at) < RETRY,
                 _ => true,
             }
     });
@@ -199,7 +196,7 @@ fn find(mode: UpdateMode) -> Result<(), String> {
     let old = old.filter(|u| u.release.tag == release.tag);
     let asked = old.as_ref().is_some_and(|u| u.asked);
     let stopped = old.as_ref().is_some_and(|u| u.stopped);
-    let again = asked && old.is_some_and(|u| matches!(u.step, Step::Failed(_)));
+    let again = asked && old.is_some_and(|u| matches!(u.step, Step::Failed(..)));
     *slot = Some(Update {
         release,
         step: Step::Found,
@@ -249,7 +246,7 @@ fn download() {
             Err(_) if progress.is_cancelled() => Step::Found,
             Err(e) => {
                 warn!("update download: {e}");
-                Step::Failed(e)
+                Step::Failed(e, now())
             }
         };
     });
@@ -279,7 +276,7 @@ pub fn menu_line() -> Option<(String, String)> {
             tf("Версия {v} готова", &[("v", &v)]),
             t("Обновить").to_string(),
         ),
-        Step::Failed(_) => (
+        Step::Failed(..) => (
             tf("Версия {v} не скачалась", &[("v", &v)]),
             t("Повторить").to_string(),
         ),
@@ -297,7 +294,7 @@ pub fn open_card() {
     set_asked(true);
     let fetch = lock()
         .as_ref()
-        .is_some_and(|u| matches!(u.step, Step::Found | Step::Failed(_)));
+        .is_some_and(|u| matches!(u.step, Step::Found | Step::Failed(..)));
     if fetch && installed() {
         download();
     }
@@ -331,6 +328,11 @@ fn later() -> bool {
     state_get_str("update_later")
         .and_then(|s| s.parse::<u64>().ok())
         .is_some_and(|until| now() < until)
+}
+
+/// Something was pressed on the card: `tick` answers now, not on the next timer.
+pub fn pressed() -> bool {
+    update_ui::is_asked()
 }
 
 /// Handles the buttons and keeps the card in step; every tick of the tray thread.
@@ -424,7 +426,10 @@ fn answer(ask: UpdateAsk) {
                 WAIT.set(Some(why));
                 WAITED.set(true);
             }
-            None => install(true),
+            None => {
+                update_ui::show(installing_card(number(&tag)));
+                install(true);
+            }
         },
         UpdateAsk::OnExit => ON_EXIT.set(true),
         UpdateAsk::Page => open_page(&page),
@@ -459,6 +464,8 @@ fn install(relaunch: bool) {
         _ => return,
     };
     if cfg!(debug_assertions) {
+        // As long as the real installer takes to start.
+        std::thread::sleep(Duration::from_secs(1));
         return info!("update: a debug build installs nothing");
     }
     let same = snapling_translate::file_sha256(&path).is_ok_and(|now| now == sum);
@@ -477,7 +484,7 @@ fn install(relaunch: bool) {
         warn!("update: {e}");
         let _ = std::fs::remove_file(news_file());
         if let Some(u) = lock().as_mut() {
-            u.step = Step::Failed(e);
+            u.step = Step::Failed(e, now());
             u.asked = true;
         }
     }
@@ -597,7 +604,7 @@ fn card(mode: UpdateMode) -> Option<UpdateCard> {
             card.buttons
                 .push((ask, label.to_string(), UpdateStyle::Quiet));
         }
-        Step::Failed(e) if u.asked => {
+        Step::Failed(e, _) if u.asked => {
             return Some(UpdateCard {
                 title: tf("Версия {v} не установлена", &[("v", &v)]),
                 sub: t("Попробую ещё раз через полчаса").into(),
@@ -612,6 +619,15 @@ fn card(mode: UpdateMode) -> Option<UpdateCard> {
         _ => return None,
     }
     Some(card)
+}
+
+/// Stays on screen until the installer has started and this process leaves.
+fn installing_card(v: &str) -> UpdateCard {
+    UpdateCard {
+        title: tf("Устанавливаю {v}", &[("v", &v)]),
+        sub: t("Snapling сейчас откроется снова").into(),
+        ..UpdateCard::default()
+    }
 }
 
 fn updated_card(news: &News) -> UpdateCard {

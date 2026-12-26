@@ -299,6 +299,14 @@ mod tests {
         }
     }
 
+    fn installing() -> UpdateCard {
+        UpdateCard {
+            title: "Устанавливаю 1.12.0".into(),
+            sub: "Snapling сейчас откроется снова".into(),
+            ..UpdateCard::default()
+        }
+    }
+
     fn failed() -> UpdateCard {
         UpdateCard {
             title: "Не удалось скачать".into(),
@@ -350,6 +358,7 @@ mod tests {
             ("found", card(), None),
             ("loading", loading(), Some(UpdateAsk::Cancel)),
             ("failed", failed(), Some(UpdateAsk::Close)),
+            ("installing", installing(), None),
         ] {
             let (w, h) = update_size(&c, 2.0);
             let mut pm = Pixmap::new(w, h).unwrap();

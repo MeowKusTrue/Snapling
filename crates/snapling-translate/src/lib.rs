@@ -560,6 +560,34 @@ fn through<T>(
     Ok(Err(last.expect("proxies not empty")))
 }
 
+/// GitHub leaves a request without an answer now and then, and the next one comes at once:
+/// short tries first, a patient one last. An answer with an error is an answer.
+fn patient<T>(
+    mut send: impl FnMut(std::time::Duration) -> Result<Result<T, ureq::Error>, String>,
+) -> Result<Result<T, ureq::Error>, String> {
+    for limit in [4, 8] {
+        match send(std::time::Duration::from_secs(limit))? {
+            Err(e) if !matches!(e, ureq::Error::StatusCode(_)) => {}
+            done => return Ok(done),
+        }
+    }
+    send(std::time::Duration::from_secs(20))
+}
+
+fn ask_github(
+    url: &str,
+    proxies: &[String],
+) -> Result<Result<ureq::http::Response<ureq::Body>, ureq::Error>, String> {
+    patient(|limit| {
+        through(proxies, true, |via| {
+            agent_for(via, Some(limit))
+                .get(url)
+                .header("User-Agent", "Snapling")
+                .call()
+        })
+    })
+}
+
 /// One proxy per line, blank lines skipped, each in `normalize_proxy` form;
 /// an old single value is a list of one. The error names the bad line.
 pub fn proxy_list(raw: &str) -> Result<Vec<String>, String> {
@@ -887,13 +915,7 @@ pub fn latest_release() -> Result<Option<Release>, String> {
 }
 
 pub fn latest_release_with_proxy(proxies: &[String]) -> Result<Option<Release>, String> {
-    let resp = through(proxies, true, |via| {
-        agent_via(via)
-            .get(RELEASES)
-            .header("User-Agent", "Snapling")
-            .header("Accept", "application/vnd.github+json")
-            .call()
-    })?;
+    let resp = ask_github(RELEASES, proxies)?;
     let mut resp = match resp {
         Ok(r) => r,
         Err(ureq::Error::StatusCode(404)) => return Ok(None),
@@ -1013,7 +1035,7 @@ pub fn download_setup_with_proxy(
     if !setup.0.starts_with(prefix) || !setup.1.starts_with(prefix) {
         return Err(t("Обновление должно быть из официального выпуска Snapling").into());
     }
-    let mut sums = through(proxies, true, |via| agent_via(via).get(&setup.1).call())?
+    let mut sums = ask_github(&setup.1, proxies)?
         .map_err(|e| tf("Не удалось получить контрольную сумму ({e})", &[("e", &e)]))?;
     let text = sums.body_mut().read_to_string().map_err(err)?;
     let want = text
@@ -1041,7 +1063,13 @@ pub fn download_setup_with_proxy(
     if dest.is_file() && std::fs::remove_file(&dest).is_err() {
         return Err(t("Старый файл обновления не удалось заменить").into());
     }
-    fetch_file_with(&setup.0, &dest, &want, proxies, progress, true)?;
+    let fetch = || fetch_file_with(&setup.0, &dest, &want, proxies, progress, true);
+    if let Err(e) = fetch() {
+        if progress.is_cancelled() {
+            return Err(e);
+        }
+        fetch()?;
+    }
     Ok(dest)
 }
 
@@ -1341,6 +1369,27 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_silent_server_is_asked_again() {
+        let mut n = 0;
+        let got = patient(|_| {
+            n += 1;
+            Ok(if n < 3 {
+                Err(ureq::Error::ConnectionFailed)
+            } else {
+                Ok(n)
+            })
+        });
+        assert_eq!(got.unwrap().unwrap(), 3);
+        let mut n = 0;
+        let got = patient(|_| {
+            n += 1;
+            Ok(Err::<(), _>(ureq::Error::StatusCode(404)))
+        });
+        assert!(got.unwrap().is_err());
+        assert_eq!(n, 1);
+    }
 
     #[test]
     fn progress_counts_files_and_bytes() {

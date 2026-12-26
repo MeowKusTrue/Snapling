@@ -3088,6 +3088,9 @@ pub fn run() {
                 );
             }
         }
+        if crate::update_win::pressed() {
+            crate::update_win::tick(&cfg);
+        }
         if ASK_SETTINGS.take() {
             settings_window.open("--settings");
         }
@@ -3204,7 +3207,10 @@ pub fn run() {
             Some(MenuIcon::Record) => run_action(Action::Record),
             Some(MenuIcon::Scroll) => run_action(Action::LongShot),
             Some(MenuIcon::Text) => run_action(Action::RecognizeText),
-            Some(MenuIcon::Update) => crate::update_win::open_card(),
+            Some(MenuIcon::Update) => {
+                crate::update_win::open_card();
+                crate::update_win::tick(&cfg);
+            }
             Some(MenuIcon::LastOpen | MenuIcon::History) => history_window.open("--gallery"),
             Some(
                 what @ (MenuIcon::LastCopy

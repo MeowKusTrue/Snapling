@@ -47,6 +47,11 @@ pub fn asked() -> Option<UpdateAsk> {
     ASKED.take()
 }
 
+/// A button waits for [`asked`].
+pub fn is_asked() -> bool {
+    ASKED.get().is_some()
+}
+
 pub fn is_open() -> bool {
     STATE.with(|s| s.borrow().is_some())
 }

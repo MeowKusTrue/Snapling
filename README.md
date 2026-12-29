@@ -33,6 +33,7 @@
 - **Screen recording:** GIF or MP4 with system sound and microphone, pause, quality up to 60 fps, a countdown and cancel. The frame and timer never get into the file; an MP4 stays playable after a crash.
 - **Instant replay:** keeps the last minutes in memory and saves them with a hotkey (Windows).
 - **Video editing:** cut and join pieces, or open the studio for backgrounds, zoom, captions, music and sound levels (Windows).
+- **Shrink to a size:** pick 8, 10, 25 or 50 MB or type your own. Snapling tries a few pieces first and shows the expected size, the picture before and after, and what gets worse. MP4 and GIF, the original stays (Windows).
 - **Blur in video:** outline a face or a number and the blur follows it. Snapling warns about the pieces where it lost sight of it (Windows).
 - **Long screenshots:** scrolls the page by itself, or you turn the wheel and it stitches. Sticky headers stay single.
 - **Pin:** keep a shot on top of all windows, zoom it with the wheel.

@@ -1950,7 +1950,7 @@ fn copy_live(text: &str) -> bool {
 /// Keeps what the overlay panels changed for the next time.
 fn save_prefs(p: snapling_win::overlay::Prefs) {
     snapling_win::overlay::set_blur(p.blur.gauss, p.blur.strength);
-    snapling_win::overlay::set_style(p.style);
+    let was = snapling_win::overlay::set_style(p.style);
     snapling_win::overlay::set_color(p.picker, p.color_format);
     snapling_win::overlay::set_rail(p.rail_at);
     snapling_win::overlay::set_translate(p.translate, p.target);
@@ -1980,7 +1980,13 @@ fn save_prefs(p: snapling_win::overlay::Prefs) {
     if cfg.blur.strength != p.blur.strength {
         let _ = Config::update(&path, "blur", "strength", i64::from(p.blur.strength));
     }
-    let _ = cfg.draw.store(&path, p.style);
+    // Against what the overlay began with: an open editor may have changed the file since.
+    let was = if cfg.draw.is_old() {
+        cfg.draw
+    } else {
+        was.into()
+    };
+    let _ = was.store(&path, p.style);
 }
 
 pub(crate) fn replay_running() -> bool {

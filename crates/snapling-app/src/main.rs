@@ -13,6 +13,7 @@ mod editor;
 mod history_ui;
 mod icon;
 mod live;
+mod looks_ui;
 mod photo_ui;
 #[cfg(not(windows))]
 mod pin_ui;

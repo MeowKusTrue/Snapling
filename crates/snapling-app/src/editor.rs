@@ -3,6 +3,7 @@
 //! returns its memory. Drawing is previewed with egui shapes and committed through `annotate`
 //! (tiny-skia), so what is saved is what the core renders on every OS.
 
+use crate::looks_ui;
 use crate::ui::{self, ACCENT};
 use eframe::egui::{
     self, Align2, Color32, ColorImage, Frame, Key, KeyboardShortcut, Margin, Modifiers, Pos2, Rect,
@@ -11,7 +12,7 @@ use eframe::egui::{
 use egui_phosphor::regular as icon;
 use snapling_core::annotate::Pixmap;
 use snapling_core::annotate::{
-    self, ArrowStyle, BlurStyle, DrawStyle, Element, Head, History, ImageOp, Kind, Pt, StepStyle,
+    self, BlurStyle, DrawStyle, Element, History, ImageOp, Kind, Look, Pt,
 };
 use snapling_core::config::{Config, DrawCfg};
 use snapling_core::i18n::{n, t, tf};
@@ -150,6 +151,7 @@ impl<'a> Placing<'a> {
             self.placed.push([x, y, width, height]);
         }
         Element {
+            clear: 0,
             kind: Kind::Patch(
                 Pt { x, y },
                 Pt {
@@ -245,6 +247,20 @@ enum Tool {
     Spotlight,
     Crop,
 }
+
+/// Tools with a look of their own, and its place in `DrawStyle::looks`.
+const LOOKS: [(Tool, usize); 10] = [
+    (Tool::Arrow, 0),
+    (Tool::Line, 1),
+    (Tool::Rect, 2),
+    (Tool::Ellipse, 3),
+    (Tool::Pen, 4),
+    (Tool::Marker, 5),
+    (Tool::Text, 6),
+    (Tool::Step, 7),
+    (Tool::Pixelate, 8),
+    (Tool::Redact, 9),
+];
 
 const TOOLS: [(Tool, &str, &str, Key); 13] = [
     (Tool::Select, icon::CURSOR, n("Выбор"), Key::V),
@@ -363,9 +379,17 @@ struct Editor {
     /// The next click on the picture takes its colour.
     eyedrop: bool,
     size: f32,
+    /// See `Element::clear`.
+    clear: u8,
     style: DrawStyle,
+    /// Number for the next badge, when it is not simply the one after the last.
+    next: Option<u32>,
     /// `[draw]` as last written, so only changes go to the file.
     draw_cfg: DrawCfg,
+    /// The style in it.
+    stored: DrawStyle,
+    /// The style of the last frame and when it last changed.
+    seen: (DrawStyle, std::time::Instant),
     blur: BlurStyle,
     /// What «Размытие» draws, an index into `BLUR_SHAPES`.
     blur_shape: usize,
@@ -432,6 +456,7 @@ impl Editor {
         let auto_saved = cfg.save.auto_save && std::env::var_os(UNSAVED_ENV).is_none();
         let saved =
             (auto_saved || !opened.image.as_os_str().is_empty()).then(|| opened.doc.clone());
+        let first = cfg.draw.style().looks[LOOKS[0].1];
         Self {
             base: opened.base,
             app: opened.app,
@@ -453,16 +478,20 @@ impl Editor {
             dirty: true,
             composed_at: std::time::Instant::now(),
             tool: Tool::Arrow,
-            color: COLORS[0],
+            color: first.color,
             custom: None,
             mixing: false,
             eyedrop: false,
-            size: 5.0,
+            size: first.size,
+            clear: first.clear,
             style: cfg.draw.style(),
+            next: None,
             blur: BlurStyle {
                 gauss: cfg.blur.gauss,
                 strength: cfg.blur.strength.min(2),
             },
+            stored: cfg.draw.style(),
+            seen: (cfg.draw.style(), std::time::Instant::now()),
             draw_cfg: cfg.draw,
             blur_shape: ui::state_get_str("blur-shape")
                 .and_then(|v| BLUR_SHAPES.iter().position(|s| *s == v))
@@ -494,6 +523,7 @@ impl Editor {
 
     fn el(&self, kind: Kind) -> Element {
         Element {
+            clear: self.clear,
             kind,
             color: self.color,
             size: self.size,
@@ -504,7 +534,13 @@ impl Editor {
         if let Some((at, text, frame)) = self.typing.take() {
             let font = self.style.font;
             let text = text.trim_end().to_string();
-            let el = self.el(Kind::Text(at, text, font, frame.map(|f| (f.x, f.y))));
+            let el = self.el(Kind::Text(
+                at,
+                text,
+                font,
+                frame.map(|f| (f.x, f.y)),
+                self.style.text,
+            ));
             match self.retyping.take() {
                 // Its removal is the undo step: one undo brings back the old text.
                 Some(i) if !el_empty(&el) => {
@@ -524,18 +560,13 @@ impl Editor {
         let Some(el) = self.history.doc.elements.get(i).cloned() else {
             return false;
         };
-        let Element {
-            kind: Kind::Text(at, text, font, frame),
-            color,
-            size,
-        } = el
-        else {
+        let Kind::Text(at, text, _, frame, _) = el.kind.clone() else {
             return false;
         };
         self.history.change(|d| {
             d.elements.remove(i);
         });
-        (self.color, self.size, self.style.font) = (color, size, font);
+        self.learn(&el);
         self.typing = Some((at, text, frame.map(|(w, h)| vec2(w, h))));
         self.retyping = Some(i);
         self.picked = None;
@@ -808,6 +839,7 @@ impl Editor {
                     for [x, y, w, h] in boxes {
                         let kind = Kind::Redact(Pt { x, y }, Pt { x: x + w, y: y + h });
                         d.elements.push(Element {
+                            clear: 0,
                             kind,
                             color: [0, 0, 0],
                             size: 5.0,
@@ -931,12 +963,56 @@ impl Editor {
         }
     }
 
+    /// What draws like `e` does from now on.
+    fn learn(&mut self, e: &Element) {
+        self.style.learn(e);
+        (self.color, self.size, self.clear) = (e.color, e.size, e.clear);
+    }
+
+    /// Place of the look in use among those of all tools.
+    fn look_slot(&self) -> Option<usize> {
+        let picked = self.picked.and_then(|i| self.history.doc.elements.get(i));
+        match picked {
+            Some(e) => annotate::tool_of(&e.kind),
+            None if self.typing.is_some() => Some(LOOKS[6].1),
+            None => LOOKS.iter().find(|l| l.0 == self.tool).map(|l| l.1),
+        }
+    }
+
+    fn look(&self) -> Look {
+        Look {
+            color: self.color,
+            size: self.size,
+            clear: self.clear,
+        }
+    }
+
+    fn store_style(&mut self) {
+        if self.style == self.stored {
+            return;
+        }
+        self.stored = self.style;
+        match self.draw_cfg.store(&ui::config_path(), self.style) {
+            // Not what the file holds: the overlay may have changed the rest of it.
+            Ok(()) => self.draw_cfg = self.style.into(),
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn step_number(&self) -> u32 {
+        self.next.unwrap_or(self.history.next_step())
+    }
+
     fn set_tool(&mut self, tool: Tool) {
         self.commit_text();
         self.picture_tab = false;
         self.tool = tool;
         self.picked = None;
         self.eyedrop = false;
+        if let Some(i) = self.look_slot() {
+            let look = self.style.looks[i];
+            (self.color, self.size, self.clear) = (look.color, look.size, look.clear);
+        }
     }
 
     fn set_color(&mut self, c: [u8; 3]) {
@@ -1324,26 +1400,27 @@ impl Editor {
         let bare = picked.is_none() && matches!(self.tool, Tool::Select | Tool::Crop);
         let color = picked.map_or(self.color, |e| e.color);
         let mut size = picked.map_or(self.size, |e| e.size);
-        let arrow_now = match picked.map(|e| &e.kind) {
-            Some(Kind::Arrow(_, _, a) | Kind::Curve(_, a)) => *a,
-            _ => self.style.arrow,
+        let mut style = self.style;
+        if let Some(e) = picked {
+            style.learn(e);
+        }
+        let style_was = style;
+        let mut look = Look {
+            color,
+            size,
+            clear: picked.map_or(self.clear, |e| e.clear),
         };
-        let step_now = match picked.map(|e| &e.kind) {
-            Some(Kind::Step(_, _, s)) => *s,
-            _ => self.style.step,
+        let mut clear_step = None;
+        let number_was = match picked.map(|e| &e.kind) {
+            Some(Kind::Step(_, n, ..)) => *n,
+            _ => self.step_number(),
         };
+        let mut number = number_was;
         let blur_now = match picked.map(|e| &e.kind) {
             Some(Kind::Blur(_, b) | Kind::BlurArea(.., b)) => *b,
             _ => self.blur,
         };
-        let font_now = match picked.map(|e| &e.kind) {
-            Some(Kind::Text(_, _, f, _)) => *f,
-            _ => self.style.font,
-        };
         let drawing_new = picked.is_none();
-        let mut new_free = None;
-        let mut new_step = None;
-        let mut new_font = None;
         let mut new_color = None;
         let mut mixed = None;
         let mut mixer_open = false;
@@ -1351,7 +1428,6 @@ impl Editor {
         let mut duplicate = false;
         let mut restack = None;
         let mut size_step = None;
-        let mut new_arrow = None;
         let mut new_blur = None;
         let mut new_shape = None;
         let shape_now = self.blur_shape;
@@ -1501,7 +1577,7 @@ impl Editor {
                     if !area {
                         ui.add_space(16.0);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(t("Толщина")).size(ui::TEXT_XS).color(p.muted));
+                            ui.label(RichText::new(if text || step { t("Размер") } else { t("Толщина") }).size(ui::TEXT_XS).color(p.muted));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let v = format!("{} px", size.round());
                                 ui.label(RichText::new(v).font(ui::mono(ui::TEXT_XS)).color(p.muted));
@@ -1515,73 +1591,24 @@ impl Editor {
                             size_step = Some((size, false));
                         }
                     }
+                    let hidden = picked.map_or(self.tool == Tool::Redact, |e| {
+                        annotate::hides(&e.kind) || matches!(e.kind, Kind::Patch(..))
+                    });
+                    if !blur && !hidden {
+                        ui.add_space(8.0);
+                        clear_step = looks_ui::opacity(ui, &mut look);
+                    }
                     if arrow {
-                        ui.add_space(16.0);
-                        ui.label(RichText::new(t("Наконечник")).size(ui::TEXT_XS).color(p.muted));
-                        let now = Head::ALL.iter().position(|h| *h == arrow_now.head);
-                        let items = [t("Острый"), t("Мягкий"), t("Двойной")];
-                        if let Some(i) =
-                            ui::segmented_w(ui, &items, now.unwrap_or(0), 30.0, Some(216.0))
-                        {
-                            new_arrow = Some(ArrowStyle {
-                                head: Head::ALL[i],
-                                ..arrow_now
-                            });
-                        }
-                        ui.label(RichText::new(t("Указывает")).size(ui::TEXT_XS).color(p.muted));
-                        let items = [t("Куда дотянул"), t("Откуда начал")];
-                        let now = usize::from(arrow_now.to_start);
-                        if let Some(i) = ui::segmented_w(ui, &items, now, 30.0, Some(216.0)) {
-                            new_arrow = Some(ArrowStyle {
-                                to_start: i == 1,
-                                ..arrow_now
-                            });
-                        }
-                        if drawing_new {
-                            ui.label(RichText::new(t("Форма")).size(ui::TEXT_XS).color(p.muted));
-                            let items = [t("Прямая"), t("От руки")];
-                            let now = usize::from(self.style.free);
-                            if let Some(i) = ui::segmented_w(ui, &items, now, 30.0, Some(216.0)) {
-                                new_free = Some(i == 1);
-                            }
-                        }
+                        ui.add_space(8.0);
+                        looks_ui::arrow(ui, &mut style, drawing_new);
                     }
                     if step {
-                        ui.add_space(16.0);
-                        ui.label(RichText::new(t("Вид")).size(ui::TEXT_XS).color(p.muted));
-                        egui::Grid::new("numbering styles").num_columns(4).spacing([6.0, 6.0]).show(ui, |ui| {
-                            ui.spacing_mut().button_padding = vec2(3.0, 3.0);
-                            for (i, style) in StepStyle::ALL.into_iter().enumerate() {
-                                if step_swatch(ui, style, color, style == step_now).clicked() { new_step = Some(style); }
-                                if i % 4 == 3 { ui.end_row(); }
-                            }
-                        });
-                        ui.label(step_now.label());
-                        ui.label(t("Клик — следующий номер · колесо — размер"));
+                        ui.add_space(8.0);
+                        looks_ui::step(ui, &mut style, color, &mut number);
                     }
                     if text {
-                        ui.add_space(16.0);
-                        ui.label(RichText::new(t("Шрифт")).size(ui::TEXT_XS).color(p.muted));
-                        let bundled = t("Встроенный");
-                        let shown = if font_now.is_empty() {
-                            bundled
-                        } else {
-                            font_now
-                        };
-                        egui::ComboBox::from_id_salt("text font")
-                            .selected_text(shown)
-                            .width(216.0)
-                            .height(320.0)
-                            .show_ui(ui, |ui| {
-                                if ui.selectable_label(font_now.is_empty(), bundled).clicked() {
-                                    new_font = Some("");
-                                }
-                                for f in snapling_core::fonts::families() {
-                                    if ui.selectable_label(*f == font_now, *f).clicked() {
-                                        new_font = Some(*f);
-                                    }
-                                }
-                            });
+                        ui.add_space(8.0);
+                        looks_ui::text(ui, &mut style, color);
                     }
                     });
                 });
@@ -1622,49 +1649,48 @@ impl Editor {
                 self.dirty = true;
             }
         }
-        if let Some(a) = new_arrow {
-            self.style.arrow = a;
-            if let Some(i) = self.picked {
-                self.history.change(|d| {
-                    if let Kind::Arrow(_, _, old) | Kind::Curve(_, old) = &mut d.elements[i].kind {
-                        *old = a;
-                    }
-                });
+        if let Some(first) = clear_step {
+            self.clear = look.clear;
+            if self.picked.is_some() && first {
+                self.history.snapshot();
+            }
+            if let Some(e) = self.picked_mut() {
+                e.clear = look.clear;
                 self.dirty = true;
             }
         }
-        if let Some(f) = new_free {
-            self.style.free = f;
-        }
-        if let Some(s) = new_step {
-            self.style.step = s;
-            if let Some(i) = self.picked {
-                self.history.change(|d| {
-                    if let Kind::Step(_, _, old) = &mut d.elements[i].kind {
-                        *old = s;
-                    }
-                });
-                self.dirty = true;
-            }
-        }
-        if let Some(f) = new_font {
-            self.style.font = f;
-            if let Some(i) = self.picked {
-                self.history.change(|d| {
-                    if let Kind::Text(_, _, old, _) = &mut d.elements[i].kind {
-                        *old = f;
-                    }
-                });
-                self.dirty = true;
-            }
-        }
-        if new_arrow.is_some() || new_free.is_some() || new_step.is_some() || new_font.is_some() {
-            let path = ui::config_path();
-            match self.draw_cfg.store(&path, self.style) {
-                Ok(()) => {
-                    self.draw_cfg = Config::load_or_create(&path).unwrap_or_default().draw;
+        if number != number_was {
+            match self.picked {
+                None => self.next = Some(number),
+                Some(i) => {
+                    self.history.change(|d| {
+                        if let Kind::Step(_, n, ..) = &mut d.elements[i].kind {
+                            *n = number;
+                        }
+                    });
+                    self.dirty = true;
                 }
-                Err(e) => self.status = e,
+            }
+        }
+        if style != style_was {
+            self.style = style;
+            if let Some(i) = self.picked {
+                self.history.change(|d| style.dress(&mut d.elements[i]));
+                self.dirty = true;
+            }
+        }
+        if let Some(i) = self.look_slot() {
+            self.style.looks[i] = self.look();
+        }
+        // Not at every step of a slider or turn of the wheel.
+        if self.style != self.seen.0 || ctx.input(|i| i.pointer.any_down()) {
+            self.seen = (self.style, std::time::Instant::now());
+        }
+        if self.style != self.stored {
+            let pause = std::time::Duration::from_millis(500);
+            match pause.checked_sub(self.seen.1.elapsed()) {
+                Some(left) if !left.is_zero() => ctx.request_repaint_after(left),
+                _ => self.store_style(),
             }
         }
         if let Some(i) = new_shape {
@@ -2151,7 +2177,8 @@ impl Editor {
                     self.stretching = Some((i, from));
                 } else if self.tool == Tool::Select {
                     self.picked = annotate::pick(&self.history.doc, start);
-                    if self.picked.is_some() {
+                    if let Some(e) = self.picked_mut().cloned() {
+                        self.learn(&e);
                         self.history.snapshot();
                         self.moving = Some(start);
                     }
@@ -2172,7 +2199,11 @@ impl Editor {
                     Tool::Spotlight => Some(Kind::Spotlight(start, start)),
                     // A frame for text: its width wraps the lines.
                     Tool::Text => Some(Kind::Rect(start, start)),
-                    Tool::Step | Tool::Select => None,
+                    Tool::Step => {
+                        let (n, style) = (self.step_number(), self.style);
+                        Some(Kind::Step(start, n, style.step, style.count, None))
+                    }
+                    Tool::Select => None,
                 };
                 self.drag = kind.map(|k| self.el(k));
             }
@@ -2180,7 +2211,7 @@ impl Editor {
         if self.resizing
             && let Some(p) = resp.interact_pointer_pos().map(to_img)
             && let Some(Element {
-                kind: Kind::Text(at, _, _, frame),
+                kind: Kind::Text(at, _, _, frame, _),
                 ..
             }) = self.picked_mut()
         {
@@ -2228,7 +2259,12 @@ impl Editor {
                         let size = vec2(w, h);
                         self.typing = Some((at, String::new(), (w >= 8.0).then_some(size)));
                     }
-                    (_, kind) => self.history.push(Element { kind, ..el }),
+                    (tool, kind) => {
+                        if tool == Tool::Step {
+                            self.next = None;
+                        }
+                        self.history.push(Element { kind, ..el });
+                    }
                 }
                 self.dirty = true;
             }
@@ -2248,14 +2284,14 @@ impl Editor {
                 }
                 Tool::Select => {
                     self.picked = annotate::pick(&self.history.doc, p);
-                    if let Some(e) = self.picked_mut() {
-                        let (c, s) = (e.color, e.size);
-                        self.color = c;
-                        self.size = s;
+                    if let Some(e) = self.picked_mut().cloned() {
+                        self.learn(&e);
                     }
                 }
                 Tool::Step => {
-                    let el = self.el(Kind::Step(p, self.history.next_step(), self.style.step));
+                    let (n, style) = (self.step_number(), self.style);
+                    self.next = None;
+                    let el = self.el(Kind::Step(p, n, style.step, style.count, None));
                     self.history.push(el);
                     self.dirty = true;
                 }
@@ -2300,10 +2336,7 @@ impl Editor {
     /// Lower right corner of the picked label: dragging it sizes the frame.
     fn text_handle(&self) -> Option<Pt> {
         let e = self.history.doc.elements.get(self.picked?)?;
-        if !matches!(e.kind, Kind::Text(..)) {
-            return None;
-        }
-        Some(annotate::bounds(e).1)
+        annotate::text_rect(e).map(|r| r.1)
     }
 
     /// Text is being typed, the tool is «Текст» or «Нумерация», or «Выбор» holds one of them.
@@ -2511,42 +2544,6 @@ fn picture_ui(
     op
 }
 
-/// Use the export rasterizer in the style picker too, so its preview is accurate.
-fn step_swatch(
-    ui: &mut egui::Ui,
-    style: StepStyle,
-    color: [u8; 3],
-    selected: bool,
-) -> egui::Response {
-    let id = egui::Id::new(("step sample", style.key(), color));
-    let texture = ui
-        .ctx()
-        .data(|d| d.get_temp::<TextureHandle>(id))
-        .unwrap_or_else(|| {
-            let mut pm = Pixmap::new(48, 48).expect("small preview");
-            annotate::draw(
-                &mut pm.as_mut(),
-                &Element {
-                    kind: Kind::Step(Pt { x: 24.0, y: 21.0 }, 1, style),
-                    color,
-                    size: 1.0,
-                },
-            );
-            let texture = ui.ctx().load_texture(
-                format!("step-{}-{color:?}", style.key()),
-                ColorImage::from_rgba_premultiplied([48, 48], pm.data()),
-                TextureOptions::LINEAR,
-            );
-            ui.ctx().data_mut(|d| d.insert_temp(id, texture.clone()));
-            texture
-        });
-    ui.add(
-        egui::Button::image(egui::Image::new(&texture).fit_to_exact_size(vec2(42.0, 42.0)))
-            .selected(selected),
-    )
-    .on_hover_text(style.label())
-}
-
 fn color_name(c: [u8; 3]) -> String {
     let name = match COLORS.iter().position(|x| *x == c) {
         Some(0) => t("Красный"),
@@ -2701,6 +2698,7 @@ impl eframe::App for Editor {
 
     /// A save still running would lose its file with the process.
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.store_style();
         self.save_result();
     }
 }
@@ -2733,26 +2731,6 @@ fn dim_outside(painter: &egui::Painter, all: Rect, keep: Rect) {
     );
 }
 
-/// Live shape while dragging; the committed one is rendered by `annotate`.
-fn arrow_preview(
-    painter: &egui::Painter,
-    pts: &[Pt],
-    el: &Element,
-    style: ArrowStyle,
-    to_scr: &impl Fn(Pt) -> Pos2,
-    stroke: Stroke,
-) {
-    let (shaft, heads) = annotate::arrow_parts(pts, el.size, style);
-    painter.add(Shape::line(shaft.into_iter().map(to_scr).collect(), stroke));
-    for [tip, l, r] in heads {
-        painter.add(Shape::convex_polygon(
-            vec![to_scr(tip), to_scr(l), to_scr(r)],
-            stroke.color,
-            Stroke::NONE,
-        ));
-    }
-}
-
 fn preview(
     painter: &egui::Painter,
     el: &Element,
@@ -2767,8 +2745,14 @@ fn preview(
         Kind::Line(a, b) => {
             painter.line_segment([to_scr(*a), to_scr(*b)], stroke);
         }
-        Kind::Arrow(a, b, style) => arrow_preview(painter, &[*a, *b], el, *style, &to_scr, stroke),
-        Kind::Curve(pts, style) => arrow_preview(painter, pts, el, *style, &to_scr, stroke),
+        Kind::Arrow(a, b, style) => {
+            let way = annotate::route(*a, *b, *style);
+            looks_ui::arrow_preview(painter, &way, el, *style, k, &to_scr);
+        }
+        Kind::Curve(pts, style) => {
+            looks_ui::arrow_preview(painter, pts, el, *style, k, &to_scr);
+        }
+        Kind::Step(..) => looks_ui::step_preview(painter, el, k, &to_scr),
         Kind::Rect(a, b) => {
             let r = Rect::from_two_pos(to_scr(*a), to_scr(*b));
             if tool == Tool::Text {
@@ -2838,7 +2822,7 @@ fn preview(
                 ));
             }
         }
-        Kind::Text(..) | Kind::Step(..) | Kind::Patch(..) => {}
+        Kind::Text(..) | Kind::Patch(..) => {}
     }
 }
 
@@ -2854,6 +2838,7 @@ mod live {
     fn text_hidden_while_translating_does_not_come_back() {
         let secret = || {
             vec![Element {
+                clear: 0,
                 kind: Kind::Patch(
                     Pt { x: 10.0, y: 10.0 },
                     Pt { x: 210.0, y: 30.0 },
@@ -2865,6 +2850,7 @@ mod live {
             }]
         };
         let cover = Element {
+            clear: 0,
             kind: Kind::Redact(Pt { x: 10.0, y: 8.0 }, Pt { x: 60.0, y: 32.0 }),
             color: [0; 3],
             size: 5.0,

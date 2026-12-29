@@ -301,7 +301,8 @@ pub(crate) fn rail_layout(out: &mut Layout, sc: &Scene<'_>, t: &Draw<'_>) {
     out.bounds = union(out.bounds, inflate(rail, (40.0 * s) as i32));
     out.strip = Some(rail);
 
-    let ow = OPTS_W * s;
+    let short = t.picker || t.panel == Some(Tool::Blur);
+    let ow = if short { LIST_W } else { OPTS_W } * s;
     let ox = if covered {
         x - 12.0 * s - ow
     } else {
@@ -326,61 +327,136 @@ pub(crate) fn rail_layout(out: &mut Layout, sc: &Scene<'_>, t: &Draw<'_>) {
         out.options = Some(opts);
         return;
     }
-    let Some(tool) = t.tool else { return };
-    let mut rows: Vec<(Vec<Control>, f32)> = if tool == Tool::Blur {
-        vec![
-            (vec![Control::Gauss(false), Control::Gauss(true)], 36.0),
-            ((0..3).map(Control::Strength).collect(), 32.0),
-            ((0..3).map(Control::Size).collect(), 28.0),
-        ]
-    } else {
-        vec![
-            ((0..4).map(Control::Color).collect(), 26.0),
-            ((4..8).map(Control::Color).collect(), 26.0),
-            ((0..3).map(Control::Size).collect(), 28.0),
-        ]
+    let Some(tool) = t.panel else { return };
+    let rows = option_rows(tool, t);
+    let gap = |i: usize| {
+        let next: Option<&Row> = rows.get(i + 1);
+        next.map_or(0.0, |r| if r.line { 15.0 } else { 6.0 })
+    };
+    let high: f32 = rows.iter().enumerate().map(|(i, r)| r.h + gap(i)).sum();
+    let h = (high + 24.0) * s;
+    let lowest = mon.bottom() as f32 - h - 12.0 * s;
+    let top = (first_tool - 6.0 * s).min(lowest).max(mon.top as f32);
+    let inner = ow - 24.0 * s;
+    let mut cy = top + 12.0 * s;
+    for (i, row) in rows.iter().enumerate() {
+        let (cw, ch) = (row.w * s, row.h * s);
+        let step = (inner - cw) / row.cols.saturating_sub(1).max(1) as f32;
+        for (k, c) in row.items.iter().enumerate() {
+            let cx = ox + 12.0 * s + k as f32 * step;
+            out.buttons.push((r(cx, cy, cw, ch), *c));
+        }
+        cy += ch;
+        if rows.get(i + 1).is_some_and(|r| r.line) {
+            out.dividers.push(r(ox + 12.0 * s, cy + 7.0 * s, inner, s));
+        }
+        cy += gap(i) * s;
+    }
+    let opts = r(ox, top, ow, h);
+    out.bounds = union(out.bounds, inflate(opts, (40.0 * s) as i32));
+    out.options = Some(opts);
+}
+
+/// Controls of one size side by side: the first and the last of `cols` touch the margins.
+struct Row {
+    items: Vec<Control>,
+    cols: usize,
+    w: f32,
+    h: f32,
+    /// A thin line above parts it from the row before.
+    line: bool,
+}
+
+fn option_rows(tool: Tool, t: &Draw<'_>) -> Vec<Row> {
+    let wide = OPTS_W - 24.0;
+    let mut rows = Vec::new();
+    let mut put = |items: Vec<Control>, cols: usize, (w, h): (f32, f32), line: bool| {
+        rows.push(Row {
+            items,
+            cols,
+            w,
+            h,
+            line,
+        });
+    };
+    let every = |n: usize, f: fn(usize) -> Control| (0..n).map(f).collect::<Vec<_>>();
+    if tool == Tool::Blur {
+        put(
+            vec![Control::Gauss(false), Control::Gauss(true)],
+            2,
+            (36.0, 36.0),
+            false,
+        );
+        put(
+            (0..3).map(Control::Strength).collect(),
+            3,
+            (32.0, 32.0),
+            true,
+        );
+        put(every(3, Control::Size), 3, (28.0, 28.0), true);
+        return rows;
+    }
+    if let (Tool::Text, Some(from)) = (tool, t.fonts) {
+        put(vec![Control::Fonts], 1, (wide, 30.0), false);
+        let last = snapling_core::fonts::families().len();
+        for i in (from..=last).take(FONT_ROWS) {
+            put(vec![Control::FontAt(i)], 1, (wide, 26.0), i == from);
+        }
+        return rows;
+    }
+    let mut colors = every(COLORS.len(), Control::Color);
+    colors.push(Control::Own);
+    put(colors, COLORS.len() + 1, (22.0, 26.0), false);
+    if t.own.is_some() {
+        put(vec![Control::Slide(Slide::Hue)], 1, (wide, 22.0), false);
+        put(vec![Control::Slide(Slide::Shade)], 1, (wide, 22.0), false);
+    }
+    let cell = (49.0, 36.0);
+    let mut grid = |items: Vec<Control>| {
+        for (i, row) in items.chunks(4).enumerate() {
+            put(row.to_vec(), 4, cell, i == 0);
+        }
     };
     match tool {
         Tool::Arrow => {
-            rows.push(((0..3).map(Control::Head).collect(), 30.0));
-            let shape = vec![
-                Control::Free(false),
-                Control::Free(true),
-                Control::ToStart(false),
-                Control::ToStart(true),
-            ];
-            rows.push((shape, 30.0));
+            grid(every(Head::ENDS.len(), Control::Head));
+            grid(every(Head::STARTS.len(), Control::Tail));
+            grid(every(Dash::EVERY.len(), Control::Dash));
+            // A straight one cannot be turned into a way by hand.
+            let straight = |e: &annotate::Element| matches!(e.kind, annotate::Kind::Arrow(..));
+            let by_hand = usize::from(!t.mark.is_some_and(straight));
+            grid(every(Route::EVERY.len() + by_hand, Control::Route));
+        }
+        Tool::Text => {
+            grid(every(TextStyle::EVERY.len(), Control::TextStyle));
+            put(vec![Control::Fonts], 1, (wide, 30.0), true);
+            let mut faces = vec![Control::Bold, Control::Italic];
+            faces.extend(every(Align::EVERY.len(), Control::Align));
+            put(faces, 5, (38.0, 32.0), false);
         }
         Tool::Step => {
-            for row in (0..StepStyle::ALL.len()).collect::<Vec<_>>().chunks(4) {
-                rows.push((row.iter().map(|&i| Control::StepStyle(i)).collect(), 26.0));
-            }
+            grid(every(StepStyle::EVERY.len(), Control::StepStyle));
+            put(
+                every(Count::EVERY.len(), Control::Count),
+                3,
+                (66.0, 30.0),
+                true,
+            );
+            put(
+                vec![Control::Number(false), Control::Number(true)],
+                2,
+                (38.0, 30.0),
+                false,
+            );
         }
-        Tool::Text => rows.push((vec![Control::Font(false), Control::Font(true)], 26.0)),
         _ => {}
     }
-    let inner = ow - 24.0 * s;
-    let mut cy = first_tool + 6.0 * s;
-    let top = first_tool - 6.0 * s;
-    for (i, (row, cell)) in rows.iter().enumerate() {
-        let cell = cell * s;
-        let step = (inner - cell) / row.len().saturating_sub(1).max(1) as f32;
-        for (k, c) in row.iter().enumerate() {
-            let cx = ox + 12.0 * s + k as f32 * step;
-            out.buttons.push((r(cx, cy, cell, cell), *c));
-        }
-        cy += cell;
-        let next = rows.get(i + 1);
-        if next.is_some_and(|(n, _)| !matches!(n[0], Control::Color(_))) {
-            out.dividers.push(r(ox + 12.0 * s, cy + 9.0 * s, inner, s));
-            cy += 19.0 * s;
-        } else if next.is_some() {
-            cy += 8.0 * s;
-        }
+    // A cover is always whole: there is nothing to set but its color.
+    if tool != Tool::Redact {
+        put(vec![Control::Slide(Slide::Size)], 1, (wide, 34.0), true);
+        put(vec![Control::Slide(Slide::Clear)], 1, (wide, 34.0), false);
     }
-    let opts = r(ox, top, ow, cy + 12.0 * s - top);
-    out.bounds = union(out.bounds, inflate(opts, (40.0 * s) as i32));
-    out.options = Some(opts);
+    rows
 }
 
 pub(crate) fn hover_text(hv: &Hover<'_>) -> String {

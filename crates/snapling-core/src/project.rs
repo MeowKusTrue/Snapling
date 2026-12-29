@@ -295,6 +295,7 @@ mod tests {
         base.fill(tiny_skia::Color::from_rgba8(210, 180, 90, 255));
         let doc = Doc {
             elements: vec![Element {
+                clear: 0,
                 kind: Kind::Redact(Pt { x: 0.2, y: 0.3 }, Pt { x: 11.9, y: 7.8 }),
                 color: [0; 3],
                 size: 1.0,
@@ -340,6 +341,7 @@ mod tests {
         }
         let pt = |x, y| Pt { x, y };
         let el = |kind| Element {
+            clear: 0,
             kind,
             color: [255, 0, 0],
             size: 2.0,
@@ -351,7 +353,13 @@ mod tests {
         ));
         let doc = Doc {
             elements: vec![
-                el(Kind::Text(pt(8.0, 8.0), "secret".into(), "", None)),
+                el(Kind::Text(
+                    pt(8.0, 8.0),
+                    "secret".into(),
+                    "",
+                    None,
+                    Default::default(),
+                )),
                 arrow.clone(),
                 el(Kind::BlurArea(
                     pt(4.0, 4.0),
@@ -415,12 +423,20 @@ mod tests {
         let doc = Doc {
             elements: vec![
                 Element {
+                    clear: 0,
                     kind: Kind::Arrow(pt(0.0, 0.0), pt(2.0, 1.0), ArrowStyle::default()),
                     color: [255, 0, 0],
                     size: 5.0,
                 },
                 Element {
-                    kind: Kind::Text(pt(1.0, 1.0), "привет".into(), "Arial", Some((40.0, 20.0))),
+                    clear: 0,
+                    kind: Kind::Text(
+                        pt(1.0, 1.0),
+                        "привет".into(),
+                        "Arial",
+                        Some((40.0, 20.0)),
+                        Default::default(),
+                    ),
                     color: [0, 0, 0],
                     size: 3.0,
                 },
@@ -468,5 +484,5 @@ mod tests {
 fn old_text_without_frame_loads() {
     let k: crate::annotate::Kind =
         serde_json::from_str(r#"{"text":[{"x":1.0,"y":2.0},"a",""]}"#).unwrap();
-    assert!(matches!(k, crate::annotate::Kind::Text(_, _, _, None)));
+    assert!(matches!(k, crate::annotate::Kind::Text(_, _, _, None, _)));
 }

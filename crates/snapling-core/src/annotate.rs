@@ -10,6 +10,9 @@ use std::sync::Arc;
 use tiny_skia::{FillRule, LineCap, LineJoin, Mask, Paint, PathBuilder, Rect, Stroke, Transform};
 pub use tiny_skia::{Pixmap, PixmapMut};
 
+mod marks;
+pub use marks::*;
+
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct Pt {
     pub x: f32,
@@ -35,9 +38,16 @@ pub enum Kind {
         String,
         #[serde(deserialize_with = "font_name")] FontName,
         #[serde(default)] Option<(f32, f32)>,
+        #[serde(default)] TextLook,
     ),
-    /// Numbered badge centered at the point.
-    Step(Pt, u32, StepStyle),
+    /// Numbered badge centered at the point, and where it points.
+    Step(
+        Pt,
+        u32,
+        StepStyle,
+        #[serde(default)] Count,
+        #[serde(default)] Option<Pt>,
+    ),
     /// Pixelated region; use Redact for sensitive content.
     Pixelate(Pt, Pt),
     /// Opaque rectangle. Source pixels are discarded in exported images and saved projects.
@@ -51,119 +61,6 @@ pub enum Kind {
     Patch(Pt, Pt, String, [u8; 3]),
     /// Everything outside all spotlights is darkened, once, under the other elements.
     Spotlight(Pt, Pt),
-}
-
-/// Arrow end, «Наконечник» in the editor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Head {
-    #[default]
-    Sharp,
-    /// Open chevron with round ends.
-    Soft,
-    /// Heads on both ends.
-    Double,
-}
-
-impl Head {
-    pub const ALL: [Head; 3] = [Head::Sharp, Head::Soft, Head::Double];
-
-    pub fn key(self) -> &'static str {
-        match self {
-            Head::Sharp => "sharp",
-            Head::Soft => "soft",
-            Head::Double => "double",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct ArrowStyle {
-    pub head: Head,
-    /// The head is where the drag began, not where it ended.
-    pub to_start: bool,
-}
-
-/// Look of a numbered badge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum StepStyle {
-    /// Filled circle with a contrasting ring.
-    #[default]
-    Solid,
-    /// Colored ring around a contrasting fill.
-    Ring,
-    /// Filled circle over a soft shadow.
-    Shadow,
-    /// Rounded square.
-    Square,
-    /// Map pin pointing down.
-    Pin,
-    Diamond,
-    Label,
-    Outline,
-}
-
-impl StepStyle {
-    pub const ALL: [StepStyle; 8] = [
-        StepStyle::Solid,
-        StepStyle::Ring,
-        StepStyle::Shadow,
-        StepStyle::Square,
-        StepStyle::Pin,
-        StepStyle::Diamond,
-        StepStyle::Label,
-        StepStyle::Outline,
-    ];
-
-    pub fn key(self) -> &'static str {
-        match self {
-            StepStyle::Solid => "solid",
-            StepStyle::Ring => "ring",
-            StepStyle::Shadow => "shadow",
-            StepStyle::Square => "square",
-            StepStyle::Pin => "pin",
-            StepStyle::Diamond => "diamond",
-            StepStyle::Label => "label",
-            StepStyle::Outline => "outline",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        use crate::i18n::t;
-        match self {
-            Self::Solid => t("Контрастный круг"),
-            Self::Ring => t("Кольцо"),
-            Self::Shadow => t("С тенью"),
-            Self::Square => t("Квадрат"),
-            Self::Pin => t("Метка"),
-            Self::Diamond => t("Ромб"),
-            Self::Label => t("Плашка"),
-            Self::Outline => t("Светлый квадрат"),
-        }
-    }
-}
-
-/// What new shapes look like, `[draw]` in the config.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct DrawStyle {
-    pub arrow: ArrowStyle,
-    /// The arrow follows the hand instead of a straight line.
-    pub free: bool,
-    pub step: StepStyle,
-    /// Font family of new text, `""`: bundled.
-    pub font: &'static str,
-}
-
-impl DrawStyle {
-    /// A new arrow starting at `at`.
-    pub fn new_arrow(self, at: Pt) -> Kind {
-        if self.free {
-            Kind::Curve(vec![at], self.arrow)
-        } else {
-            Kind::Arrow(at, at, self.arrow)
-        }
-    }
 }
 
 /// Brush blur: «cubes» (pixelate) or Gaussian; strength 0..=2.
@@ -201,6 +98,9 @@ pub struct Element {
     pub kind: Kind,
     pub color: [u8; 3],
     pub size: f32,
+    /// How much of the picture shows through, percent; what hides pixels ignores it.
+    #[serde(default)]
+    pub clear: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -317,14 +217,24 @@ pub fn image_op(original: &Pixmap, doc: &Doc, op: ImageOp) -> Option<Doc> {
         // A label stays upright: its anchor moves so that the box keeps its place.
         let half = match e.kind {
             Kind::Text(..) if !resize => {
-                let (a, b) = bounds(e);
+                let (a, b) = text_rect(e).unwrap_or_default();
                 Pt {
-                    x: (b.x - a.x) / 2.0 - 2.0,
-                    y: (b.y - a.y) / 2.0 - 2.0,
+                    x: (b.x - a.x) / 2.0,
+                    y: (b.y - a.y) / 2.0,
                 }
             }
             _ => Pt::default(),
         };
+        if let Kind::Arrow(a, b, style) = &mut e.kind {
+            match op {
+                ImageOp::FlipH | ImageOp::FlipV => style.bend = -style.bend,
+                // The corner of an elbow depends on which way is down: it turns as drawn.
+                ImageOp::RotateRight | ImageOp::RotateLeft if style.route == Route::Elbow => {
+                    e.kind = Kind::Curve(route(*a, *b, *style), *style);
+                }
+                _ => {}
+            }
+        }
         match &mut e.kind {
             Kind::Arrow(a, b, _)
             | Kind::Line(a, b)
@@ -338,8 +248,11 @@ pub fn image_op(original: &Pixmap, doc: &Doc, op: ImageOp) -> Option<Doc> {
             Kind::Pen(p) | Kind::Marker(p) | Kind::Blur(p, _) | Kind::Curve(p, _) => {
                 p.iter_mut().for_each(|p| *p = map(*p))
             }
-            Kind::Step(a, ..) => *a = map(*a),
-            Kind::Text(a, _, _, frame) => {
+            Kind::Step(a, _, _, _, to) => {
+                *a = map(*a);
+                *to = to.map(map);
+            }
+            Kind::Text(a, _, _, frame, _) => {
                 let c = map(Pt {
                     x: a.x + half.x,
                     y: a.y + half.y,
@@ -504,17 +417,13 @@ impl History {
         !self.redo.is_empty()
     }
 
+    /// Follows the number placed last, so that a series can start over.
     pub fn next_step(&self) -> u32 {
-        self.doc
-            .elements
-            .iter()
-            .filter_map(|e| match e.kind {
-                Kind::Step(_, n, _) => Some(n),
-                _ => None,
-            })
-            .max()
-            .unwrap_or(0)
-            + 1
+        let last = self.doc.elements.iter().rev().find_map(|e| match e.kind {
+            Kind::Step(_, n, ..) => Some(n),
+            _ => None,
+        });
+        last.map_or(1, |n| n.saturating_add(1))
     }
 }
 
@@ -556,6 +465,11 @@ pub fn drag_to(kind: &mut Kind, p: Pt, shift: bool, min_step: f32) {
         {
             pts.push(p);
         }
+        // Pulled out of its badge, a number points there.
+        Kind::Step(c, _, _, _, to) => {
+            let away = (p.x - c.x).hypot(p.y - c.y) > 24.0;
+            *to = away.then(|| if shift { snap45(*c, p) } else { p });
+        }
         _ => {}
     }
 }
@@ -583,7 +497,9 @@ fn square(a: Pt, p: Pt) -> Pt {
 /// clockwise from the top left.
 pub fn handles(kind: &Kind) -> Vec<Pt> {
     match kind {
+        Kind::Arrow(a, b, s) if s.route == Route::Arc => vec![*a, *b, arc_middle(*a, *b, s.bend)],
         Kind::Arrow(a, b, _) | Kind::Line(a, b) => vec![*a, *b],
+        Kind::Step(.., Some(to)) => vec![*to],
         Kind::Rect(a, b)
         | Kind::Ellipse(a, b)
         | Kind::Pixelate(a, b)
@@ -613,6 +529,8 @@ pub fn handles(kind: &Kind) -> Vec<Pt> {
 /// Drags grip `i` of `handles` to `p`. Shift: lines snap to 45°, boxes keep their proportion.
 pub fn drag_handle(kind: &mut Kind, i: usize, p: Pt, shift: bool) {
     match kind {
+        Kind::Arrow(a, b, s) if i == 2 => s.bend = bend_to(*a, *b, p),
+        Kind::Step(..) => drag_to(kind, p, shift, 0.0),
         Kind::Arrow(a, b, _) | Kind::Line(a, b) => {
             let (end, other) = if i == 0 { (a, *b) } else { (b, *a) };
             *end = if shift { snap45(other, p) } else { p };
@@ -688,7 +606,7 @@ pub fn under_cover<'a>(patch: &Element, drawn: impl IntoIterator<Item = &'a Elem
 /// Corners of the box around the element's points, widened by its stroke.
 pub fn bounds(e: &Element) -> (Pt, Pt) {
     let (pts, pad): (Vec<Pt>, f32) = match &e.kind {
-        Kind::Arrow(a, b, _) => (vec![*a, *b], arrow_head_len(e.size)),
+        Kind::Arrow(a, b, s) => (route(*a, *b, *s), arrow_head_len(e.size)),
         Kind::Line(a, b)
         | Kind::Rect(a, b)
         | Kind::Ellipse(a, b)
@@ -701,27 +619,40 @@ pub fn bounds(e: &Element) -> (Pt, Pt) {
         Kind::Pen(p) => (p.clone(), e.size),
         Kind::Marker(p) => (p.clone(), marker_width(e.size) / 2.0),
         Kind::Blur(p, _) => (p.clone(), blur_width(e.size) / 2.0),
-        Kind::Text(at, s, family, frame) => {
-            let px = text_px(e.size);
-            let lines = laid_out(family, s, px, frame.map(|f| f.0));
-            let (w, h) = text_size_family(family, &lines, px);
-            let (w, h) = frame.map_or((w, h), |f| (f.0, h.max(f.1)));
-            let end = Pt {
-                x: at.x + w,
-                y: at.y + h,
+        Kind::Text(.., look) => {
+            let (a, b) = text_rect(e).unwrap_or_default();
+            let [side, above, below] = text_room(text_px(e.size), *look);
+            let from = Pt {
+                x: a.x - side,
+                y: a.y - above,
             };
-            (vec![*at, end], 2.0)
+            let to = Pt {
+                x: b.x + side,
+                y: b.y + below,
+            };
+            (vec![from, to], 0.0)
         }
-        Kind::Step(c, n, style) => {
-            let r = step_radius(e.size, *n);
-            (
-                vec![*c],
-                if *style == StepStyle::Pin {
-                    r * 1.8
-                } else {
-                    r * 1.4
+        Kind::Step(c, n, style, count, to) => {
+            let r = step_reach(e.size, *n, *style, *count);
+            let mut pts = vec![
+                Pt {
+                    x: c.x - r,
+                    y: c.y - r,
                 },
-            )
+                Pt {
+                    x: c.x + r,
+                    y: c.y + r,
+                },
+            ];
+            // The outline of the tip.
+            let edge = r * 0.2 + 3.0;
+            for s in [-edge, edge] {
+                pts.extend(to.map(|t| Pt {
+                    x: t.x + s,
+                    y: t.y + s,
+                }));
+            }
+            (pts, 0.0)
         }
     };
     let fold =
@@ -750,6 +681,59 @@ pub fn pick(doc: &Doc, p: Pt) -> Option<usize> {
         .or_else(|| doc.elements.iter().rposition(hit))
 }
 
+/// Whether `p` is on what the element paints, `slack` around it: an outline is not caught by
+/// its empty middle.
+pub fn on_ink(e: &Element, p: Pt, slack: f32) -> bool {
+    let near = |a: Pt, b: Pt, d: f32| {
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let len = dx * dx + dy * dy;
+        let k = if len > 0.0 {
+            (((p.x - a.x) * dx + (p.y - a.y) * dy) / len).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (p.x - a.x - dx * k).hypot(p.y - a.y - dy * k) <= d
+    };
+    let along = |pts: &[Pt], d: f32| match pts {
+        [one] => near(*one, *one, d),
+        _ => pts.windows(2).any(|w| near(w[0], w[1], d)),
+    };
+    let d = e.size / 2.0 + slack;
+    match &e.kind {
+        Kind::Arrow(a, b, s) => along(&route(*a, *b, *s), d),
+        Kind::Line(a, b) => near(*a, *b, d),
+        Kind::Step(c, n, style, count, to) => {
+            near(*c, *c, step_reach(e.size, *n, *style, *count) + slack)
+                || to.is_some_and(|t| near(*c, t, d))
+        }
+        Kind::Curve(pts, _) | Kind::Pen(pts) => along(pts, d),
+        Kind::Marker(pts) => along(pts, marker_width(e.size) / 2.0 + slack),
+        Kind::Blur(pts, _) => along(pts, blur_width(e.size) / 2.0 + slack),
+        Kind::Rect(a, b) => {
+            let (c, g) = (Pt { x: b.x, y: a.y }, Pt { x: a.x, y: b.y });
+            along(&[*a, c, *b, g, *a], d)
+        }
+        Kind::Ellipse(a, b) => {
+            let (cx, cy) = ((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
+            let (rx, ry) = ((a.x - b.x).abs() / 2.0, (a.y - b.y).abs() / 2.0);
+            let ring: Vec<Pt> = (0..=48)
+                .map(|i| {
+                    let (sin, cos) = (i as f32 / 48.0 * std::f32::consts::TAU).sin_cos();
+                    Pt {
+                        x: cx + rx * cos,
+                        y: cy + ry * sin,
+                    }
+                })
+                .collect();
+            along(&ring, d)
+        }
+        _ => {
+            let (a, b) = bounds(e);
+            p.x >= a.x - slack && p.x <= b.x + slack && p.y >= a.y - slack && p.y <= b.y + slack
+        }
+    }
+}
+
 pub fn translate(kind: &mut Kind, dx: f32, dy: f32) {
     let mv = |p: &mut Pt| {
         p.x += dx;
@@ -771,7 +755,11 @@ pub fn translate(kind: &mut Kind, dx: f32, dy: f32) {
         Kind::Pen(p) | Kind::Marker(p) | Kind::Blur(p, _) | Kind::Curve(p, _) => {
             p.iter_mut().for_each(mv)
         }
-        Kind::Text(a, ..) | Kind::Step(a, ..) => mv(a),
+        Kind::Text(a, ..) => mv(a),
+        Kind::Step(a, _, _, _, to) => {
+            mv(a);
+            to.iter_mut().for_each(mv);
+        }
     }
 }
 
@@ -819,55 +807,8 @@ pub fn arrow_head(a: Pt, b: Pt, size: f32) -> [Pt; 3] {
     [b, side(-SPREAD), side(SPREAD)]
 }
 
-/// Shaft and head triangles of an arrow along `pts`, drawn from the first point to the last.
-/// A stroke's head follows the last stretch of it, not the jitter of its final pixels.
-pub fn arrow_parts(pts: &[Pt], size: f32, style: ArrowStyle) -> (Vec<Pt>, Vec<[Pt; 3]>) {
-    let mut shaft = pts.to_vec();
-    let mut heads = Vec::new();
-    if pts.len() < 2 {
-        return (shaft, heads);
-    }
-    let dist = |a: Pt, b: Pt| (a.x - b.x).hypot(a.y - b.y);
-    let len = arrow_head_len(size);
-    let mut head_on_last_point = |shaft: &mut Vec<Pt>| {
-        let tip = shaft[shaft.len() - 1];
-        let tail = shaft
-            .iter()
-            .rev()
-            .find(|p| dist(**p, tip) >= len)
-            .copied()
-            .unwrap_or(shaft[0]);
-        let head = arrow_head(tail, tip, size);
-        heads.push(head);
-        if style.head != Head::Soft {
-            let base = Pt {
-                x: (head[1].x + head[2].x) / 2.0,
-                y: (head[1].y + head[2].y) / 2.0,
-            };
-            while shaft.len() > 1 && dist(shaft[shaft.len() - 1], tip) < dist(base, tip) {
-                shaft.pop();
-            }
-            shaft.push(base);
-        }
-    };
-    if style.head == Head::Double || !style.to_start {
-        head_on_last_point(&mut shaft);
-    }
-    if style.head == Head::Double || style.to_start {
-        shaft.reverse();
-        head_on_last_point(&mut shaft);
-        shaft.reverse();
-    }
-    (shaft, heads)
-}
-
 pub fn marker_width(size: f32) -> f32 {
     size * 4.0
-}
-
-pub fn step_radius(size: f32, n: u32) -> f32 {
-    let digits = n.to_string().len() as f32;
-    (10.0 + size * 2.5) * (1.0 + 0.32 * (digits - 1.0))
 }
 
 pub fn text_px(size: f32) -> f32 {
@@ -1114,23 +1055,6 @@ fn text_size_fonts(fonts: &[&FontRef<'_>], text: &str, px: f32) -> (f32, f32) {
     (w, line * text.lines().count().max(1) as f32)
 }
 
-/// Fills a solid text with a contrasting halo; `weight` thickens the light face.
-fn draw_text(pm: &mut PixmapMut<'_>, family: &str, text: &str, at: Pt, px: f32, color: [u8; 3]) {
-    let Some(path) = with_family(family, |fonts| text_path_fonts(fonts, text, at, px)) else {
-        return;
-    };
-    let id = Transform::identity();
-    pm.stroke_path(
-        &path,
-        &paint(contrast(color), 230),
-        &stroke(px * 0.16),
-        id,
-        None,
-    );
-    pm.fill_path(&path, &paint(color, 255), FillRule::Winding, id, None);
-    pm.stroke_path(&path, &paint(color, 255), &stroke(px * 0.045), id, None);
-}
-
 fn pixelate(pm: &mut PixmapMut<'_>, a: Pt, b: Pt, block: u32) {
     let (w, h) = (pm.width(), pm.height());
     let x0 = (a.x.min(b.x).max(0.0) as u32).min(w);
@@ -1299,149 +1223,6 @@ fn blur_fill(pm: &mut PixmapMut<'_>, outline: &tiny_skia::Path, style: BlurStyle
         ..Paint::default()
     };
     pm.fill_path(outline, &p, FillRule::Winding, Transform::identity(), None);
-}
-
-fn draw_arrow(pm: &mut PixmapMut<'_>, pts: &[Pt], e: &Element, style: ArrowStyle) {
-    let id = Transform::identity();
-    let solid = paint(e.color, 255);
-    let (shaft, heads) = arrow_parts(pts, e.size, style);
-    if let Some(p) = polyline(&shaft) {
-        pm.stroke_path(&p, &solid, &stroke(e.size), id, None);
-    }
-    for [tip, l, r] in heads {
-        if style.head == Head::Soft {
-            if let Some(p) = polyline(&[l, tip, r]) {
-                pm.stroke_path(&p, &solid, &stroke(e.size), id, None);
-            }
-        } else if let Some(p) = polygon(&[tip, l, r]) {
-            pm.fill_path(&p, &solid, FillRule::Winding, id, None);
-            pm.stroke_path(&p, &solid, &stroke(e.size * 0.5), id, None);
-        }
-    }
-}
-
-/// Square with corners of radius `r`, centered at `c`.
-fn rounded_square(c: Pt, half: f32, r: f32) -> Option<tiny_skia::Path> {
-    let (x0, y0, x1, y1) = (c.x - half, c.y - half, c.x + half, c.y + half);
-    let mut pb = PathBuilder::new();
-    pb.move_to(x0 + r, y0);
-    pb.line_to(x1 - r, y0);
-    pb.quad_to(x1, y0, x1, y0 + r);
-    pb.line_to(x1, y1 - r);
-    pb.quad_to(x1, y1, x1 - r, y1);
-    pb.line_to(x0 + r, y1);
-    pb.quad_to(x0, y1, x0, y1 - r);
-    pb.line_to(x0, y0 + r);
-    pb.quad_to(x0, y0, x0 + r, y0);
-    pb.close();
-    pb.finish()
-}
-
-/// Circle of radius `r` around `c` that narrows to a point below it.
-fn pin(c: Pt, r: f32) -> Option<tiny_skia::Path> {
-    const K: f32 = 0.5523;
-    let (tx, ty) = (c.x, c.y + r * 1.8);
-    let mut pb = PathBuilder::new();
-    pb.move_to(tx, ty);
-    pb.cubic_to(
-        c.x - 0.4 * r,
-        c.y + 1.25 * r,
-        c.x - r,
-        c.y + 0.7 * r,
-        c.x - r,
-        c.y,
-    );
-    pb.cubic_to(c.x - r, c.y - K * r, c.x - K * r, c.y - r, c.x, c.y - r);
-    pb.cubic_to(c.x + K * r, c.y - r, c.x + r, c.y - K * r, c.x + r, c.y);
-    pb.cubic_to(
-        c.x + r,
-        c.y + 0.7 * r,
-        c.x + 0.4 * r,
-        c.y + 1.25 * r,
-        tx,
-        ty,
-    );
-    pb.close();
-    pb.finish()
-}
-
-fn draw_step(pm: &mut PixmapMut<'_>, c: Pt, n: u32, style: StepStyle, e: &Element) {
-    let id = Transform::identity();
-    let r = step_radius(e.size, n);
-    let other = contrast(e.color);
-    let circle = PathBuilder::from_circle(c.x, c.y, r);
-    let thin = Some((other, (r * 0.1).max(1.5)));
-    let (path, fill, ring, ink) = match style {
-        StepStyle::Solid => {
-            if let Some(p) = PathBuilder::from_circle(c.x, c.y, r + 2.5) {
-                pm.stroke_path(&p, &paint([0, 0, 0], 210), &stroke(2.0), id, None);
-            }
-            (
-                circle,
-                e.color,
-                Some(([255; 3], (r * 0.14).max(2.5))),
-                other,
-            )
-        }
-        StepStyle::Ring => (circle, other, Some((e.color, (r * 0.2).max(2.5))), e.color),
-        StepStyle::Shadow => {
-            for (grow, alpha) in [(1.34, 22), (1.22, 30), (1.1, 44)] {
-                if let Some(p) = PathBuilder::from_circle(c.x, c.y + r * 0.14, r * grow) {
-                    pm.fill_path(&p, &paint([0, 0, 0], alpha), FillRule::Winding, id, None);
-                }
-            }
-            (circle, e.color, None, other)
-        }
-        StepStyle::Square => (rounded_square(c, r * 0.92, r * 0.32), e.color, thin, other),
-        StepStyle::Pin => (pin(c, r), e.color, thin, other),
-        StepStyle::Diamond => {
-            let mut p = PathBuilder::new();
-            p.move_to(c.x, c.y - r * 1.2);
-            p.line_to(c.x + r * 1.2, c.y);
-            p.line_to(c.x, c.y + r * 1.2);
-            p.line_to(c.x - r * 1.2, c.y);
-            p.close();
-            (p.finish(), e.color, thin, other)
-        }
-        StepStyle::Label => (
-            Rect::from_xywh(c.x - r * 1.25, c.y - r * 0.85, r * 2.5, r * 1.7)
-                .map(PathBuilder::from_rect),
-            e.color,
-            Some((other, 3.0)),
-            other,
-        ),
-        StepStyle::Outline => (
-            rounded_square(c, r * 0.92, r * 0.25),
-            [255; 3],
-            Some((e.color, 3.0)),
-            [17; 3],
-        ),
-    };
-    if let Some(p) = path {
-        pm.fill_path(&p, &paint(fill, 255), FillRule::Winding, id, None);
-        if let Some((color, width)) = ring {
-            pm.stroke_path(&p, &paint(color, 255), &stroke(width), id, None);
-        }
-    }
-    let label = n.to_string();
-    let px = r * 1.3;
-    if let Some(p) = text_path(&label, Pt::default(), px) {
-        // Center visible glyphs, not the font's line box; keep multi-digit labels inside the badge.
-        let b = p.bounds();
-        let k = (r * 1.35 / b.width()).min(r * 1.25 / b.height()).min(1.0);
-        let Some(p) = p.transform(Transform::from_scale(k, k)) else {
-            return;
-        };
-        let b = p.bounds();
-        let Some(p) = p.transform(Transform::from_translate(
-            c.x - (b.left() + b.right()) / 2.0,
-            c.y - (b.top() + b.bottom()) / 2.0,
-        )) else {
-            return;
-        };
-        pm.fill_path(&p, &paint(ink, 255), FillRule::Winding, id, None);
-        pm.stroke_path(&p, &paint(ink, 255), &stroke(px * 0.06), id, None);
-    }
 }
 
 /// Integer coverage with no translucent edge pixels, including fractional selections.
@@ -1627,6 +1408,32 @@ fn redact(pm: &mut PixmapMut<'_>, a: Pt, b: Pt, color: [u8; 3]) {
 }
 
 pub fn draw(pm: &mut PixmapMut<'_>, e: &Element) {
+    if e.clear == 0 || hides(&e.kind) || matches!(e.kind, Kind::Patch(..)) {
+        return paint_element(pm, e);
+    }
+    // Drawn whole on its own layer: where its parts overlap it is not denser.
+    let (a, b) = bounds(e);
+    let (x0, y0) = (a.x.max(0.0).floor() - 1.0, a.y.max(0.0).floor() - 1.0);
+    let x1 = b.x.min(pm.width() as f32).ceil() + 1.0;
+    let y1 = b.y.min(pm.height() as f32).ceil() + 1.0;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let Some(mut layer) = Pixmap::new((x1 - x0) as u32, (y1 - y0) as u32) else {
+        return;
+    };
+    let mut moved = e.clone();
+    translate(&mut moved.kind, -x0, -y0);
+    paint_element(&mut layer.as_mut(), &moved);
+    let paint = tiny_skia::PixmapPaint {
+        opacity: 1.0 - f32::from(e.clear.min(MAX_CLEAR)) / 100.0,
+        ..Default::default()
+    };
+    let id = Transform::identity();
+    pm.draw_pixmap(x0 as i32, y0 as i32, layer.as_ref(), &paint, id, None);
+}
+
+fn paint_element(pm: &mut PixmapMut<'_>, e: &Element) {
     let id = Transform::identity();
     let solid = paint(e.color, 255);
     match &e.kind {
@@ -1635,7 +1442,7 @@ pub fn draw(pm: &mut PixmapMut<'_>, e: &Element) {
                 pm.stroke_path(&p, &solid, &stroke(e.size), id, None);
             }
         }
-        Kind::Arrow(a, b, style) => draw_arrow(pm, &[*a, *b], e, *style),
+        Kind::Arrow(a, b, style) => draw_arrow(pm, &route(*a, *b, *style), e, *style),
         Kind::Curve(pts, style) => draw_arrow(pm, pts, e, *style),
         Kind::Rect(a, b) => {
             if let Some(p) = rect(*a, *b).map(PathBuilder::from_rect) {
@@ -1663,18 +1470,8 @@ pub fn draw(pm: &mut PixmapMut<'_>, e: &Element) {
                 );
             }
         }
-        Kind::Text(at, s, family, frame) => {
-            let px = text_px(e.size);
-            draw_text(
-                pm,
-                family,
-                &laid_out(family, s, px, frame.map(|f| f.0)),
-                *at,
-                px,
-                e.color,
-            );
-        }
-        Kind::Step(c, n, style) => draw_step(pm, *c, *n, *style, e),
+        Kind::Text(..) => draw_label(pm, e),
+        Kind::Step(..) => draw_step(pm, e),
         Kind::Pixelate(a, b) => pixelate(pm, *a, *b, pixel_block(e.size)),
         Kind::Redact(a, b) => redact(pm, *a, *b, e.color),
         Kind::Patch(a, b, text, ink) => {
@@ -1884,6 +1681,7 @@ mod cut_tests {
     fn pick_takes_topmost_and_translate_moves_every_point() {
         let mut doc = Doc::default();
         let el = |kind| Element {
+            clear: 0,
             kind,
             color: [1, 2, 3],
             size: 4.0,
@@ -1918,6 +1716,7 @@ mod tests {
         }
         let doc = Doc {
             elements: vec![Element {
+                clear: 0,
                 kind: Kind::Redact(Pt { x: 12.1, y: 10.1 }, Pt { x: 2.9, y: 3.9 }),
                 color: [0; 3],
                 size: 4.0,
@@ -1946,11 +1745,12 @@ mod tests {
     fn numbering_style_sheet() {
         let mut pm = Pixmap::new(760, 680).unwrap();
         pm.fill(tiny_skia::Color::from_rgba8(33, 37, 46, 255));
-        for (row, style) in StepStyle::ALL.into_iter().enumerate() {
+        for (row, style) in StepStyle::EVERY.iter().copied().enumerate() {
             for (col, n) in [1, 2, 10, 123].into_iter().enumerate() {
                 draw(
                     &mut pm.as_mut(),
                     &Element {
+                        clear: 0,
                         kind: Kind::Step(
                             Pt {
                                 x: 110.0 + col as f32 * 180.0,
@@ -1958,6 +1758,8 @@ mod tests {
                             },
                             n,
                             style,
+                            Count::Digits,
+                            None,
                         ),
                         color: [255, 59, 48],
                         size: 4.0,
@@ -1984,6 +1786,7 @@ mod tests {
 
     fn el(kind: Kind) -> Element {
         Element {
+            clear: 0,
             kind,
             color: [255, 59, 48],
             size: 4.0,
@@ -2046,8 +1849,16 @@ mod tests {
             p(10.0, 10.0),
             h.next_step(),
             StepStyle::Solid,
+            Count::Digits,
+            None,
         )));
-        h.push(el(Kind::Step(p(30.0, 10.0), h.next_step(), StepStyle::Pin)));
+        h.push(el(Kind::Step(
+            p(30.0, 10.0),
+            h.next_step(),
+            StepStyle::Pin,
+            Count::Digits,
+            None,
+        )));
         assert_eq!(h.next_step(), 3);
         h.push(el(Kind::Rect(p(0.0, 0.0), p(1.0, 1.0))));
         assert_eq!(h.doc.elements.len(), 2, "tiny shapes are dropped");
@@ -2073,37 +1884,44 @@ mod tests {
     #[test]
     fn arrow_head_goes_where_the_style_says() {
         let (a, b) = (p(10.0, 40.0), p(110.0, 40.0));
-        let tip = |to_start| {
+        let tips = |head, to_start| {
             let style = ArrowStyle {
-                head: Head::Sharp,
+                head,
                 to_start,
+                ..ArrowStyle::NEW
             };
-            let (_, heads) = arrow_parts(&[a, b], 4.0, style);
-            assert_eq!(heads.len(), 1);
-            heads[0][0]
+            arrow_ink(&[a, b], 4.0, style)
+                .into_iter()
+                .filter_map(|i| match i {
+                    Ink::Fill(p) => Some(p[0]),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
         };
-        assert_eq!(tip(false), b);
-        assert_eq!(tip(true), a);
-        let both = ArrowStyle {
-            head: Head::Double,
-            to_start: false,
-        };
-        assert_eq!(arrow_parts(&[a, b], 4.0, both).1.len(), 2);
+        assert_eq!(tips(Head::Sharp, false), [b]);
+        assert_eq!(tips(Head::Sharp, true), [a]);
+        assert_eq!(tips(Head::Double, false), [b, a]);
     }
 
     #[test]
     fn stroke_arrow_head_follows_the_last_stretch_not_the_jitter() {
         let pts = [p(0.0, 0.0), p(50.0, 0.0), p(100.0, 0.0), p(100.5, 3.0)];
-        let (shaft, heads) = arrow_parts(&pts, 4.0, ArrowStyle::default());
-        let [tip, l, r] = heads[0];
-        assert_eq!(tip, pts[3]);
-        assert!((l.x + r.x) / 2.0 < tip.x, "points along the stroke");
+        let ink = arrow_ink(&pts, 4.0, ArrowStyle::default());
+        let [Ink::Stroke(shaft, _), Ink::Fill(head)] = &ink[..] else {
+            panic!("{ink:?}");
+        };
+        assert_eq!(head[0], pts[3]);
+        assert!(
+            (head[1].x + head[2].x) / 2.0 < head[0].x,
+            "points along the stroke"
+        );
         assert!(shaft.len() >= 2);
     }
 
     #[test]
     fn a_curve_needs_more_than_a_click() {
         let curve = |pts: Vec<Pt>| Element {
+            clear: 0,
             kind: Kind::Curve(pts, ArrowStyle::default()),
             color: [0; 3],
             size: 2.0,
@@ -2115,10 +1933,11 @@ mod tests {
     #[test]
     fn every_step_style_paints_its_digit_area() {
         let b = base();
-        for style in StepStyle::ALL {
+        for &style in StepStyle::EVERY {
             let mut doc = Doc::default();
             doc.elements.push(Element {
-                kind: Kind::Step(p(60.0, 40.0), 1, style),
+                clear: 0,
+                kind: Kind::Step(p(60.0, 40.0), 1, style, Count::Digits, None),
                 color: [200, 0, 0],
                 size: 4.0,
             });
@@ -2174,8 +1993,14 @@ mod tests {
     fn text_and_steps_render_glyphs() {
         let b = base();
         for kind in [
-            Kind::Text(p(5.0, 5.0), "Привет\nmir".into(), "", None),
-            Kind::Step(p(60.0, 40.0), 12, StepStyle::Solid),
+            Kind::Text(
+                p(5.0, 5.0),
+                "Привет\nmir".into(),
+                "",
+                None,
+                TextLook::default(),
+            ),
+            Kind::Step(p(60.0, 40.0), 12, StepStyle::Solid, Count::Digits, None),
         ] {
             let mut doc = Doc::default();
             doc.elements.push(el(kind.clone()));
@@ -2250,6 +2075,7 @@ mod tests {
             let style = BlurStyle { gauss, strength: 1 };
             let mut doc = Doc::default();
             doc.elements.push(Element {
+                clear: 0,
                 kind: Kind::Blur(vec![p(10.0, 40.0), p(110.0, 40.0)], style),
                 color: [0, 0, 0],
                 size: 2.0,
@@ -2264,6 +2090,7 @@ mod tests {
         }
         let mut doc = Doc::default();
         doc.elements.push(Element {
+            clear: 0,
             kind: Kind::Blur(vec![p(20.0, 40.0), p(100.0, 40.0)], BlurStyle::default()),
             color: [0, 0, 0],
             size: 4.0,
@@ -2317,6 +2144,7 @@ mod tests {
         base.data_mut()[0] = 0;
         let pt = |x, y| Pt { x, y };
         let el = |kind| Element {
+            clear: 0,
             kind,
             color: [0; 3],
             size: 2.0,
@@ -2324,7 +2152,13 @@ mod tests {
         let doc = Doc {
             elements: vec![
                 el(Kind::Rect(pt(2.0, 3.0), pt(10.0, 8.0))),
-                el(Kind::Text(pt(5.0, 4.0), "a".into(), "", Some((20.0, 40.0)))),
+                el(Kind::Text(
+                    pt(5.0, 4.0),
+                    "a".into(),
+                    "",
+                    Some((20.0, 40.0)),
+                    TextLook::default(),
+                )),
             ],
             ..Doc::default()
         };

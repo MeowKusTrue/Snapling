@@ -38,7 +38,10 @@ pub use pill::*;
 pub use toast::*;
 pub use update::*;
 
-use snapling_core::annotate::{self, FontRef, Head, Pt, StepStyle};
+use snapling_core::annotate::{
+    self, Align, ArrowStyle, Count, Dash, FontRef, Head, Look, MAX_CLEAR, Pt, Route, SIZE_RANGE,
+    StepStyle, TextLook, TextStyle,
+};
 use snapling_core::color::ColorFormat;
 use snapling_core::i18n::{n, t};
 use snapling_core::selection::{Point, Rect};
@@ -132,16 +135,32 @@ pub enum Control {
     Picker,
     /// Text format of a picked color, an index into `ColorFormat::ALL`.
     ColorFormat(usize),
-    /// Arrow end, an index into `Head::ALL`.
+    /// A color of one's own: opens its two sliders.
+    Own,
+    Slide(Slide),
+    /// End of an arrow, an index into `Head::ENDS`; its start, into `Head::STARTS`.
     Head(usize),
-    /// Arrow follows the hand: `true`, or a straight line.
-    Free(bool),
-    /// Arrow head where the drag began: `true`, or where it ended.
-    ToStart(bool),
-    /// Badge look, an index into `StepStyle::ALL`.
+    Tail(usize),
+    /// Index into `Dash::EVERY`.
+    Dash(usize),
+    /// Index into `Route::EVERY`; one past it, the arrow follows the hand.
+    Route(usize),
+    /// Badge look, an index into `StepStyle::EVERY`.
     StepStyle(usize),
-    /// Next or previous installed font.
-    Font(bool),
+    /// Index into `Count::EVERY`.
+    Count(usize),
+    /// The number itself: one more, or one less.
+    Number(bool),
+    /// Index into `TextStyle::EVERY`.
+    TextStyle(usize),
+    Bold,
+    Italic,
+    /// Index into `Align::EVERY`.
+    Align(usize),
+    /// Opens or closes the list of fonts.
+    Fonts,
+    /// A row of it: 0 is the bundled font, then the installed ones.
+    FontAt(usize),
     /// Opens the languages of the live translation.
     Lang,
     /// A row of that menu.
@@ -166,6 +185,63 @@ pub enum Control {
     Close,
 }
 
+/// A value dragged along a line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slide {
+    Size,
+    Clear,
+    Hue,
+    Shade,
+}
+
+/// Rows of the font list on screen at once.
+pub const FONT_ROWS: usize = 10;
+
+/// Name of a row of the font list, `""`: the bundled one.
+pub(crate) fn font_at(i: usize) -> Option<&'static str> {
+    match i.checked_sub(1) {
+        None => Some(""),
+        Some(i) => snapling_core::fonts::families().get(i).copied(),
+    }
+}
+
+pub(crate) fn font_name(family: &str) -> &str {
+    if family.is_empty() {
+        t("Встроенный")
+    } else {
+        family
+    }
+}
+
+/// A saturated color by its hue and lightness, both 0..=1.
+pub(crate) fn own_color(hue: f32, shade: f32) -> [u8; 3] {
+    let light = 0.1 + shade.clamp(0.0, 1.0) * 0.8;
+    let depth = 0.95 * light.min(1.0 - light);
+    [0.0, 8.0, 4.0].map(|n: f32| {
+        let k = (n + hue.clamp(0.0, 1.0) * 12.0) % 12.0;
+        let v = light - depth * (k - 3.0).min(9.0 - k).clamp(-1.0, 1.0);
+        (v * 255.0).round() as u8
+    })
+}
+
+/// Hue and lightness that come closest to `c`.
+pub(crate) fn hue_shade([r, g, b]: [u8; 3]) -> (f32, f32) {
+    let [r, g, b] = [r, g, b].map(|v| f32::from(v) / 255.0);
+    let (high, low) = (r.max(g).max(b), r.min(g).min(b));
+    let d = high - low;
+    let hue = if d < 0.001 {
+        0.0
+    } else if high == r {
+        ((g - b) / d).rem_euclid(6.0)
+    } else if high == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    let shade = ((high + low) / 2.0 - 0.1) / 0.8;
+    (hue / 6.0, shade.clamp(0.0, 1.0))
+}
+
 /// Tool rail and annotations, on screen from the first frame.
 pub struct Draw<'a> {
     /// Monitor the rail stays on: the one under the cursor at open.
@@ -178,14 +254,22 @@ pub struct Draw<'a> {
     /// Outline of the freeform selection, finished or being drawn.
     pub lasso: Option<&'a [Pt]>,
     pub tool: Option<Tool>,
-    pub color: [u8; 3],
-    pub size: f32,
+    /// Tool whose options are shown: that of the picked drawing, else the active one.
+    pub panel: Option<Tool>,
+    /// The sliders of one's own color are open, with their hue and lightness.
+    pub own: Option<(f32, f32)>,
+    /// The font list is open, scrolled to this row.
+    pub fonts: Option<usize>,
+    /// Number of the picked badge or of the next one.
+    pub number: u32,
     pub blur: annotate::BlurStyle,
     pub style: annotate::DrawStyle,
     pub can_undo: bool,
     pub can_redo: bool,
     /// Shape being dragged, in image coordinates and RGB.
     pub live: Option<&'a annotate::Element>,
+    /// The drawing that is picked: it gets a frame and grips.
+    pub mark: Option<&'a annotate::Element>,
     /// Text being typed and where.
     pub caret: Option<(Pt, &'a str)>,
     /// Eyedropper is on: a click takes the color.
@@ -195,6 +279,25 @@ pub struct Draw<'a> {
     pub translate: bool,
     /// The selection holds a QR code: its button lights up.
     pub qr: bool,
+}
+
+impl Draw<'_> {
+    pub(crate) fn look(&self) -> Look {
+        self.panel
+            .map_or(Look::NEW, |t| self.style.looks[t as usize])
+    }
+
+    /// Where a slider stands, 0..=1.
+    pub(crate) fn level(&self, s: Slide) -> f32 {
+        let look = self.look();
+        let (hue, shade) = self.own.unwrap_or_default();
+        match s {
+            Slide::Size => (look.size - SIZE_RANGE.0) / (SIZE_RANGE.1 - SIZE_RANGE.0),
+            Slide::Clear => 1.0 - f32::from(look.clear) / f32::from(MAX_CLEAR),
+            Slide::Hue => hue,
+            Slide::Shade => shade,
+        }
+    }
 }
 
 /// What the cursor highlights before anything is selected.
@@ -296,7 +399,9 @@ const BAR_PAD: f32 = 5.0;
 const GAP: f32 = 4.0;
 const RAIL_W: f32 = 56.0;
 const RAIL_BTN: (f32, f32) = (44.0, 40.0);
-const OPTS_W: f32 = 160.0;
+/// Width of the options beside the rail, and of the short lists there.
+const OPTS_W: f32 = 232.0;
+const LIST_W: f32 = 160.0;
 
 /// Toolbar buttons in mockup order; `None` is the divider.
 const BAR: [Option<Button>; 14] = [

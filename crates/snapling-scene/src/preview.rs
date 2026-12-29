@@ -130,6 +130,7 @@ fn render_mockup_scene() {
         height: 900,
     };
     let live = annotate::Element {
+        clear: 0,
         kind: annotate::Kind::Arrow(
             Pt { x: 420.0, y: 380.0 },
             Pt { x: 700.0, y: 280.0 },
@@ -158,8 +159,10 @@ fn render_mockup_scene() {
                     lasso_mode: false,
                     lasso: None,
                     tool: Some(Tool::Blur),
-                    color: COLORS[0],
-                    size: SIZES[1],
+                    panel: Some(Tool::Blur),
+                    own: None,
+                    fonts: None,
+                    number: 1,
                     blur: annotate::BlurStyle {
                         gauss: true,
                         strength: 1,
@@ -168,6 +171,7 @@ fn render_mockup_scene() {
                     can_undo: true,
                     can_redo: false,
                     live: Some(&live),
+                    mark: None,
                     caret: Some((Pt { x: 400.0, y: 230.0 }, "Hello")),
                     picker: false,
                     color_format: ColorFormat::Hex,
@@ -285,6 +289,7 @@ fn render_translate_in_place() {
     pm.fill(tiny_skia::Color::from_rgba8(0x23, 0x23, 0x27, 255));
     let patch = |pm: &mut tiny_skia::Pixmap, t: &str, a: [f32; 4], bg: [u8; 3], ink: [u8; 3]| {
         let e = Element {
+            clear: 0,
             kind: Kind::Patch(
                 Pt { x: a[0], y: a[1] },
                 Pt {

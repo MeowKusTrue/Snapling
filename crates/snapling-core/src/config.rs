@@ -1,4 +1,6 @@
-use crate::annotate::{ArrowStyle, DrawStyle, Head, StepStyle};
+use crate::annotate::{
+    self, Align, ArrowStyle, Count, Dash, DrawStyle, Head, Route, StepStyle, TextLook, TextStyle,
+};
 use crate::color::ColorFormat;
 use crate::i18n::t;
 use serde::Deserialize;
@@ -92,14 +94,27 @@ gauss = false
 strength = 0
 
 [draw]
-# Наконечник стрелки: "sharp" (острый), "soft" (мягкий), "double" (двойной).
+# Концы стрелки: "sharp" (острый), "soft" (мягкий), "hollow" (полый), "wedge" (клин),
+# "dot" (точка), "bar" (черта), "none" (без наконечника).
 head = "sharp"
+tail = "none"
+# Линия стрелки: "solid", "dash", "dots". Форма: "line", "arc", "elbow".
+dash = "solid"
+route = "line"
 # Стрелка от руки вместо прямой.
 free = false
-# Наконечник там, откуда начал тянуть.
-to_start = false
-# Нумерация: "solid" (контрастный круг), "ring", "shadow", "square", "pin", "diamond", "label", "outline".
+# Нумерация: "solid" (контрастный круг), "ring", "shadow", "square", "pin", "diamond", "label", "outline",
+# "hex", "bubble", "target", "bare".
 step = "solid"
+# Чем нумеровать: "digits", "letters", "roman".
+count = "digits"
+# Стиль надписи: "outline", "plain", "plate", "light", "frame", "shadow", "marker", "bubble".
+text = "outline"
+bold = false
+italic = false
+align = "left"
+# Цвет, размер и прозрачность каждого инструмента: программа запоминает их сама.
+looks = ""
 # Шрифт текста, имя из системы. Пусто — встроенный.
 font = ''
 
@@ -650,14 +665,52 @@ pub struct Blur {
 }
 
 /// Look of new shapes, shared by the overlay and the editor.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DrawCfg {
     pub head: Head,
     pub free: bool,
     pub to_start: bool,
+    pub tail: Head,
+    pub dash: Dash,
+    pub route: Route,
     pub step: StepStyle,
+    pub count: Count,
     pub font: String,
+    pub text: TextStyle,
+    pub bold: bool,
+    pub italic: bool,
+    pub align: Align,
+    /// See `annotate::looks_from_str`.
+    pub looks: String,
+}
+
+impl Default for DrawCfg {
+    fn default() -> Self {
+        Self::from(DrawStyle::NEW)
+    }
+}
+
+impl From<DrawStyle> for DrawCfg {
+    fn from(s: DrawStyle) -> Self {
+        let arrow = s.arrow.plain();
+        Self {
+            head: arrow.head,
+            free: s.free,
+            to_start: false,
+            tail: arrow.tail,
+            dash: arrow.dash,
+            route: arrow.route,
+            step: s.step,
+            count: s.count,
+            font: s.font.into(),
+            text: s.text.style,
+            bold: s.text.bold,
+            italic: s.text.italic,
+            align: s.text.align,
+            looks: annotate::looks_to_string(&s.looks),
+        }
+    }
 }
 
 impl DrawCfg {
@@ -666,31 +719,70 @@ impl DrawCfg {
             arrow: ArrowStyle {
                 head: self.head,
                 to_start: self.to_start,
-            },
+                tail: self.tail,
+                dash: self.dash,
+                route: self.route,
+                ..ArrowStyle::NEW
+            }
+            .plain(),
             free: self.free,
             step: self.step,
+            count: self.count,
             font: crate::fonts::intern(&self.font),
+            text: TextLook {
+                style: self.text,
+                bold: self.bold,
+                italic: self.italic,
+                align: self.align,
+            },
+            looks: annotate::looks_from_str(&self.looks),
         }
     }
 
-    /// Writes what differs from these values.
+    /// Written before the two ends of an arrow had their own keys.
+    pub fn is_old(&self) -> bool {
+        self.to_start || self.head == Head::Double
+    }
+
+    /// Writes what differs from these values. The editor and the overlay may both be open, so
+    /// tools whose look did not change here keep the one in the file.
     pub fn store(&self, path: &Path, new: DrawStyle) -> Result<(), String> {
-        if self.head != new.arrow.head {
-            Config::update(path, "draw", "head", new.arrow.head.key())?;
+        let mut looks = new.looks;
+        let mut new = Self::from(new);
+        if self.looks != new.looks {
+            let was = annotate::looks_from_str(&self.looks);
+            let filed = Config::load_or_create(path)?.draw.style().looks;
+            for (i, look) in looks.iter_mut().enumerate() {
+                if *look == was[i] {
+                    *look = filed[i];
+                }
+            }
+            new.looks = annotate::looks_to_string(&looks);
         }
-        if self.free != new.free {
-            Config::update(path, "draw", "free", new.free)?;
+        let mut pairs: Vec<(&str, toml::Value)> = Vec::new();
+        let mut put = |key, changed: bool, value: toml::Value| {
+            if changed {
+                pairs.push((key, value));
+            }
+        };
+        put("head", self.head != new.head, new.head.key().into());
+        put("tail", self.tail != new.tail, new.tail.key().into());
+        put("dash", self.dash != new.dash, new.dash.key().into());
+        put("route", self.route != new.route, new.route.key().into());
+        put("free", self.free != new.free, new.free.into());
+        put("to_start", self.to_start, false.into());
+        put("step", self.step != new.step, new.step.key().into());
+        put("count", self.count != new.count, new.count.key().into());
+        put("font", self.font != new.font, new.font.into());
+        put("text", self.text != new.text, new.text.key().into());
+        put("bold", self.bold != new.bold, new.bold.into());
+        put("italic", self.italic != new.italic, new.italic.into());
+        put("align", self.align != new.align, new.align.key().into());
+        put("looks", self.looks != new.looks, new.looks.into());
+        if pairs.is_empty() {
+            return Ok(());
         }
-        if self.to_start != new.arrow.to_start {
-            Config::update(path, "draw", "to_start", new.arrow.to_start)?;
-        }
-        if self.step != new.step {
-            Config::update(path, "draw", "step", new.step.key())?;
-        }
-        if self.font != new.font {
-            Config::update(path, "draw", "font", new.font)?;
-        }
-        Ok(())
+        Config::update_many(path, "draw", &pairs)
     }
 }
 
@@ -1405,6 +1497,22 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("snapling-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir.join("config.toml")
+    }
+
+    #[test]
+    fn two_windows_keep_each_others_looks() {
+        let dir = std::env::temp_dir().join(format!("snapling-looks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let began = Config::load_or_create(&path).unwrap().draw;
+        let (mut one, mut two) = (began.style(), began.style());
+        one.looks[6].color = [1, 2, 3];
+        two.looks[0].size = 9.0;
+        began.store(&path, one).unwrap();
+        began.store(&path, two).unwrap();
+        let looks = Config::load_or_create(&path).unwrap().draw.style().looks;
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((looks[6].color, looks[0].size), ([1, 2, 3], 9.0));
     }
 
     #[test]

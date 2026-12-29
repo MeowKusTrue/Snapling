@@ -3,7 +3,7 @@
 //! only Windows knows: monitors, windows and their elements through UI Automation.
 
 use crate::{Image, dib_header, lparam_point, targets, uia};
-use snapling_core::annotate::{ArrowStyle, BlurStyle, DrawStyle, Element, Head, StepStyle};
+use snapling_core::annotate::{BlurStyle, DrawStyle, Element};
 use snapling_core::color::ColorFormat;
 use snapling_core::i18n::t;
 use snapling_core::selection::{Point, Rect};
@@ -26,8 +26,8 @@ use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_CONTROL,
-    VK_DOWN, VK_ESCAPE, VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT,
-    VK_SPACE, VK_TAB, VK_UP,
+    VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN, VK_RIGHT, VK_RWIN,
+    VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, GetCursorPos, HWND_TOPMOST, IDC_CROSS, IDC_HAND,
@@ -109,15 +109,7 @@ thread_local! {
     };
     /// `[draw]`.
     static STYLE: Cell<DrawStyle> = const {
-        Cell::new(DrawStyle {
-            arrow: ArrowStyle {
-                head: Head::Sharp,
-                to_start: false,
-            },
-            free: false,
-            step: StepStyle::Solid,
-            font: "",
-        })
+        Cell::new(DrawStyle::NEW)
     };
     static ON_STRETCH: Cell<Option<fn(usize)>> = const { Cell::new(None) };
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
@@ -203,7 +195,7 @@ fn pump(s: &mut State) {
         unsafe { SetTimer(Some(HWND_OVERLAY.get()), 1, ms, None) };
     }
     let prefs = s.session.prefs();
-    if prefs != s.prefs {
+    if prefs != s.prefs && !s.session.adjusting() {
         s.prefs = prefs;
         if let Some(sink) = ON_PREFS.get() {
             sink(prefs);
@@ -448,6 +440,12 @@ fn finish(hwnd: HWND, out: Option<Outcome>) {
     };
     snapling_scene::drop_cache();
     LAYERS.set(None);
+    let prefs = s.session.prefs();
+    if prefs != s.prefs
+        && let Some(sink) = ON_PREFS.get()
+    {
+        sink(prefs);
+    }
     let result = out.and_then(|out| {
         let shot = s.session.result(out)?;
         if out == Outcome::Edit {
@@ -619,6 +617,7 @@ fn key_of(vk: u16) -> Option<Key> {
         v if v == VK_ESCAPE.0 => Some(Key::Escape),
         v if v == VK_RETURN.0 => Some(Key::Enter),
         v if v == VK_BACK.0 => Some(Key::Backspace),
+        v if v == VK_DELETE.0 => Some(Key::Delete),
         v if v == VK_LEFT.0 => Some(Key::Left),
         v if v == VK_RIGHT.0 => Some(Key::Right),
         v if v == VK_UP.0 => Some(Key::Up),
@@ -844,8 +843,9 @@ pub fn set_blur(gauss: bool, strength: u8) {
 }
 
 /// Look of the shapes a new overlay draws.
-pub fn set_style(style: DrawStyle) {
-    STYLE.set(style);
+/// Returns the one before.
+pub fn set_style(style: DrawStyle) -> DrawStyle {
+    STYLE.replace(style)
 }
 
 /// Plays the sound of a selection growing, `None`: silent.

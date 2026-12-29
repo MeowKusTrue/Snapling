@@ -243,6 +243,7 @@ impl Area {
             let room = [width - 2.0 * pad, line];
             let (text, w, h) = annotate::patch_layout(text, room, [room[0], 4000.0], 1);
             out.push(Element {
+                clear: 0,
                 kind: Kind::Patch(
                     Pt { x: pad, y },
                     Pt {
@@ -321,6 +322,7 @@ mod tests {
         Found::Block {
             at: [0; 4],
             patch: Element {
+                clear: 0,
                 kind: Kind::Patch(a, b, text.into(), [0; 3]),
                 color: [255; 3],
                 size: 5.0,

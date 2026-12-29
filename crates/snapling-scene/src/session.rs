@@ -3,7 +3,8 @@
 //! feed it are `snapling-win/overlay.rs` and `snapling-overlay`.
 
 use snapling_core::annotate::{
-    self, BlurStyle, DrawStyle, Element, Head, History, Kind, Pt, StepStyle,
+    self, Align, ArrowStyle, BlurStyle, Count, Dash, DrawStyle, Element, Head, History, Kind,
+    MAX_CLEAR, Pt, Route, SIZE_RANGE, StepStyle, TextLook, TextStyle,
 };
 use snapling_core::color::ColorFormat;
 use snapling_core::i18n::t;
@@ -14,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use crate::live::{self, Act, Found, Lang, LangRow, LangsFn, State, View};
 use crate::{
-    Button, COLORS, Control, Draw, Hover, Layout, Loupe, SIZES, Scene, TOOLS, Target, Tool,
+    Button, COLORS, Control, Draw, Hover, Layout, Loupe, SIZES, Scene, Slide, TOOLS, Target, Tool,
     dim_into,
 };
 
@@ -88,7 +89,7 @@ pub struct Options {
 }
 
 /// What the panels change and the next overlay should remember.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Prefs {
     pub blur: BlurStyle,
     pub style: DrawStyle,
@@ -129,6 +130,7 @@ pub enum Key {
     Escape,
     Enter,
     Backspace,
+    Delete,
     Left,
     Right,
     Up,
@@ -154,16 +156,44 @@ pub enum Step {
 struct Pen {
     tool: Option<Tool>,
     lasso_mode: bool,
-    color: [u8; 3],
-    size: f32,
+    /// Hue and lightness of the open sliders.
+    own: Option<(f32, f32)>,
+    /// First row of the open font list.
+    fonts: Option<usize>,
+    /// Number for the next badge, when it is not simply the one after the last.
+    next: Option<u32>,
     blur: BlurStyle,
     style: DrawStyle,
     history: History,
     live: Option<Element>,
     typing: Option<(Pt, String)>,
+    /// The text element open in `typing`, while it is an old one.
+    editing: Option<usize>,
     picker: bool,
     color_format: ColorFormat,
 }
+
+/// A drawing under the mouse button.
+struct Haul {
+    index: usize,
+    /// The grip it is held by; `None`: the whole of it.
+    grip: Option<usize>,
+    from: Point,
+    was: Element,
+    moved: bool,
+}
+
+/// One change of a picked drawing made in many small steps.
+#[derive(Default)]
+struct Tweak {
+    /// It has its undo point.
+    kept: bool,
+    /// When the wheel last turned.
+    at: Option<Instant>,
+}
+
+/// Turns of the wheel this close together are one step of undo.
+const WHEEL_PAUSE: Duration = Duration::from_millis(700);
 
 /// A grain of the stretch sound per this much growth, no closer than the gap: each one cuts off
 /// the one before. `sound::SELECT_LEVELS` caps the level.
@@ -186,6 +216,12 @@ pub struct Session {
     layout: Layout,
     hover_btn: Option<Control>,
     pen: Pen,
+    /// Index of the picked drawing.
+    mark: Option<usize>,
+    haul: Option<Haul>,
+    /// The slider under the mouse button.
+    slide: Option<Slide>,
+    tweak: Tweak,
     /// The press started a selection, so its release may finish one.
     armed: bool,
     lasso: Vec<Pt>,
@@ -211,7 +247,8 @@ pub struct Session {
     repaint_all: bool,
     translate: bool,
     /// Selection and mode last sent to be read, and the number of that request.
-    looked: Option<(Rect, bool)>,
+    /// What was read last: where, for a translation or not, and under which covers.
+    looked: Option<(Rect, bool, Vec<Element>)>,
     lookup_seq: u64,
     /// How the translation of the selection goes; `None`: it is off.
     live: Option<State>,
@@ -288,16 +325,22 @@ impl Session {
             pen: Pen {
                 tool: None,
                 lasso_mode: false,
-                color: COLORS[0],
-                size: SIZES[1],
+                own: None,
+                fonts: None,
+                next: None,
                 blur: opts.blur,
                 style: opts.style,
                 history: History::default(),
                 live: None,
                 typing: None,
+                editing: None,
                 picker: opts.picker,
                 color_format: opts.color_format,
             },
+            mark: None,
+            haul: None,
+            slide: None,
+            tweak: Tweak::default(),
             armed: false,
             lasso: Vec::new(),
             stroke: Vec::new(),
@@ -433,8 +476,35 @@ impl Session {
         true
     }
 
-    /// Wheel: one element level out or in.
+    /// Wheel: the font list, the size of a picked drawing or of the text being typed, else one
+    /// element level out or in.
     pub fn scroll(&mut self, outward: bool) -> bool {
+        if let Some(from) = self.pen.fonts.filter(|_| self.on_panel(self.mouse)) {
+            let last = snapling_core::fonts::families().len() + 1;
+            let last = last.saturating_sub(crate::FONT_ROWS);
+            let to = if outward {
+                from.saturating_sub(3)
+            } else {
+                (from + 3).min(last)
+            };
+            self.pen.fonts = Some(to);
+            return to != from;
+        }
+        let holding = self.haul.is_some() || self.slide.is_some();
+        if !holding && (self.mark.is_some() || self.pen.typing.is_some()) {
+            // A cover has no size to show.
+            if self.panel() == Some(Tool::Redact) {
+                return false;
+            }
+            let Some(look) = self.look_mut() else {
+                return false;
+            };
+            let to = look.size + if outward { 0.5 } else { -0.5 };
+            look.size = to.clamp(SIZE_RANGE.0, SIZE_RANGE.1);
+            self.tweak_again();
+            self.restyle();
+            return true;
+        }
         !self.sel.confirmed() && self.free() && self.chain.step(outward)
     }
 
@@ -473,6 +543,11 @@ impl Session {
         if let Some(note) = note {
             crate::place_warning(&mut lay, note, sc.cursor_monitor, sc.scale);
         }
+        if let Some(e) = self.marked() {
+            let room = (8.0 * sc.scale) as i32;
+            let frame = crate::inflate(crate::draw::mark_box(e, sc.scale), room);
+            lay.bounds = crate::union(lay.bounds, frame);
+        }
         lay
     }
 
@@ -483,13 +558,139 @@ impl Session {
 
     /// The next frame changes more than the scene: shapes can be anywhere on screen.
     pub fn repaint_all(&mut self) -> bool {
-        let wide = self.pen.live.is_some() || self.pen.typing.is_some();
+        let wide = self.slide.is_some() || self.pen.live.is_some() || self.pen.typing.is_some();
         std::mem::take(&mut self.repaint_all) || wide || self.dim_level != Some(self.dim_wanted())
     }
 
     /// A finished selection has its own panel: the rail waits for a tool.
     fn rail_hidden(&self) -> bool {
-        self.sel.confirmed() && !self.rail_open && self.pen.tool.is_none() && !self.pen.picker
+        self.sel.confirmed() && !self.rail_open && self.panel().is_none() && !self.pen.picker
+    }
+
+    /// Whose options are open: the picked drawing or the text being typed go before the tool.
+    fn panel(&self) -> Option<Tool> {
+        if self.pen.typing.is_some() {
+            return Some(Tool::Text);
+        }
+        let picked = self.marked().and_then(|e| annotate::tool_of(&e.kind));
+        picked.map(|i| TOOLS[i]).or(self.pen.tool)
+    }
+
+    fn look_mut(&mut self) -> Option<&mut annotate::Look> {
+        let i = self.panel()? as usize;
+        Some(&mut self.pen.style.looks[i])
+    }
+
+    /// The picked drawing takes the look the panel shows now.
+    fn restyle(&mut self) {
+        self.repaint_all = true;
+        let Some(i) = self.mark.filter(|_| self.pen.typing.is_none()) else {
+            return;
+        };
+        let Some(old) = self.pen.history.doc.elements.get(i) else {
+            return;
+        };
+        let mut new = old.clone();
+        self.pen.style.dress(&mut new);
+        self.replace(i, new);
+    }
+
+    /// One undo step for all changes until `tweak` starts over.
+    fn replace(&mut self, i: usize, new: Element) {
+        if self.pen.history.doc.elements[i] == new {
+            return;
+        }
+        self.confirm = None;
+        if self.tweak.kept {
+            self.pen.history.doc.elements[i] = new;
+        } else {
+            self.pen.history.change(|d| d.elements[i] = new);
+            self.tweak.kept = true;
+        }
+        // Under a slider it is drawn live, and baked when that is let go.
+        if self.slide.is_none() {
+            self.bake();
+        }
+    }
+
+    /// The open color sliders. They hold what a color cannot tell, such as the hue of a gray,
+    /// but another tool or drawing brings a color of its own.
+    fn own(&self) -> Option<(f32, f32)> {
+        let kept = self.pen.own?;
+        let color = self.pen.style.looks[self.panel()? as usize].color;
+        Some(if crate::own_color(kept.0, kept.1) == color {
+            kept
+        } else {
+            crate::hue_shade(color)
+        })
+    }
+
+    /// A value changes in many steps: what remembers it can wait for the last one.
+    pub fn adjusting(&self) -> bool {
+        self.slide.is_some() || self.tweaking()
+    }
+
+    fn tweaking(&self) -> bool {
+        self.tweak.at.is_some_and(|at| at.elapsed() < WHEEL_PAUSE)
+    }
+
+    /// Another turn of the wheel or press of an arrow key: one step of undo with those just before.
+    fn tweak_again(&mut self) {
+        self.tweak.kept &= self.tweaking();
+        self.tweak.at = Some(Instant::now());
+    }
+
+    /// The drawing under a slider goes back among the others.
+    fn end_slide(&mut self) -> bool {
+        let was = self.slide.take().is_some();
+        if was && self.mark.is_some() {
+            self.repaint_all = true;
+            self.bake();
+        }
+        was
+    }
+
+    fn slide_to(&mut self, which: Slide, p: Point) {
+        let found = self.layout.buttons.iter();
+        let Some(&(b, _)) = found.clone().find(|(_, c)| *c == Control::Slide(which)) else {
+            return;
+        };
+        let (x0, x1) = crate::draw::slide_span(b, self.monitor_at(p).1);
+        let k = ((p.x as f32 - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0);
+        let own = self.pen.own.as_mut().map(|own| {
+            match which {
+                Slide::Hue => own.0 = k,
+                Slide::Shade => own.1 = k,
+                _ => {}
+            }
+            *own
+        });
+        let Some(look) = self.look_mut() else {
+            return;
+        };
+        match which {
+            Slide::Size => {
+                let size = SIZE_RANGE.0 + (SIZE_RANGE.1 - SIZE_RANGE.0) * k;
+                look.size = (size * 2.0).round() / 2.0;
+            }
+            Slide::Clear => {
+                let clear = f32::from(MAX_CLEAR) * (1.0 - k) / 5.0;
+                look.clear = clear.round() as u8 * 5;
+            }
+            Slide::Hue | Slide::Shade => {
+                if let Some((hue, shade)) = own {
+                    look.color = crate::own_color(hue, shade);
+                }
+            }
+        }
+        self.restyle();
+    }
+
+    fn number(&self) -> u32 {
+        match self.marked().map(|e| &e.kind) {
+            Some(Kind::Step(_, n, ..)) => *n,
+            _ => self.pen.next.unwrap_or(self.pen.history.next_step()),
+        }
     }
 
     fn loupe_on(&self) -> bool {
@@ -546,13 +747,19 @@ impl Session {
                 lasso_mode: self.pen.lasso_mode,
                 lasso: (!lasso.is_empty()).then_some(lasso.as_slice()),
                 tool: self.pen.tool,
-                color: self.pen.color,
-                size: self.pen.size,
+                panel: self.panel(),
+                own: self.own(),
+                fonts: self.pen.fonts,
+                number: self.number(),
                 blur: self.pen.blur,
                 style: self.pen.style,
                 can_undo: self.pen.history.can_undo(),
                 can_redo: self.pen.history.can_redo(),
-                live: self.pen.live.as_ref(),
+                live: match self.slide {
+                    Some(_) => self.marked(),
+                    None => self.pen.live.as_ref(),
+                },
+                mark: self.marked(),
                 caret: self
                     .pen
                     .typing
@@ -627,8 +834,13 @@ impl Session {
                 let under: Vec<Element> = self.patches.iter().map(crate::draw::in_bgra).collect();
                 annotate::draw_patches(&mut pm, &under);
             }
-            for e in &self.pen.history.doc.elements {
-                crate::draw_element(&mut pm, e);
+            // One that is held or being rewritten is drawn live.
+            let held = self.haul.as_ref().map(|h| h.index).or(self.pen.editing);
+            let held = held.or(self.mark.filter(|_| self.slide.is_some()));
+            for (i, e) in self.pen.history.doc.elements.iter().enumerate() {
+                if Some(i) != held {
+                    crate::draw_element(&mut pm, e);
+                }
             }
         }
         self.dim_level = None;
@@ -640,18 +852,162 @@ impl Session {
         self.bake();
     }
 
-    fn commit_text(&mut self) {
-        if let Some((at, text)) = self.pen.typing.take() {
-            let el = Element {
-                kind: Kind::Text(at, text.trim_end().to_string(), self.pen.style.font, None),
-                color: self.pen.color,
-                size: self.pen.size,
-            };
+    /// A drawing with the look its tool has now.
+    fn new_mark(&self, kind: Kind) -> Element {
+        let mut el = Element {
+            kind,
+            color: COLORS[0],
+            size: SIZES[1],
+            clear: 0,
+        };
+        self.pen.style.dress(&mut el);
+        el
+    }
+
+    /// Returns whether a text box was open.
+    fn commit_text(&mut self) -> bool {
+        let Some((at, text)) = self.pen.typing.take() else {
+            return false;
+        };
+        self.pen.fonts = None;
+        let words = text.trim_end().to_string();
+        let el = self.new_mark(Kind::Text(at, words, "", None, TextLook::default()));
+        self.repaint_all = true;
+        let Some(i) = self.pen.editing.take() else {
             self.commit(el);
+            return true;
+        };
+        self.confirm = None;
+        self.pen.history.change(|d| {
+            if text.trim().is_empty() {
+                d.elements.remove(i);
+            } else {
+                d.elements[i] = el;
+            }
+        });
+        self.bake();
+        true
+    }
+
+    /// Closes the text box; an old text stays as it was. Returns whether one was open.
+    fn drop_text(&mut self) -> bool {
+        let open = self.pen.typing.take().is_some();
+        self.pen.fonts = None;
+        if self.pen.editing.take().is_some() {
+            self.bake();
+        }
+        open
+    }
+
+    /// Opens the text `i` for typing again.
+    fn edit_text(&mut self, i: usize) -> bool {
+        let Some(e) = self.pen.history.doc.elements.get(i) else {
+            return false;
+        };
+        let Kind::Text(at, text, ..) = &e.kind else {
+            return false;
+        };
+        self.pen.typing = Some((*at, text.clone()));
+        self.pen.style.learn(e);
+        self.pen.editing = Some(i);
+        self.unmark();
+        self.bake();
+        true
+    }
+
+    /// The picked drawing as it is now, mid-drag too.
+    fn marked(&self) -> Option<&Element> {
+        let held = self.haul.as_ref().and(self.pen.live.as_ref());
+        held.or_else(|| self.pen.history.doc.elements.get(self.mark?))
+    }
+
+    fn unmark(&mut self) {
+        self.repaint_all |= self.mark.take().is_some();
+        self.pen.fonts = None;
+    }
+
+    /// The drawing a press at `p` takes, and by which grip. A tool takes only its own kind: an
+    /// arrow may start on a number, and strokes by hand cross each other. Ctrl takes any.
+    fn mark_at(&self, p: Point, mods: Mods) -> Option<(usize, Option<usize>)> {
+        let own = |k: &Kind| {
+            mods.ctrl
+                || match self.pen.tool {
+                    None => true,
+                    Some(Tool::Arrow) => matches!(k, Kind::Arrow(..) | Kind::Curve(..)),
+                    Some(Tool::Line) => matches!(k, Kind::Line(..)),
+                    Some(Tool::Rect) => matches!(k, Kind::Rect(..)),
+                    Some(Tool::Ellipse) => matches!(k, Kind::Ellipse(..)),
+                    Some(Tool::Redact) => matches!(k, Kind::Redact(..)),
+                    Some(Tool::Step) => matches!(k, Kind::Step(..)),
+                    Some(Tool::Text) => matches!(k, Kind::Text(..)),
+                    Some(Tool::Pen | Tool::Marker | Tool::Blur) => false,
+                }
+        };
+        let at = pen_point(p);
+        let all = &self.pen.history.doc.elements;
+        let reach = self.handle_size(p) as f32;
+        if let Some((i, e)) = self.mark.and_then(|i| Some((i, all.get(i)?)))
+            && own(&e.kind)
+        {
+            let near = |g: &Pt| (g.x - at.x).hypot(g.y - at.y) <= reach;
+            if let Some(grip) = crate::draw::grips(e).iter().position(near) {
+                return Some((i, Some(grip)));
+            }
+        }
+        let hit = |e: &Element| own(&e.kind) && annotate::on_ink(e, at, reach / 2.0);
+        all.iter().rposition(hit).map(|i| (i, None))
+    }
+
+    /// Lets go of a held drawing: where it is now, or back where it was.
+    fn put_down(&mut self, keep: bool) -> bool {
+        let Some(h) = self.haul.take() else {
+            return false;
+        };
+        let now = self.pen.live.take();
+        if let Some(el) = now.filter(|_| keep && h.moved) {
+            self.confirm = None;
+            self.pen.style.learn(&el);
+            self.pen.history.change(|d| d.elements[h.index] = el);
+        }
+        self.repaint_all = true;
+        self.bake();
+        true
+    }
+
+    fn haul_to(&mut self, p: Point, shift: bool) {
+        let (Some(h), Some(el)) = (&mut self.haul, &mut self.pen.live) else {
+            return;
+        };
+        let (dx, dy) = ((p.x - h.from.x) as f32, (p.y - h.from.y) as f32);
+        // A click is not a move.
+        h.moved |= dx.hypot(dy) >= 3.0;
+        if !h.moved {
+            return;
+        }
+        el.kind = h.was.kind.clone();
+        match h.grip {
+            Some(i) => {
+                let g = crate::draw::grips(&h.was)[i];
+                let to = Pt {
+                    x: g.x + dx,
+                    y: g.y + dy,
+                };
+                if let Kind::Text(at, ..) = &h.was.kind {
+                    // The letters grow with the corner.
+                    let k = ((to.x - at.x) / (g.x - at.x)).max((to.y - at.y) / (g.y - at.y));
+                    let px = annotate::text_px(h.was.size) * k;
+                    let size = ((px - 14.0) / 2.0).round() / 2.0;
+                    el.size = size.clamp(SIZE_RANGE.0, SIZE_RANGE.1);
+                    return;
+                }
+                annotate::drag_handle(&mut el.kind, i, to, shift);
+            }
+            None => annotate::translate(&mut el.kind, dx, dy),
         }
     }
 
     fn set_mode(&mut self, lasso: bool) {
+        self.unmark();
         self.pen.tool = None;
         self.pen.lasso_mode = lasso;
         self.repaint_all = true;
@@ -693,22 +1049,16 @@ impl Session {
             Tool::Marker => Kind::Marker(vec![at]),
             Tool::Blur => Kind::Blur(vec![at], pen.blur),
             Tool::Redact => Kind::Redact(at, at),
-            Tool::Step => Kind::Step(at, pen.history.next_step(), pen.style.step),
+            Tool::Step => Kind::Step(at, self.number(), pen.style.step, pen.style.count, None),
             Tool::Text => {
                 self.pen.typing = Some((at, String::new()));
                 return;
             }
         };
-        let el = Element {
-            kind,
-            color: pen.color,
-            size: pen.size,
-        };
         if tool == Tool::Step {
-            self.commit(el);
-        } else {
-            self.pen.live = Some(el);
+            self.pen.next = None;
         }
+        self.pen.live = Some(self.new_mark(kind));
     }
 
     /// What the panels look like now, for the next overlay.
@@ -732,11 +1082,19 @@ impl Session {
 
     /// A new finished selection (or mode) to read; `None` while nothing changed.
     pub fn take_lookup(&mut self) -> Option<Lookup> {
-        let ready = self.sel.confirmed() && !self.sel.is_dragging() && self.pen.live.is_none();
+        let ready = self.sel.confirmed() && !self.sel.is_dragging();
         let rect = self.sel.rect().filter(|_| ready);
         // A lasso leaves out words that the box around it holds.
         let translate = self.translate && self.lasso.is_empty();
-        let key = rect.map(|r| (r, translate));
+        // Arrows and labels do not change what is read; what hides does.
+        let drawn = self.pen.history.doc.elements.iter();
+        let covers = || {
+            drawn
+                .filter(|e| annotate::hides(&e.kind))
+                .cloned()
+                .collect()
+        };
+        let key = rect.map(|r| (r, translate, covers()));
         if key == self.looked {
             return None;
         }
@@ -786,7 +1144,7 @@ impl Session {
         if seq != self.lookup_seq {
             return false;
         }
-        let Some((r, translate)) = self.looked else {
+        let Some((r, translate, _)) = self.looked else {
             return false;
         };
         let mut fresh = Vec::new();
@@ -965,27 +1323,67 @@ impl Session {
             Control::Select | Control::Lasso => self.set_mode(c == Control::Lasso),
             Control::Tool(t) => {
                 self.rail_open = true;
+                self.unmark();
                 self.pen.tool = (self.pen.tool != Some(t)).then_some(t);
             }
-            Control::Color(i) => self.pen.color = COLORS[i],
-            Control::Size(i) => self.pen.size = SIZES[i],
-            Control::Gauss(g) => self.pen.blur.gauss = g,
-            Control::Strength(i) => self.pen.blur.strength = i,
+            Control::Color(_)
+            | Control::Size(_)
+            | Control::Head(_)
+            | Control::Tail(_)
+            | Control::Dash(_)
+            | Control::Route(_)
+            | Control::StepStyle(_)
+            | Control::Count(_)
+            | Control::Number(_)
+            | Control::TextStyle(_)
+            | Control::Bold
+            | Control::Italic
+            | Control::Align(_)
+            | Control::FontAt(_) => self.style_control(c),
+            Control::Own => {
+                let color = self.look_mut().map(|l| l.color);
+                self.pen.own = match self.pen.own {
+                    None => color.map(crate::hue_shade),
+                    Some(_) => None,
+                };
+            }
+            Control::Fonts => {
+                self.pen.fonts = match self.pen.fonts {
+                    None => {
+                        let all = snapling_core::fonts::families();
+                        let now = all.iter().position(|f| *f == self.pen.style.font);
+                        let last = (all.len() + 1).saturating_sub(crate::FONT_ROWS);
+                        Some(now.map_or(0, |i| i.saturating_sub(2)).min(last))
+                    }
+                    Some(_) => None,
+                };
+            }
+            Control::Gauss(_) | Control::Strength(_) => {
+                match c {
+                    Control::Gauss(g) => self.pen.blur.gauss = g,
+                    Control::Strength(i) => self.pen.blur.strength = i,
+                    _ => {}
+                }
+                self.tweak = Tweak::default();
+                let blur = self.pen.blur;
+                if let Some(i) = self.mark
+                    && let Some(mut el) = self.pen.history.doc.elements.get(i).cloned()
+                    && let Kind::Blur(_, b) | Kind::BlurArea(.., b) = &mut el.kind
+                {
+                    *b = blur;
+                    self.replace(i, el);
+                    self.repaint_all = true;
+                }
+            }
             Control::Picker => self.pen.picker = !self.pen.picker,
             Control::ColorFormat(i) => self.pen.color_format = ColorFormat::ALL[i],
-            Control::Head(i) => self.pen.style.arrow.head = Head::ALL[i],
-            Control::Free(f) => self.pen.style.free = f,
-            Control::ToStart(b) => self.pen.style.arrow.to_start = b,
-            Control::StepStyle(i) => self.pen.style.step = StepStyle::ALL[i],
-            Control::Font(forward) => {
-                self.pen.style.font = snapling_core::fonts::neighbor(self.pen.style.font, forward);
-            }
             Control::Undo | Control::Redo => {
                 self.repaint_all = true;
                 // With the text box open this only closes it.
-                if self.pen.typing.take().is_some() {
+                if self.drop_text() {
                     return Step::Stay;
                 }
+                self.unmark();
                 let changed = if c == Control::Undo {
                     self.pen.history.undo()
                 } else {
@@ -998,6 +1396,71 @@ impl Session {
             _ => {}
         }
         Step::Stay
+    }
+
+    /// A choice in the options: for the picked drawing at once, and for the next ones.
+    fn style_control(&mut self, c: Control) {
+        self.repaint_all = true;
+        self.tweak = Tweak::default();
+        let style = &mut self.pen.style;
+        match c {
+            Control::Head(i) => style.arrow.head = Head::ENDS[i],
+            Control::Tail(i) => style.arrow.tail = Head::STARTS[i],
+            Control::Dash(i) => style.arrow.dash = Dash::EVERY[i],
+            Control::Route(i) => match Route::EVERY.get(i) {
+                Some(route) => {
+                    style.free = false;
+                    style.arrow.route = *route;
+                    // Bent flat by hand, an arc could not be told from a straight line.
+                    if *route == Route::Arc && style.arrow.bend.abs() < 30 {
+                        style.arrow.bend = ArrowStyle::NEW.bend;
+                    }
+                }
+                None => style.free = true,
+            },
+            Control::StepStyle(i) => style.step = StepStyle::EVERY[i],
+            Control::Count(i) => style.count = Count::EVERY[i],
+            Control::TextStyle(i) => style.text.style = TextStyle::EVERY[i],
+            Control::Bold => style.text.bold ^= true,
+            Control::Italic => style.text.italic ^= true,
+            Control::Align(i) => style.text.align = Align::EVERY[i],
+            Control::FontAt(i) => {
+                if let Some(font) = crate::font_at(i) {
+                    style.font = font;
+                }
+            }
+            Control::Color(i) => {
+                if let Some(look) = self.look_mut() {
+                    look.color = COLORS[i];
+                }
+            }
+            Control::Size(i) => {
+                if let Some(look) = self.look_mut() {
+                    look.size = SIZES[i];
+                }
+            }
+            Control::Number(more) => {
+                let now = self.number();
+                let to = if more {
+                    now.saturating_add(1)
+                } else {
+                    now.saturating_sub(1).max(1)
+                };
+                let picked = self.mark.filter(|_| self.panel() == Some(Tool::Step));
+                let Some(i) = picked else {
+                    self.pen.next = Some(to);
+                    return;
+                };
+                let mut el = self.pen.history.doc.elements[i].clone();
+                if let Kind::Step(_, n, ..) = &mut el.kind {
+                    *n = to;
+                    self.replace(i, el);
+                }
+                return;
+            }
+            _ => {}
+        }
+        self.restyle();
     }
 
     /// Something drawn would be lost by closing.
@@ -1067,6 +1530,16 @@ impl Session {
         self.update_hover(p);
         self.ui_press = true;
         if let Some(c) = crate::button_at(&self.layout, p) {
+            if let Control::Slide(which) = c {
+                self.slide = Some(which);
+                self.tweak = Tweak::default();
+                self.pen.own = self.own();
+                if self.mark.is_some() {
+                    self.bake();
+                }
+                self.slide_to(which, p);
+                return Step::Stay;
+            }
             let step = self.control(c);
             return self.guard(step);
         }
@@ -1092,6 +1565,34 @@ impl Session {
         self.ui_press = false;
         if self.pen.picker && self.pen.tool.is_none() {
             return self.guard(Step::Done(Outcome::Color));
+        }
+        if grab.is_none() {
+            let closed = self.commit_text();
+            if let Some((i, grip)) = self.mark_at(p, mods) {
+                self.unmark();
+                self.mark = Some(i);
+                self.tweak = Tweak::default();
+                let was = self.pen.history.doc.elements[i].clone();
+                self.pen.style.learn(&was);
+                if let Kind::Blur(_, b) | Kind::BlurArea(.., b) = &was.kind {
+                    self.pen.blur = *b;
+                }
+                self.pen.live = Some(was.clone());
+                self.haul = Some(Haul {
+                    index: i,
+                    grip,
+                    from: p,
+                    was,
+                    moved: false,
+                });
+                self.repaint_all = true;
+                self.bake();
+                return Step::Stay;
+            }
+            self.unmark();
+            if closed && self.pen.tool.is_none() {
+                return Step::Stay;
+            }
         }
         if let Some(tool) = self.pen.tool.filter(|_| grab.is_none()) {
             self.pen_down(tool, p);
@@ -1125,6 +1626,14 @@ impl Session {
                 x: p.x - g.x,
                 y: p.y - g.y,
             });
+            return true;
+        }
+        if let Some(which) = self.slide {
+            self.slide_to(which, p);
+            return true;
+        }
+        if self.haul.is_some() {
+            self.haul_to(p, mods.shift);
             return true;
         }
         if let Some(el) = &mut self.pen.live {
@@ -1168,11 +1677,24 @@ impl Session {
     pub fn release(&mut self) -> Step {
         self.stretch = (0, None);
         self.peek(false);
+        if self.end_slide() {
+            return Step::Stay;
+        }
         if self.rail_grab.take().is_some() {
             self.rail_kept = self.rail_at.map(|p| Point {
                 x: p.x + self.shot.x,
                 y: p.y + self.shot.y,
             });
+            return Step::Stay;
+        }
+        if let Some(h) = &self.haul {
+            // A click with the text tool opens the text again.
+            let again = !h.moved && self.pen.tool == Some(Tool::Text);
+            let i = h.index;
+            self.put_down(true);
+            if again {
+                self.edit_text(i);
+            }
             return Step::Stay;
         }
         let selected = if let Some(el) = self.pen.live.take() {
@@ -1203,6 +1725,9 @@ impl Session {
 
     /// Right button: takes the selection back; with none left, closes.
     pub fn cancel_click(&mut self) -> Step {
+        if self.put_down(false) {
+            return Step::Stay;
+        }
         if self.sel.rect().is_none() && self.lasso.is_empty() && self.stroke.is_empty() {
             return self.guard(Step::Cancel);
         }
@@ -1225,6 +1750,11 @@ impl Session {
             || self.on_panel(p)
         {
             return self.press(p, mods);
+        }
+        if let Some((i, _)) = self.mark_at(p, mods) {
+            // A drawing under the click: only a text has something to open.
+            self.edit_text(i);
+            return Step::Stay;
         }
         // The first click was for a panel that has moved or closed since.
         if self.sel.hit(p, 0) == Hit::Inside && !self.ui_press {
@@ -1262,8 +1792,12 @@ impl Session {
                     t.push('\n');
                 }
             }
-            Key::Enter => self.commit_text(),
-            Key::Escape => self.pen.typing = None,
+            Key::Enter => {
+                self.commit_text();
+            }
+            Key::Escape => {
+                self.drop_text();
+            }
             Key::Backspace => {
                 if let Some((_, t)) = &mut self.pen.typing {
                     t.pop();
@@ -1289,6 +1823,13 @@ impl Session {
     /// translation still being made is not waited for.
     pub fn key(&mut self, key: Key, mods: Mods) -> Step {
         let copy = mods.ctrl && matches!(key, Key::Char('c' | 'C'));
+        self.end_slide();
+        if self.haul.is_some() {
+            self.put_down(key != Key::Escape);
+            if key == Key::Escape {
+                return Step::Stay;
+            }
+        }
         let take = copy || key == Key::Enter || mods.ctrl && matches!(key, Key::Char('s' | 'S'));
         if take && self.pen.typing.is_none() {
             if self.armed || self.pen.live.is_some() || !self.stroke.is_empty() {
@@ -1344,6 +1885,41 @@ impl Session {
                 if confirmed && mods.shift && !mods.ctrl && !self.said.is_empty() =>
             {
                 self.live_control(Control::CopyText);
+                Step::Stay
+            }
+            Key::Escape if self.pen.fonts.take().is_some() => {
+                self.repaint_all = true;
+                Step::Stay
+            }
+            Key::Escape if self.mark.is_some() => {
+                self.unmark();
+                Step::Stay
+            }
+            Key::Delete | Key::Backspace => {
+                if let Some(i) = self.mark {
+                    self.unmark();
+                    self.pen.history.change(|d| {
+                        d.elements.remove(i);
+                    });
+                    self.bake();
+                }
+                Step::Stay
+            }
+            Key::Left | Key::Right | Key::Up | Key::Down if self.mark.is_some() => {
+                let step = step as f32;
+                let (dx, dy) = match key {
+                    Key::Left => (-step, 0.0),
+                    Key::Right => (step, 0.0),
+                    Key::Up => (0.0, -step),
+                    _ => (0.0, step),
+                };
+                let i = self.mark.unwrap_or_default();
+                if let Some(mut el) = self.pen.history.doc.elements.get(i).cloned() {
+                    annotate::translate(&mut el.kind, dx, dy);
+                    self.tweak_again();
+                    self.replace(i, el);
+                    self.repaint_all = true;
+                }
                 Step::Stay
             }
             Key::Escape if self.pen.tool.take().is_some() => Step::Stay,
@@ -1445,6 +2021,8 @@ impl Session {
             (_, Some(Hit::Corner(_))) => Pointer::ResizeNeSw,
             (_, Some(Hit::Side(Side::Left | Side::Right))) => Pointer::ResizeEw,
             (_, Some(Hit::Side(_))) => Pointer::ResizeNs,
+            _ if self.haul.is_some() => Pointer::Move,
+            _ if self.mark_at(p, Mods::default()).is_some() => Pointer::Move,
             (Some(Tool::Text), _) => Pointer::Text,
             (None, _) if inside && !self.pen.lasso_mode => Pointer::Move,
             _ => Pointer::Cross,
@@ -1495,6 +2073,8 @@ impl Session {
 
     /// The picture an outcome works on.
     pub fn result(&mut self, out: Outcome) -> Option<Shot> {
+        self.put_down(true);
+        self.end_slide();
         if let Some(el) = self.pen.live.take() {
             self.commit(el);
         }
@@ -1630,6 +2210,7 @@ mod tests {
         let look = s.take_lookup().expect("translation asks again");
         assert!(look.translate && !s.qr);
         let patch = Element {
+            clear: 0,
             kind: Kind::Patch(
                 Pt { x: 2.0, y: 3.0 },
                 Pt { x: 40.0, y: 20.0 },
@@ -1704,6 +2285,7 @@ mod tests {
         let block = |y: f32, text: &str| Found::Block {
             at: [0; 4],
             patch: Element {
+                clear: 0,
                 kind: Kind::Patch(
                     Pt { x: 0.0, y },
                     Pt {
@@ -1743,6 +2325,7 @@ mod tests {
         assert_eq!(s.annot, translated);
         // What is hidden stays out of the text.
         s.commit(Element {
+            clear: 0,
             kind: Kind::Redact(Pt { x: 20.0, y: 30.0 }, Pt { x: 60.0, y: 45.0 }),
             color: [0; 3],
             size: 2.0,
@@ -1791,6 +2374,93 @@ mod tests {
         assert!(look.force && look.act == Act::Read);
         s.key(Key::Char('t'), NONE);
         assert!(s.live.is_none() && s.patches.is_empty());
+    }
+
+    /// `SNAP_PREVIEW=<dir> cargo test -p snapling-scene render_marks -- --ignored`
+    #[test]
+    #[ignore]
+    fn render_marks() {
+        let dir = std::path::PathBuf::from(std::env::var("SNAP_PREVIEW").expect("SNAP_PREVIEW"));
+        let (w, h) = (1000u32, 720u32);
+        for name in ["text", "fonts", "arrow", "step"] {
+            let shot = Shot {
+                x: 0,
+                y: 0,
+                width: w,
+                height: h,
+                bgra: [228, 232, 236, 255].repeat((w * h) as usize),
+            };
+            let mut s = Session::new(
+                shot,
+                Options {
+                    scale: 1.0,
+                    ..Options::default()
+                },
+            );
+            let place = |k: usize| pt(380 + (k % 3) as i32 * 200, 80 + (k / 3) as i32 * 150);
+            match name {
+                "text" | "fonts" => {
+                    s.key(Key::Char('7'), NONE);
+                    for k in 0..TextStyle::EVERY.len() {
+                        s.control(Control::TextStyle(k));
+                        s.control(Control::Color([0, 4, 0, 4, 3, 1, 2, 5][k]));
+                        if k == 5 {
+                            s.control(Control::Bold);
+                            s.control(Control::Italic);
+                        }
+                        s.press(place(k), NONE);
+                        s.release();
+                        s.paste("Текст сюда\nещё");
+                        s.key(Key::Enter, NONE);
+                    }
+                    s.press(pt(390, 90), NONE);
+                    s.release();
+                    // The click opened it for typing; let go and pick it without the tool.
+                    s.key(Key::Escape, NONE);
+                    if name == "fonts" {
+                        s.control(Control::Fonts);
+                    } else {
+                        s.control(Control::Tool(Tool::Text));
+                        s.press(pt(390, 90), NONE);
+                        s.release();
+                        s.control(Control::Own);
+                    }
+                }
+                "arrow" => {
+                    s.key(Key::Char('1'), NONE);
+                    for k in 0..12 {
+                        s.control(Control::Head(k % 7));
+                        s.control(Control::Tail(k % 4));
+                        s.control(Control::Dash([0, 0, 0, 0, 1, 2, 0, 0, 1, 2, 0, 0][k]));
+                        s.control(Control::Route([0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 1][k]));
+                        s.control(Control::Color(k % 7));
+                        let p = place(k);
+                        drag(&mut s, pt(p.x - 40, p.y + 60), pt(p.x + 110, p.y));
+                    }
+                    s.control(Control::Tool(Tool::Arrow));
+                    s.press(pt(615, 260), NONE);
+                    s.release();
+                }
+                _ => {
+                    s.key(Key::Char('8'), NONE);
+                    for k in 0..12 {
+                        s.control(Control::StepStyle(k));
+                        s.control(Control::Count(k % 3));
+                        s.control(Control::Color(k % 8));
+                        let p = place(k);
+                        s.press(p, NONE);
+                        if k % 2 == 1 {
+                            s.moved(pt(p.x + 100, p.y + 45), NONE);
+                        }
+                        s.release();
+                    }
+                }
+            }
+            let mut back = vec![0; (w * h * 4) as usize];
+            s.render(&mut back);
+            let png = snapling_core::storage::encode_png(&back, w, h).unwrap();
+            std::fs::write(dir.join(format!("marks_{name}.png")), png).unwrap();
+        }
     }
 
     /// `SNAP_PREVIEW=<dir> cargo test -p snapling-scene render_live -- --ignored`
@@ -1915,6 +2585,7 @@ mod tests {
     #[test]
     fn patch_letters_keep_their_color_in_bgra() {
         let patch = Element {
+            clear: 0,
             kind: Kind::Patch(
                 Pt { x: 0.0, y: 0.0 },
                 Pt { x: 40.0, y: 20.0 },
@@ -2112,6 +2783,72 @@ mod tests {
     }
 
     #[test]
+    fn a_drawing_is_moved_stretched_and_deleted() {
+        let mut s = session(Options::default());
+        s.key(Key::Char('3'), NONE);
+        drag(&mut s, pt(40, 40), pt(90, 90));
+        s.key(Key::Char('v'), NONE);
+        drag(&mut s, pt(5, 5), pt(300, 200));
+        let sel = s.sel.rect();
+        let kind = |s: &Session| s.pen.history.doc.elements[0].kind.clone();
+        let at = |x: f32, y: f32| Pt { x, y };
+        drag(&mut s, pt(60, 40), pt(80, 70));
+        assert_eq!(kind(&s), Kind::Rect(at(60.0, 70.0), at(110.0, 120.0)));
+        assert_eq!(s.sel.rect(), sel);
+        // Its middle is empty: the selection moves. The frame is gone, and so are the grips.
+        drag(&mut s, pt(85, 95), pt(86, 95));
+        assert!(s.mark.is_none() && s.sel.rect() != sel);
+        s.press(pt(80, 70), NONE);
+        s.release();
+        drag(&mut s, pt(110, 120), pt(140, 150));
+        assert_eq!(kind(&s), Kind::Rect(at(60.0, 70.0), at(140.0, 150.0)));
+        // Escape mid-drag puts it back.
+        s.press(pt(100, 70), NONE);
+        s.moved(pt(100, 20), NONE);
+        assert_eq!(s.key(Key::Escape, NONE), Step::Stay);
+        s.release();
+        assert_eq!(kind(&s), Kind::Rect(at(60.0, 70.0), at(140.0, 150.0)));
+        s.key(Key::Left, NONE);
+        assert_eq!(kind(&s), Kind::Rect(at(59.0, 70.0), at(139.0, 150.0)));
+        s.key(Key::Delete, NONE);
+        assert!(s.pen.history.doc.elements.is_empty() && s.annot == s.shot.bgra);
+        let ctrl = Mods {
+            ctrl: true,
+            shift: false,
+        };
+        s.key(Key::Char('z'), ctrl);
+        assert_eq!(s.pen.history.doc.elements.len(), 1);
+    }
+
+    #[test]
+    fn a_text_is_dragged_and_opened_again() {
+        let mut s = session(Options::default());
+        s.key(Key::Char('7'), NONE);
+        s.press(pt(50, 50), NONE);
+        s.release();
+        s.paste("Hello");
+        // Still open: the press takes the text itself.
+        drag(&mut s, pt(60, 60), pt(100, 90));
+        let text = |s: &Session| match &s.pen.history.doc.elements[0].kind {
+            Kind::Text(at, t, ..) => (at.x, at.y, t.clone()),
+            _ => unreachable!(),
+        };
+        assert_eq!(text(&s), (90.0, 80.0, "Hello".into()));
+        s.press(pt(100, 90), NONE);
+        s.release();
+        assert!(s.typing());
+        s.paste("!");
+        s.key(Key::Escape, NONE);
+        assert_eq!(text(&s).2, "Hello");
+        s.press(pt(100, 90), NONE);
+        s.release();
+        s.paste("!");
+        s.key(Key::Enter, NONE);
+        assert_eq!(text(&s).2, "Hello!");
+        assert_eq!(s.pen.history.doc.elements.len(), 1);
+    }
+
+    #[test]
     fn drawn_shapes_land_in_the_result_and_undo_removes_them() {
         let mut s = session(Options::default());
         s.key(Key::Char('3'), NONE);
@@ -2144,7 +2881,7 @@ mod tests {
         let at = (30 * shot.width as usize + 30) * 4;
         assert_eq!(
             &shot.bgra[at..at + 4],
-            &[s.pen.color[2], s.pen.color[1], s.pen.color[0], 255]
+            &[COLORS[0][2], COLORS[0][1], COLORS[0][0], 255]
         );
     }
 
@@ -2152,17 +2889,221 @@ mod tests {
     fn panels_change_the_style_of_new_shapes() {
         let mut s = session(Options::default());
         s.control(Control::Head(2));
-        s.control(Control::ToStart(true));
-        s.control(Control::Free(true));
+        s.control(Control::Tail(1));
+        s.control(Control::Route(3));
         s.control(Control::StepStyle(4));
         let style = s.prefs().style;
-        assert_eq!(style.arrow.head, Head::Double);
-        assert!(style.arrow.to_start && style.free);
+        assert_eq!(
+            (style.arrow.head, style.arrow.tail),
+            (Head::Hollow, Head::Sharp)
+        );
+        assert!(style.free);
         assert_eq!(style.step, StepStyle::Pin);
         assert!(matches!(
             style.new_arrow(Pt::default()),
             Kind::Curve(_, a) if a == style.arrow
         ));
+    }
+
+    fn drawn(kind: Kind) -> Element {
+        Element {
+            clear: 0,
+            kind,
+            color: COLORS[0],
+            size: 4.0,
+        }
+    }
+
+    #[test]
+    fn a_series_of_nudges_is_one_undo() {
+        let mut s = session(Options::default());
+        let (a, b) = (Pt { x: 600.0, y: 300.0 }, Pt { x: 700.0, y: 300.0 });
+        s.commit(drawn(Kind::Line(a, b)));
+        s.press(Point { x: 650, y: 300 }, NONE);
+        s.release();
+        for _ in 0..10 {
+            s.key(Key::Right, NONE);
+        }
+        assert!(matches!(s.pen.history.doc.elements[0].kind, Kind::Line(p, _) if p.x == 610.0));
+        s.control(Control::Undo);
+        assert!(matches!(s.pen.history.doc.elements[0].kind, Kind::Line(p, _) if p.x == 600.0));
+    }
+
+    #[test]
+    fn open_color_sliders_follow_the_tool() {
+        let mut s = session(Options::default());
+        s.control(Control::Tool(Tool::Arrow));
+        s.control(Control::Color(4));
+        s.control(Control::Own);
+        s.control(Control::Tool(Tool::Text));
+        assert_eq!(s.own(), Some(crate::hue_shade(COLORS[0])));
+    }
+
+    #[test]
+    fn the_strength_of_a_picked_blur_changes_it() {
+        let mut s = session(Options::default());
+        let soft = BlurStyle {
+            gauss: true,
+            strength: 0,
+        };
+        let way = vec![Pt { x: 600.0, y: 300.0 }, Pt { x: 700.0, y: 300.0 }];
+        s.commit(drawn(Kind::Blur(way, soft)));
+        s.press(Point { x: 650, y: 300 }, NONE);
+        s.release();
+        assert_eq!(s.pen.blur, soft);
+        s.control(Control::Strength(2));
+        let e = &s.pen.history.doc.elements[0];
+        assert!(matches!(e.kind, Kind::Blur(_, b) if b.gauss && b.strength == 2));
+    }
+
+    /// Center of a control as last laid out.
+    fn spot(s: &mut Session, c: Control) -> Point {
+        let mut back = vec![0; s.shot.bgra.len()];
+        s.render(&mut back);
+        let b = s.layout.buttons.iter().find(|b| b.1 == c).unwrap().0;
+        Point {
+            x: b.left + b.width / 2,
+            y: b.top + b.height / 2,
+        }
+    }
+
+    #[test]
+    fn the_panel_changes_the_picked_drawing_and_one_undo_takes_it_back() {
+        let mut s = session(Options::default());
+        s.commit(Element {
+            clear: 0,
+            kind: Kind::Arrow(
+                Pt { x: 600.0, y: 300.0 },
+                Pt { x: 700.0, y: 300.0 },
+                ArrowStyle::NEW,
+            ),
+            color: COLORS[4],
+            size: 4.0,
+        });
+        s.press(Point { x: 650, y: 300 }, NONE);
+        s.release();
+        assert_eq!(
+            s.panel(),
+            Some(Tool::Arrow),
+            "no tool, but its options are there"
+        );
+        assert_eq!(s.scene().tools.unwrap().look().color, COLORS[4]);
+        let at = |s: &Session| s.pen.history.doc.elements[0].clone();
+        let p = spot(&mut s, Control::Head(4));
+        s.press(p, NONE);
+        s.release();
+        assert!(matches!(at(&s).kind, Kind::Arrow(_, _, a) if a.head == Head::Dot));
+        // A whole drag of the slider is one step of undo.
+        let p = spot(&mut s, Control::Slide(Slide::Size));
+        s.press(p, NONE);
+        for dx in 1..20 {
+            s.moved(Point { x: p.x + dx, ..p }, NONE);
+        }
+        s.release();
+        assert!(at(&s).size > 8.0, "{}", at(&s).size);
+        s.control(Control::Undo);
+        assert_eq!(at(&s).size, 4.0);
+        s.control(Control::Undo);
+        assert!(matches!(at(&s).kind, Kind::Arrow(_, _, a) if a.head == Head::Sharp));
+    }
+
+    #[test]
+    fn every_tool_keeps_its_own_look() {
+        let mut s = session(Options::default());
+        s.control(Control::Tool(Tool::Text));
+        s.control(Control::Color(3));
+        s.control(Control::Tool(Tool::Arrow));
+        s.control(Control::Color(5));
+        let looks = s.prefs().style.looks;
+        assert_eq!(looks[Tool::Text as usize].color, COLORS[3]);
+        assert_eq!(looks[Tool::Arrow as usize].color, COLORS[5]);
+        assert_eq!(looks[Tool::Line as usize].color, COLORS[0]);
+        for (i, tool) in TOOLS.into_iter().enumerate() {
+            assert_eq!(tool as usize, i, "looks go in the order of the rail");
+        }
+    }
+
+    #[test]
+    fn numbers_point_start_over_and_change() {
+        let mut s = session(Options::default());
+        s.control(Control::Tool(Tool::Step));
+        let put = |s: &mut Session, y, to: Option<Point>| {
+            s.press(Point { x: 600, y }, NONE);
+            if let Some(to) = to {
+                s.moved(to, NONE);
+            }
+            s.release();
+        };
+        put(&mut s, 100, None);
+        put(&mut s, 200, Some(Point { x: 700, y: 220 }));
+        s.control(Control::Number(false));
+        s.control(Control::Number(false));
+        put(&mut s, 300, None);
+        put(&mut s, 400, None);
+        let steps: Vec<_> = s.pen.history.doc.elements.iter().collect();
+        let read = |e: &&Element| match e.kind {
+            Kind::Step(_, n, _, _, to) => (n, to.is_some()),
+            _ => unreachable!(),
+        };
+        let steps: Vec<_> = steps.iter().map(read).collect();
+        assert_eq!(steps, [(1, false), (2, true), (1, false), (2, false)]);
+        s.press(Point { x: 600, y: 100 }, NONE);
+        s.release();
+        s.control(Control::Number(true));
+        assert!(matches!(
+            s.pen.history.doc.elements[0].kind,
+            Kind::Step(_, 2, ..)
+        ));
+    }
+
+    #[test]
+    fn own_color_comes_back_from_its_sliders() {
+        for c in [[255, 59, 48], [10, 132, 255], [52, 199, 89]] {
+            let (hue, shade) = crate::hue_shade(c);
+            let again = crate::own_color(hue, shade);
+            let off = |i: usize| i32::from(c[i]).abs_diff(i32::from(again[i]));
+            assert!((0..3).all(|i| off(i) < 50), "{c:?} {again:?}");
+        }
+    }
+
+    #[test]
+    fn the_corner_of_a_text_grows_its_letters() {
+        let mut s = session(Options::default());
+        s.commit(Element {
+            clear: 0,
+            kind: Kind::Text(
+                Pt { x: 600.0, y: 300.0 },
+                "слово".into(),
+                "",
+                None,
+                TextLook::default(),
+            ),
+            color: COLORS[0],
+            size: 4.0,
+        });
+        s.press(Point { x: 610, y: 315 }, NONE);
+        s.release();
+        let g = crate::draw::grips(s.marked().unwrap())[0];
+        let p = pen_down_point(g);
+        s.press(p, NONE);
+        s.moved(
+            Point {
+                x: p.x + 60,
+                y: p.y + 30,
+            },
+            NONE,
+        );
+        s.release();
+        let e = &s.pen.history.doc.elements[0];
+        assert!(e.size > 6.0, "{}", e.size);
+        assert!(matches!(e.kind, Kind::Text(at, ..) if at.x == 600.0));
+    }
+
+    fn pen_down_point(p: Pt) -> Point {
+        Point {
+            x: p.x as i32,
+            y: p.y as i32,
+        }
     }
 
     #[test]
@@ -2288,6 +3229,7 @@ mod tests {
             ..Options::default()
         });
         s.commit(Element {
+            clear: 0,
             kind: Kind::Rect(Pt { x: 250.0, y: 50.0 }, Pt { x: 300.0, y: 90.0 }),
             color: [0; 3],
             size: 2.0,
@@ -2303,12 +3245,20 @@ mod tests {
         drag(&mut s, pt(20, 30), pt(220, 180));
         assert!(s.layers().is_none());
         s.commit(Element {
+            clear: 0,
             kind: Kind::Rect(Pt { x: 50.0, y: 60.0 }, Pt { x: 90.0, y: 100.0 }),
             color: [255, 0, 0],
             size: 4.0,
         });
         s.commit(Element {
-            kind: Kind::Text(Pt { x: 300.0, y: 250.0 }, "secret".into(), "", None),
+            clear: 0,
+            kind: Kind::Text(
+                Pt { x: 300.0, y: 250.0 },
+                "secret".into(),
+                "",
+                None,
+                TextLook::default(),
+            ),
             color: [255, 0, 0],
             size: 4.0,
         });

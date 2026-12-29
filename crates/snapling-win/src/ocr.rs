@@ -128,7 +128,14 @@ mod tests {
         let base = annotate::pixmap_from_bgra(&white, w, h).unwrap();
         let doc = Doc {
             elements: vec![Element {
-                kind: Kind::Text(Pt { x: 20.0, y: 30.0 }, text.into(), "", None),
+                clear: 0,
+                kind: Kind::Text(
+                    Pt { x: 20.0, y: 30.0 },
+                    text.into(),
+                    "",
+                    None,
+                    Default::default(),
+                ),
                 color: [17, 17, 17],
                 size: 6.0,
             }],

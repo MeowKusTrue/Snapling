@@ -10,13 +10,19 @@ pub fn draw(pm: &mut PixmapMut<'_>, sc: &Scene<'_>, lay: &Layout) {
             draw_element(pm, el);
         }
         if let Some((at, typed)) = t.caret {
+            let look = t.style.looks[Tool::Text as usize];
+            let words = format!("{typed}|");
             let el = annotate::Element {
-                kind: annotate::Kind::Text(at, format!("{typed}|"), t.style.font, None),
-                color: t.color,
-                size: t.size,
+                clear: look.clear,
+                kind: annotate::Kind::Text(at, words, t.style.font, None, t.style.text),
+                color: look.color,
+                size: look.size,
             };
             draw_element(pm, &el);
         }
+    }
+    if let Some(el) = sc.tools.as_ref().and_then(|t| t.mark) {
+        mark_frame(pm, el, s);
     }
     if let Some(hv) = &sc.hover
         && sc.selection.is_none()
@@ -196,14 +202,25 @@ pub fn draw(pm: &mut PixmapMut<'_>, sc: &Scene<'_>, lay: &Layout) {
             Control::Action(Button::Blur) => t.tool == Some(Tool::Blur),
             Control::Action(Button::Place) => t.translate,
             Control::Action(Button::Qr) => t.qr,
-            Control::Color(i) => t.color == COLORS[i],
-            Control::Size(i) => t.size == SIZES[i],
+            Control::Color(i) => t.look().color == COLORS[i],
+            Control::Own => !COLORS.contains(&t.look().color),
+            Control::Size(i) => t.look().size == SIZES[i],
             Control::Gauss(g) => t.blur.gauss == g,
             Control::Strength(i) => t.blur.strength == i,
-            Control::Head(i) => t.style.arrow.head == Head::ALL[i],
-            Control::Free(f) => t.style.free == f,
-            Control::ToStart(b) => t.style.arrow.to_start == b,
-            Control::StepStyle(i) => t.style.step == StepStyle::ALL[i],
+            Control::Head(i) => t.style.arrow.head == Head::ENDS[i],
+            Control::Tail(i) => t.style.arrow.tail == Head::STARTS[i],
+            Control::Dash(i) => t.style.arrow.dash == Dash::EVERY[i],
+            Control::Route(i) => match Route::EVERY.get(i) {
+                Some(r) => !t.style.free && t.style.arrow.route == *r,
+                None => t.style.free,
+            },
+            Control::StepStyle(i) => t.style.step == StepStyle::EVERY[i],
+            Control::Count(i) => t.style.count == Count::EVERY[i],
+            Control::TextStyle(i) => t.style.text.style == TextStyle::EVERY[i],
+            Control::Bold => t.style.text.bold,
+            Control::Italic => t.style.text.italic,
+            Control::Align(i) => t.style.text.align == Align::EVERY[i],
+            Control::FontAt(i) => font_at(i) == Some(t.style.font),
             _ => false,
         });
         let disabled = tools.is_some_and(|t| {
@@ -255,13 +272,20 @@ pub fn draw(pm: &mut PixmapMut<'_>, sc: &Scene<'_>, lay: &Layout) {
                 | Control::Action(Button::Place)
                 | Control::Action(Button::Qr)
                 | Control::Head(_)
-                | Control::Free(_)
-                | Control::ToStart(_)
+                | Control::Tail(_)
+                | Control::Dash(_)
+                | Control::Route(_)
                 | Control::StepStyle(_)
+                | Control::Count(_)
+                | Control::TextStyle(_)
+                | Control::Bold
+                | Control::Italic
+                | Control::Align(_)
+                | Control::FontAt(_)
         );
         let fill = if selected && filled {
             Some(BLUE)
-        } else if hovered && !disabled {
+        } else if hovered && !disabled && !matches!(c, Control::Slide(_) | Control::Own) {
             Some([255, 255, 255, 20])
         } else {
             None
@@ -315,12 +339,12 @@ pub fn draw(pm: &mut PixmapMut<'_>, sc: &Scene<'_>, lay: &Layout) {
             }
             Control::Color(i) => {
                 let [r0, g0, b0] = COLORS[i];
-                if let Some(p) = PathBuilder::from_circle(cx, cy, 12.0 * s) {
+                if let Some(p) = PathBuilder::from_circle(cx, cy, 9.0 * s) {
                     pm.fill_path(&p, &paint([r0, g0, b0, 255]), FillRule::Winding, id, None);
                     pm.stroke_path(&p, &paint([255, 255, 255, 40]), &stroke(1.0), id, None);
                 }
                 if (selected || hovered)
-                    && let Some(p) = PathBuilder::from_circle(cx, cy, 15.0 * s)
+                    && let Some(p) = PathBuilder::from_circle(cx, cy, 11.5 * s)
                 {
                     let a = if selected { 255 } else { 110 };
                     pm.stroke_path(&p, &paint([255, 255, 255, a]), &stroke(1.5 * s), id, None);
@@ -345,59 +369,148 @@ pub fn draw(pm: &mut PixmapMut<'_>, sc: &Scene<'_>, lay: &Layout) {
                 let d: &[&str] = if g { &DROP } else { &CUBES };
                 icon(pm, d, cx, cy, 19.0 * s, col);
             }
-            Control::Head(_) | Control::Free(_) | Control::ToStart(_) => {
-                let col = if selected { [255; 4] } else { ICON };
-                let d: &[&str] = match c {
-                    Control::Head(0) => &HEAD_SHARP,
-                    Control::Head(1) => &HEAD_SOFT,
-                    Control::Head(_) => &HEAD_DOUBLE,
-                    Control::Free(false) => &SHAPE_LINE,
-                    Control::Free(true) => &SHAPE_HAND,
-                    Control::ToStart(false) => &TO_END,
-                    _ => &TO_START,
+            Control::Own => {
+                let mine = tools.map(|t| t.look().color).filter(|_| selected);
+                for k in 0..24 {
+                    let edge = |k: i32| {
+                        let (sin, cos) = (k as f32 / 24.0 * std::f32::consts::TAU).sin_cos();
+                        Pt {
+                            x: cx + 9.0 * s * cos,
+                            y: cy + 9.0 * s * sin,
+                        }
+                    };
+                    let [r0, g0, b0] = mine.unwrap_or(own_color(k as f32 / 24.0, 0.55));
+                    if let Some(p) = annotate::polygon(&[Pt { x: cx, y: cy }, edge(k), edge(k + 1)])
+                    {
+                        let mut paint = paint([r0, g0, b0, 255]);
+                        // Soft edges would show the seams between the wedges.
+                        paint.anti_alias = false;
+                        pm.fill_path(&p, &paint, FillRule::Winding, id, None);
+                    }
+                }
+                if let Some(p) = PathBuilder::from_circle(cx, cy, 11.5 * s) {
+                    let a = match (selected, hovered) {
+                        (true, _) => 255,
+                        (_, true) => 110,
+                        _ => 0,
+                    };
+                    pm.stroke_path(&p, &paint([255, 255, 255, a]), &stroke(1.5 * s), id, None);
+                }
+            }
+            Control::Slide(which) => {
+                if let Some(t) = tools {
+                    slider(pm, b_rect, which, t, s);
+                }
+            }
+            Control::Head(_) | Control::Tail(_) | Control::Dash(_) | Control::Route(_) => {
+                let mut style = ArrowStyle {
+                    head: Head::None,
+                    ..ArrowStyle::NEW
                 };
-                icon(pm, d, cx, cy, 18.0 * s, col);
+                let mut lift = 9.0 * s;
+                match c {
+                    Control::Head(i) => style.head = Head::ENDS[i],
+                    Control::Tail(i) => style.tail = Head::STARTS[i],
+                    Control::Dash(i) => {
+                        style.dash = Dash::EVERY[i];
+                        lift = 0.0;
+                    }
+                    Control::Route(i) => match Route::EVERY.get(i) {
+                        Some(r) => style.route = *r,
+                        None => {
+                            icon(pm, &SHAPE_HAND, cx, cy, 24.0 * s, [255; 4]);
+                            continue;
+                        }
+                    },
+                    _ => {}
+                }
+                let at = |k: f32| Pt {
+                    x: cx + 16.0 * s * k,
+                    y: cy - lift * k,
+                };
+                let el = annotate::Element {
+                    clear: 0,
+                    kind: annotate::Kind::Arrow(at(-1.0), at(1.0), style),
+                    color: [255; 3],
+                    size: 3.0 * s,
+                };
+                draw_element(pm, &el);
             }
             Control::StepStyle(i) => {
-                let style = StepStyle::ALL[i];
-                // Radius 8 at scale 1; the pin's point hangs below, so it sits higher.
-                let lift = if style == StepStyle::Pin {
-                    3.0 * s
-                } else {
-                    0.0
+                let style = StepStyle::EVERY[i];
+                // Radius 8 at scale 1; what hangs below makes it sit higher.
+                let lift = match style {
+                    StepStyle::Pin | StepStyle::Bubble => 3.0 * s,
+                    _ => 0.0,
                 };
-                let color = tools.map_or(COLORS[0], |t| t.color);
-                draw_element(
-                    pm,
-                    &annotate::Element {
-                        kind: annotate::Kind::Step(
-                            Pt {
-                                x: cx,
-                                y: cy - lift,
-                            },
-                            1,
-                            style,
-                        ),
-                        color,
-                        size: (8.0 * s - 10.0) / 2.5,
-                    },
-                );
+                let at = Pt {
+                    x: cx,
+                    y: cy - lift,
+                };
+                let (color, count) = tools.map_or((COLORS[0], Count::Digits), |t| {
+                    (t.look().color, t.style.count)
+                });
+                let el = annotate::Element {
+                    clear: 0,
+                    kind: annotate::Kind::Step(at, 1, style, count, None),
+                    color,
+                    size: (8.0 * s - 10.0) / 2.5,
+                };
+                draw_element(pm, &el);
             }
-            Control::Font(forward) => {
-                let d: &[&str] = if forward { &NEXT } else { &PREV };
+            Control::Count(i) => {
+                let label = ["1 2 3", "A B C", "I II III"][i];
+                let col = if selected { [255; 4] } else { ICON };
+                let w = text_w(&f.semibold, label, 13.0 * s);
+                text(pm, &f.semibold, label, cx - w / 2.0, cy, 13.0 * s, col);
+            }
+            Control::Number(more) => {
+                let d: &[&str] = if more { &PLUS } else { &MINUS };
                 icon(pm, d, cx, cy, 17.0 * s, ICON);
-                if forward && let (Some(panel), Some(t)) = (lay.options, tools) {
-                    let name = if t.style.font.is_empty() {
-                        crate::t("Встроенный")
-                    } else {
-                        t.style.font
-                    };
-                    let max = panel.width as f32 - 72.0 * s;
-                    let fs = 12.0 * s;
-                    let shown = clip_text(&f.semibold, name, max, fs);
-                    let w = text_w(&f.semibold, &shown, fs);
+                if more && let (Some(panel), Some(t)) = (lay.options, tools) {
+                    let label = t.style.count.show(t.number);
+                    let w = text_w(&f.semibold, &label, 15.0 * s);
                     let mid = panel.left as f32 + panel.width as f32 / 2.0;
-                    text(pm, &f.semibold, &shown, mid - w / 2.0, cy, fs, TEXT);
+                    text(pm, &f.semibold, &label, mid - w / 2.0, cy, 15.0 * s, TEXT);
+                }
+            }
+            Control::TextStyle(i) => {
+                let look = TextLook {
+                    style: TextStyle::EVERY[i],
+                    ..TextLook::default()
+                };
+                let color = tools.map_or(COLORS[0], |t| t.look().color);
+                sample(pm, "Aa", look, color, (cx, cy), 15.0 * s);
+            }
+            Control::Bold | Control::Italic => {
+                let look = TextLook {
+                    style: TextStyle::Plain,
+                    bold: c == Control::Bold,
+                    italic: c == Control::Italic,
+                    align: Align::Left,
+                };
+                let label = if look.bold { "B" } else { "I" };
+                sample(pm, label, look, [255; 3], (cx, cy), 17.0 * s);
+            }
+            Control::Align(i) => icon(pm, &ALIGNS[i], cx, cy, 18.0 * s, ICON),
+            Control::Fonts | Control::FontAt(_) => {
+                let open = tools.is_some_and(|t| t.fonts.is_some());
+                let family = match c {
+                    Control::FontAt(i) => font_at(i),
+                    _ => tools.map(|t| t.style.font),
+                };
+                let fs = 13.0 * s;
+                let room = if c == Control::Fonts { 40.0 } else { 18.0 };
+                let name = clip_text(
+                    &f.semibold,
+                    font_name(family.unwrap_or_default()),
+                    bw - room * s,
+                    fs,
+                );
+                text(pm, &f.semibold, &name, bx + 9.0 * s, cy, fs, TEXT);
+                if c == Control::Fonts {
+                    let d: &[&str] = if open { &UP } else { &DOWN };
+                    icon(pm, d, bx + bw - 16.0 * s, cy, 16.0 * s, ICON_MUTED);
                 }
             }
             _ => {}
@@ -580,7 +693,137 @@ pub(crate) fn in_bgra(e: &annotate::Element) -> annotate::Element {
     out
 }
 
+/// A few letters as the text tool would paint them, around `c`.
+fn sample(
+    pm: &mut PixmapMut<'_>,
+    words: &str,
+    look: TextLook,
+    color: [u8; 3],
+    c: (f32, f32),
+    px: f32,
+) {
+    let (w, h) = annotate::text_size_family("", words, px);
+    let at = Pt {
+        x: c.0 - w / 2.0,
+        y: c.1 - h / 2.0,
+    };
+    let el = annotate::Element {
+        clear: 0,
+        kind: annotate::Kind::Text(at, words.into(), "", None, look),
+        color,
+        // Undoes `annotate::text_px`.
+        size: (px - 14.0) / 4.0,
+    };
+    draw_element(pm, &el);
+}
+
+/// Ends of a slider's line inside its control.
+pub(crate) fn slide_span(b: Rect, s: f32) -> (f32, f32) {
+    let edge = 8.0 * s;
+    (b.left as f32 + edge, b.right() as f32 - edge)
+}
+
+fn slider(pm: &mut PixmapMut<'_>, b: Rect, which: Slide, t: &Draw<'_>, s: f32) {
+    let id = Transform::identity();
+    let f = fonts();
+    let (x0, x1) = slide_span(b, s);
+    let y = b.bottom() as f32 - 10.0 * s;
+    let level = t.level(which).clamp(0.0, 1.0);
+    let (hue, _) = t.own.unwrap_or_default();
+    let mixed = |k: f32| match which {
+        Slide::Hue => own_color(k, 0.5),
+        _ => own_color(hue, k),
+    };
+    let colored = matches!(which, Slide::Hue | Slide::Shade);
+    let knob = x0 + (x1 - x0) * level;
+    if colored {
+        const PARTS: i32 = 48;
+        let w = (x1 - x0) / PARTS as f32;
+        for i in 0..PARTS {
+            let [r0, g0, b0] = mixed((i as f32 + 0.5) / PARTS as f32);
+            let part = rrect(x0 + i as f32 * w, y - 4.0 * s, w + 1.0, 8.0 * s, 0.0);
+            if let Some(p) = part {
+                pm.fill_path(&p, &paint([r0, g0, b0, 255]), FillRule::Winding, id, None);
+            }
+        }
+    } else {
+        for (to, color) in [(x1, [255, 255, 255, 50]), (knob, BLUE)] {
+            if let Some(p) = rrect(x0, y - 2.0 * s, (to - x0).max(1.0), 4.0 * s, 2.0 * s) {
+                pm.fill_path(&p, &paint(color), FillRule::Winding, id, None);
+            }
+        }
+        let look = t.look();
+        let value = match which {
+            Slide::Size => format!("{}", look.size),
+            _ => format!("{}%", 100 - look.clear),
+        };
+        let (fs, line) = (12.0 * s, b.top as f32 + 8.0 * s);
+        let name = Control::Slide(which).label();
+        text(pm, &f.semibold, &name, b.left as f32, line, fs, ICON_MUTED);
+        let w = text_w(&f.semibold, &value, fs);
+        text(
+            pm,
+            &f.semibold,
+            &value,
+            b.right() as f32 - w,
+            line,
+            fs,
+            TEXT,
+        );
+    }
+    if let Some(p) = PathBuilder::from_circle(knob, y, 7.0 * s) {
+        pm.fill_path(&p, &paint([255; 4]), FillRule::Winding, id, None);
+        pm.stroke_path(&p, &paint([0, 0, 0, 90]), &stroke(s), id, None);
+    }
+}
+
 /// An annotation in the BGRA buffer.
 pub fn draw_element(pm: &mut PixmapMut<'_>, e: &annotate::Element) {
     annotate::draw(pm, &in_bgra(e));
+}
+
+/// Room the frame of a picked drawing takes.
+pub(crate) fn mark_box(e: &annotate::Element, s: f32) -> Rect {
+    let (a, b) = annotate::bounds(e);
+    let gap = 3.0 * s;
+    r(
+        a.x - gap,
+        a.y - gap,
+        b.x - a.x + 2.0 * gap,
+        b.y - a.y + 2.0 * gap,
+    )
+}
+
+/// What a picked drawing is stretched by; a label also by its lower right corner.
+pub(crate) fn grips(e: &annotate::Element) -> Vec<Pt> {
+    let mut all = annotate::handles(&e.kind);
+    if matches!(e.kind, annotate::Kind::Text(..)) {
+        all.push(annotate::bounds(e).1);
+    }
+    all
+}
+
+fn mark_frame(pm: &mut PixmapMut<'_>, e: &annotate::Element, s: f32) {
+    let id = Transform::identity();
+    use annotate::Kind;
+    let grips = grips(e);
+    // A line and a rectangle show themselves: their grips are enough.
+    if !matches!(e.kind, Kind::Arrow(..) | Kind::Line(..) | Kind::Rect(..))
+        && let Some(p) = rr(mark_box(e, s), 4.0 * s)
+    {
+        pm.stroke_path(&p, &paint([0, 0, 0, 90]), &stroke(3.0 * s), id, None);
+        pm.stroke_path(&p, &paint(ORANGE), &stroke(1.5 * s), id, None);
+    }
+    for g in grips {
+        if let Some(p) = PathBuilder::from_circle(g.x, g.y, 5.0 * s) {
+            pm.fill_path(
+                &p,
+                &paint([255, 255, 255, 255]),
+                FillRule::Winding,
+                id,
+                None,
+            );
+            pm.stroke_path(&p, &paint(ORANGE), &stroke(2.0 * s), id, None);
+        }
+    }
 }

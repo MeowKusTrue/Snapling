@@ -26,30 +26,33 @@
 ## Features
 
 - **Selection:** an area, a window, an element inside a window or the whole screen. Freeform outline, drag handles, arrow keys, and a magnifier at the cursor.
-- **Annotation right on the screen:** arrows, lines, shapes, pen, marker, text, numbered steps and a blur brush, before or after you select.
+- **Annotation right on the screen:** arrows, lines, shapes, pen, marker, text, numbered steps and blur, before or after you select.
 - **Color picker:** click to copy a color as HEX, RGB, HSL, HSV or CMYK.
 - **Text:** recognition without internet, with small text enlarged first. Windows OCR or PaddleOCR.
-- **Translation:** 14 languages. Offline with OPUS-MT, or through DeepL, Yandex and Google with your own key, sent only when you press the button.
+- **Translation right on the picture:** point at a text and its translation appears above it, or show everything at once. 14 languages. Offline with OPUS-MT, or online through DeepL, Yandex and Google with your own key, or MyMemory without a key. Online translation is off until you choose it.
 - **Screen recording:** GIF or MP4 with system sound and microphone, pause, quality up to 60 fps, a countdown and cancel. The frame and timer never get into the file; an MP4 stays playable after a crash.
-- **Long screenshots:** scrolls the page by itself and stitches it, sticky headers stay single.
+- **Instant replay:** keeps the last minutes in memory and saves them with a hotkey (Windows).
+- **Video editing:** cut and join pieces, or open the studio for backgrounds, zoom, captions, music and sound levels (Windows).
+- **Blur in video:** outline a face or a number and the blur follows it. Snapling warns about the pieces where it lost sight of it (Windows).
+- **Long screenshots:** scrolls the page by itself, or you turn the wheel and it stitches. Sticky headers stay single.
 - **Pin:** keep a shot on top of all windows, zoom it with the wheel.
 - **Pin opacity:** Ctrl+wheel adjusts transparency; the copied image stays opaque.
-- **QR codes:** select a code and click QR (or press Q). Decode locally, copy its contents, and open HTTP(S) links only on an explicit click. Linux/macOS also accept `snapling --qr`.
+- **QR codes:** select a code and click QR (or press Q). The gallery reads them too. Decode locally, copy its contents, and open HTTP(S) links only on an explicit click. Linux/macOS also accept `snapling --qr`.
 - **Redaction:** H selects an opaque rectangle in the overlay/editor. Exported pixels are replaced. Projects containing redaction are flattened on save so they do not embed the hidden original; existing source files are not erased.
-- **Numbering:** eight styles with visual previews, larger centered digits and a high-contrast default.
+- **Styles:** straight, curved and angled arrows with seven ends, dashes and dots; eight looks for text with any installed font; twelve for numbers, counted 1 2 3, A B C or I II III, with a pointer you pull out of the number. Every tool remembers its own color, size and opacity.
 - **OCR spelling:** Check spelling proposes local dictionary corrections, applied only when selected. Restore OCR recovers the original text; Translate again uses your edits. Windows uses installed ru-RU/en-US spelling dictionaries; Linux uses Hunspell with ru_RU/en_US dictionaries. Text/translation results open in front, with an optional Keep on top toggle.
-- **Gallery:** every shot in one window, search by the text on them, a large view, and recognition of old shots.
-- **Editor:** the same tools with undo, zoom, moving shapes, text frames and saving as PNG, WebP or JPEG. A `.snapling.json` project next to the image lets you reopen it and fix arrows and text later.
+- **Gallery:** every shot and recording in one window, search by the text on them, favourites and tags, and the same actions as in the notification.
+- **Editor:** the same tools with undo, zoom, moving and stretching shapes, blur with a brush, a rectangle or an oval, text frames and saving as PNG, WebP or JPEG. A `.snapling.json` project next to the image lets you reopen it and fix arrows and text later.
 - **Settings:** hotkeys pressed right on the keyboard with conflict search, four themes including pure black, three sound sets or your own sounds, a proxy, settings import and export.
 - **Languages:** English and Russian. A new language is one TOML file.
 
 | | |
 |---|---|
-| ![Selection](assets/screenshots/selection-en.png) | ![Settings](assets/screenshots/settings-en.png) |
+| ![Translation on the picture](assets/screenshots/translate-en.png) | ![Blur that follows in video](assets/screenshots/blur-en.png) |
 
 ## Privacy
 
-Snapling goes online only when you ask it to: downloading a model, online translation, and checking for updates. API keys stay in the system keyring, never in files or logs.
+Snapling goes online only for things you turn on or press: downloading a model or music, online translation, sharing a link. The one exception is the check for updates: it is on by default and can be turned off in the settings. API keys stay in the system keyring, never in files or logs.
 
 ## Install
 
@@ -60,13 +63,13 @@ Snapling goes online only when you ask it to: downloading a model, online transl
 | File | Who needs it |
 |---|---|
 | `Snapling-Setup.exe` | Everyone. Installs for the current user. |
-| `Snapling-portable.zip` | If you want Snapling in a folder of your choice. Settings stay next to it. |
+| `Snapling-portable.zip` | If you want Snapling in a folder of your choice. Settings stay next to it, and it updates itself. |
 
 Requires Windows 10 2004 or newer, x64. To free the PrtScn key from the Snipping Tool, press **Fix** on the welcome screen.
 
 ### Arch, CachyOS
 
-There is no prebuilt Linux release yet; support is early and currently built from source:
+Support is early. There is a ready [Linux x86_64 build](#linux-downloads-and-updates), or build from source:
 
 ```bash
 git clone https://github.com/MeowKusTrue/Snapling.git

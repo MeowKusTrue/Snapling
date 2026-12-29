@@ -42,6 +42,8 @@ pub enum Found {
     },
     /// `same`: needs no translation, the picture keeps it as it is.
     Block {
+        /// Where the original text is.
+        at: [u32; 4],
         patch: Element,
         text: String,
         same: bool,

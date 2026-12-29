@@ -484,6 +484,46 @@ fn chunks(text: &str, max: usize) -> Vec<&str> {
     out
 }
 
+/// Whether the full stop at the end of `head` belongs to a short form, not to a sentence.
+fn short_form(head: &str) -> bool {
+    const SHORT: &str = "mr mrs ms dr st vs no jr sr prof inc ltd co corp fig approx dept gen \
+                         др пр ул им см стр рис гл тыс млн млрд руб акад проф гор обл";
+    let Some(head) = head.strip_suffix('.') else {
+        return false;
+    };
+    let word = head
+        .rsplit(|c: char| c.is_whitespace() || "([«\"“".contains(c))
+        .next()
+        .unwrap_or("")
+        .to_lowercase();
+    // Initials, «т.е.», a number of a list item.
+    word.chars().count() == 1 && word != "i"
+        || word.contains('.')
+        || !word.is_empty() && word.chars().all(|c| c.is_ascii_digit())
+        || SHORT.split_whitespace().any(|w| w == word)
+}
+
+/// The models were taught on single sentences and silently drop the second one of a pair.
+fn sentences(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (i, c) in text.char_indices() {
+        let end = i + c.len_utf8();
+        let rest = &text[end..];
+        let stop = "。！？".contains(c)
+            || ".!?…".contains(c)
+                && rest.starts_with(char::is_whitespace)
+                && !rest.trim_start().starts_with(char::is_lowercase)
+                && !short_form(&text[start..end]);
+        if stop && !rest.trim().is_empty() {
+            out.push(text[start..end].trim());
+            start = end;
+        }
+    }
+    out.push(text[start..].trim());
+    out
+}
+
 /// Files a model folder must contain.
 pub const FILES: [&str; 3] = [
     "encoder_model_quantized.onnx",
@@ -1416,8 +1456,10 @@ impl Model {
                     done.push(piece);
                     continue;
                 }
-                for chunk in chunks(&piece, CHUNK) {
-                    done.push(self.sentence(chunk, stop)?);
+                for one in sentences(&piece) {
+                    for chunk in chunks(one, CHUNK) {
+                        done.push(self.sentence(chunk, stop)?);
+                    }
                 }
             }
             out.push(done.join(" "));
@@ -1692,6 +1734,25 @@ mod tests {
                 "Правка"
             ]
         );
+    }
+
+    #[test]
+    fn every_sentence_goes_alone() {
+        let of = |s: &'static str| sentences(s);
+        assert_eq!(
+            of("The water is high. Please use the road! Why? Dr. Smith said so."),
+            [
+                "The water is high.",
+                "Please use the road!",
+                "Why?",
+                "Dr. Smith said so."
+            ]
+        );
+        assert_eq!(of("Version 1.5 is out"), ["Version 1.5 is out"]);
+        assert_eq!(of("Он ушёл, т.е. Пётр."), ["Он ушёл, т.е. Пётр."]);
+        assert_eq!(of("5. Начать. Wait... no"), ["5. Начать.", "Wait... no"]);
+        assert_eq!(of("你好。再见。"), ["你好。", "再见。"]);
+        assert_eq!(of(""), [""]);
     }
 
     #[test]

@@ -8,6 +8,7 @@ pub use snapling_scene::session::{
     Key, Mods, Options, Outcome, Pointer, Prefs, Session, Shot, Step,
 };
 
+use snapling_core::annotate::Element;
 use snapling_core::selection::Point;
 use snapling_scene::live::{Found, ReadFn};
 use std::num::NonZeroU32;
@@ -15,7 +16,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key as WinitKey, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
@@ -49,6 +50,8 @@ fn pointer(p: Pointer) -> CursorIcon {
         Pointer::Text => CursorIcon::Text,
         Pointer::ResizeNwSe => CursorIcon::NwseResize,
         Pointer::ResizeNeSw => CursorIcon::NeswResize,
+        Pointer::ResizeEw => CursorIcon::EwResize,
+        Pointer::ResizeNs => CursorIcon::NsResize,
     }
 }
 
@@ -91,6 +94,11 @@ impl App {
             if let (Some(lookup), Some(worker)) = (lookup, &self.worker) {
                 let _ = worker.send(lookup);
             }
+            // Wake up to take the warning off.
+            event_loop.set_control_flow(match self.session.warning_left() {
+                Some(left) => ControlFlow::WaitUntil(std::time::Instant::now() + left),
+                None => ControlFlow::Wait,
+            });
             if let Some(w) = &self.window {
                 w.set_cursor(pointer(self.session.cursor()));
                 w.request_redraw();
@@ -138,6 +146,12 @@ impl ApplicationHandler<Reply> for App {
         }
     }
 
+    fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
+        if matches!(cause, StartCause::ResumeTimeReached { .. }) {
+            self.finish(Step::Stay, event_loop);
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -168,7 +182,10 @@ impl ApplicationHandler<Reply> for App {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => self.finish(Step::Cancel, event_loop),
+            WindowEvent::CloseRequested => {
+                let step = self.session.close();
+                self.finish(step, event_loop);
+            }
             WindowEvent::RedrawRequested => self.redraw(),
             // The key may be let go in another window.
             WindowEvent::Focused(false) if self.session.peek(false) => {
@@ -239,7 +256,12 @@ impl ApplicationHandler<Reply> for App {
                     }
                     _ => map_key(&event.logical_key),
                 };
+                // A held key must not answer the «press again» plate by itself.
+                let held = event.repeat
+                    && !self.session.typing()
+                    && matches!(key, Some(Key::Escape | Key::Char('i' | 'I' | 'c' | 'C')));
                 if event.state == ElementState::Pressed
+                    && !held
                     && let Some(key) = key
                 {
                     let step = self.session.key(key, self.mods);
@@ -269,6 +291,8 @@ impl ApplicationHandler<Reply> for App {
 /// What an overlay ended with, and what its panels should keep for the next one.
 pub struct Ended {
     pub result: Option<(Shot, Outcome)>,
+    /// With `Outcome::Edit` over drawings: the clean picture and them apart.
+    pub layers: Option<(Vec<u8>, Vec<Element>)>,
     pub prefs: Prefs,
 }
 
@@ -320,5 +344,13 @@ pub fn run(shot: Shot, opts: Options, lookup: Option<ReadFn>) -> Result<Ended, S
         Some(Step::Done(out)) => app.session.result(out).map(|img| (img, out)),
         _ => None,
     };
-    Ok(Ended { result, prefs })
+    let layers = match app.done {
+        Some(Step::Done(Outcome::Edit)) => app.session.layers(),
+        _ => None,
+    };
+    Ok(Ended {
+        result,
+        layers,
+        prefs,
+    })
 }

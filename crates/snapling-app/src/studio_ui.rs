@@ -10,14 +10,14 @@ use snapling_core::look::{Layout, Look, Word};
 use snapling_core::mix::Mix;
 use snapling_core::studio::{self, Click, Motion, Plan, Seg, Track};
 use snapling_core::studio_comp::{CamFrame, Comp, Moment};
+use snapling_core::track::Area;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 const LOOK_KEY: &str = "studio-look-2";
 
-/// Everything undo goes over and `<video>.studio.json` keeps, the look aside: that one is shared
-/// by all videos.
+/// Everything undo goes over and `<video>.studio.json` keeps.
 #[derive(Clone, PartialEq)]
 pub struct Work {
     pub edit: Edit,
@@ -26,6 +26,9 @@ pub struct Work {
     pub words: Vec<Word>,
     pub look: Look,
     pub mix: Mix,
+    pub blurs: Vec<Area>,
+    /// The video was to be saved with pieces where an area is lost.
+    pub lost_ok: bool,
 }
 
 pub use snapling_core::studio::work_path;
@@ -47,6 +50,9 @@ impl Work {
             "segs": segs,
             "words": self.words,
             "mix": self.mix,
+            "look": self.look,
+            "blurs": self.blurs,
+            "lost_ok": self.lost_ok,
         })
         .to_string()
     }
@@ -59,8 +65,9 @@ impl Work {
                 .is_some_and(|d| (d - duration).abs() < 0.01)
     }
 
-    /// Times are brought inside `duration`; `None` when `v` is broken.
-    fn from_json(v: &Value, duration: f64) -> Option<Self> {
+    /// Times are brought inside `duration`; `None` when `v` is broken. `shared` is the look of a
+    /// file written before the look was kept per video.
+    fn from_json(v: &Value, duration: f64, shared: Look) -> Option<Self> {
         let time = |v: &Value| v.as_f64().map(|s| s.clamp(0.0, duration));
         let list = |key: &str| v[key].as_array().cloned().unwrap_or_default();
         let pairs = |key: &str| -> Vec<(f64, f64)> {
@@ -90,7 +97,14 @@ impl Work {
         }
         let mut mix: Mix = serde_json::from_value(v["mix"].clone()).unwrap_or_default();
         mix.tidy(duration);
+        // Areas that cannot be read must not be dropped quietly: the whole file is then bad.
+        let blurs: Vec<Area> = match v.get("blurs") {
+            Some(b) => serde_json::from_value(b.clone()).ok()?,
+            None => Vec::new(),
+        };
         Some(Self {
+            blurs,
+            lost_ok: v["lost_ok"].as_bool().unwrap_or(false),
             edit,
             mix,
             join: v["join"]
@@ -99,7 +113,7 @@ impl Work {
                 .filter(|p| p.is_file()),
             segs: studio::merge(segs, duration),
             words,
-            look: Look::default(),
+            look: Look::from_json(&v["look"].to_string()).unwrap_or(shared),
         })
     }
 
@@ -114,7 +128,7 @@ impl Work {
         {
             return None;
         }
-        let work = v.and_then(|v| Self::from_json(&v, duration));
+        let work = v.and_then(|v| Self::from_json(&v, duration, last_look()));
         if work.is_none() {
             let mut bad = path.clone().into_os_string();
             bad.push(".bad");
@@ -134,6 +148,13 @@ impl Work {
                 let _ = std::fs::remove_file(&tmp);
             })
     }
+}
+
+/// The look used last, for a video without its own.
+fn last_look() -> Look {
+    ui::state_get_str(LOOK_KEY)
+        .and_then(|s| Look::from_json(&s))
+        .unwrap_or_default()
 }
 
 /// Shares of the picture where the middle of subtitles may be.
@@ -250,9 +271,7 @@ impl StudioUi {
         ctx: &egui::Context,
     ) -> Option<Self> {
         let track = Track::load(video)?;
-        let look = ui::state_get_str(LOOK_KEY)
-            .and_then(|s| Look::from_json(&s))
-            .unwrap_or_default();
+        let look = work.map_or_else(last_look, |w| w.look.clone());
         let segs = work.map_or_else(
             || studio::from_clicks(&track.clicks(), duration),
             |w| w.segs.clone(),
@@ -386,7 +405,7 @@ impl StudioUi {
         }
     }
 
-    /// Keeps the look for the next launch.
+    /// Keeps the look for videos that have none of their own.
     pub fn remember(&self) {
         ui::state_set_str(LOOK_KEY, &self.look.to_json());
     }
@@ -462,13 +481,34 @@ mod tests {
                 )),
                 ..Mix::default()
             },
+            blurs: vec![Area {
+                end: 2.0,
+                keys: vec![snapling_core::track::Key::new(0.5, [0.1; 4], true)],
+                ..Area::default()
+            }],
+            lost_ok: true,
         };
         let v: Value = serde_json::from_str(&work.to_json(7)).unwrap();
-        assert!(Work::from_json(&v, 10.0) == Some(work));
+        assert!(Work::from_json(&v, 10.0, Look::default()) == Some(work));
         assert!(Work::ours(&v, 10.0, 7));
         assert!(!Work::ours(&v, 10.0, 8) && !Work::ours(&v, 4.0, 7));
-        let short = Work::from_json(&v, 4.0).unwrap();
+        let short = Work::from_json(&v, 4.0, Look::default()).unwrap();
         assert_eq!(short.edit.out_s, 4.0);
-        assert!(Work::from_json(&json!({}), 4.0).is_none());
+        assert!(Work::from_json(&json!({}), 4.0, Look::default()).is_none());
+    }
+
+    #[test]
+    fn each_video_keeps_its_look() {
+        let padded = |pad: f32| Look {
+            pad,
+            ..Look::default()
+        };
+        let old = json!({ "in": 0.0, "out": 5.0, "words": [] });
+        let mut one = Work::from_json(&old, 5.0, padded(7.0)).unwrap();
+        assert_eq!(one.look, padded(7.0));
+        one.look = padded(3.0);
+        let kept: Value = serde_json::from_str(&one.to_json(1)).unwrap();
+        let again = Work::from_json(&kept, 5.0, padded(9.0)).unwrap();
+        assert_eq!(again.look, padded(3.0));
     }
 }

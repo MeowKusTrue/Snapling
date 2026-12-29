@@ -49,8 +49,17 @@ pub enum Corner {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hit {
     Corner(Corner),
+    Side(Side),
     Inside,
     Outside,
 }
@@ -137,6 +146,18 @@ pub fn toolbar_position(r: Rect, bounds: Rect, tw: i32, th: i32, gap: i32) -> (P
     (Point { x: ix, y: iy }, true)
 }
 
+fn corner_point(r: Rect, c: Corner) -> Point {
+    let x = match c {
+        Corner::Nw | Corner::Sw => r.left,
+        Corner::Ne | Corner::Se => r.right(),
+    };
+    let y = match c {
+        Corner::Nw | Corner::Ne => r.top,
+        Corner::Sw | Corner::Se => r.bottom(),
+    };
+    Point { x, y }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Idle,
@@ -145,7 +166,7 @@ enum Mode {
     Resizing,
 }
 
-/// Pointer-driven selection: draw, move, resize by corners, pan with Space.
+/// Pointer-driven selection: draw, move, resize by corners and sides, pan with Space.
 #[derive(Debug, Clone)]
 pub struct Selection {
     bounds: Rect,
@@ -156,6 +177,8 @@ pub struct Selection {
     confirmed: bool,
     square: bool,
     pan: bool,
+    /// The side being pulled: only its coordinate follows the pointer.
+    side: Option<Side>,
 }
 
 impl Selection {
@@ -174,6 +197,7 @@ impl Selection {
             confirmed: false,
             square: false,
             pan: false,
+            side: None,
         }
     }
 
@@ -216,6 +240,23 @@ impl Selection {
                 return Hit::Corner(c);
             }
         }
+        // Handle 0 asks about the picture only.
+        if handle > 0 {
+            // Reaching less inward leaves a small selection room to be moved.
+            let (ix, iy) = (handle.min(r.width / 4), handle.min(r.height / 4));
+            let along_x = p.x >= r.left && p.x < r.right();
+            let along_y = p.y >= r.top && p.y < r.bottom();
+            for (side, inward, reach, along) in [
+                (Side::Left, p.x - r.left, ix, along_y),
+                (Side::Right, r.right() - p.x, ix, along_y),
+                (Side::Top, p.y - r.top, iy, along_x),
+                (Side::Bottom, r.bottom() - p.y, iy, along_x),
+            ] {
+                if along && inward >= -handle && inward <= reach {
+                    return Hit::Side(side);
+                }
+            }
+        }
         if r.contains(p) {
             Hit::Inside
         } else {
@@ -225,13 +266,28 @@ impl Selection {
 
     pub fn press(&mut self, p: Point, square: bool, handle: i32) {
         let p = self.clamp(p);
-        self.square = square;
+        // What is grabbed is the rectangle as it stands; Shift counts from the first move.
+        self.square = false;
         self.last = p;
+        self.side = None;
         match self.hit(p, handle) {
             Hit::Corner(c) => {
                 let r = self.rect().unwrap_or_default();
                 self.start = opposite_corner(r, c);
                 self.current = p;
+                self.mode = Mode::Resizing;
+            }
+            Hit::Side(side) => {
+                let r = self.rect().unwrap_or_default();
+                // `current` sits on the pulled side.
+                let (fixed, pulled) = match side {
+                    Side::Left => (Corner::Ne, Corner::Sw),
+                    Side::Right | Side::Bottom => (Corner::Nw, Corner::Se),
+                    Side::Top => (Corner::Sw, Corner::Ne),
+                };
+                self.start = corner_point(r, fixed);
+                self.current = corner_point(r, pulled);
+                self.side = Some(side);
                 self.mode = Mode::Resizing;
             }
             Hit::Inside => self.mode = Mode::Moving,
@@ -240,6 +296,7 @@ impl Selection {
                 self.current = p;
                 self.confirmed = false;
                 self.mode = Mode::Drawing;
+                self.square = square;
             }
         }
     }
@@ -249,11 +306,15 @@ impl Selection {
             return;
         }
         let p = self.clamp(p);
-        self.square = square;
+        self.square = square && self.side.is_none();
         if self.mode == Mode::Moving || self.pan {
             self.nudge(p.x - self.last.x, p.y - self.last.y);
         } else {
-            self.current = p;
+            match self.side {
+                None => self.current = p,
+                Some(Side::Left | Side::Right) => self.current.x = p.x,
+                Some(Side::Top | Side::Bottom) => self.current.y = p.y,
+            }
         }
         self.last = p;
     }
@@ -494,6 +555,25 @@ mod tests {
         s.drag(p(410, 290), false);
         s.release();
         assert_eq!(s.rect(), Some(r(110, 90, 300, 200)));
+    }
+
+    #[test]
+    fn a_side_changes_one_coordinate() {
+        let mut s = Selection::new(1920, 1080);
+        s.set_rect(r(100, 100, 200, 150));
+        for (from, to, want) in [
+            (p(98, 170), p(50, 900), r(50, 100, 250, 150)),
+            (p(302, 170), p(400, 5), r(50, 100, 350, 150)),
+            (p(200, 101), p(900, 60), r(50, 60, 350, 190)),
+            (p(200, 249), p(5, 300), r(50, 60, 350, 240)),
+        ] {
+            assert!(matches!(s.hit(from, 8), Hit::Side(_)));
+            s.press(from, true, 8);
+            s.drag(to, true);
+            s.release();
+            assert_eq!(s.rect(), Some(want));
+        }
+        assert_eq!(s.hit(p(50, 150), 0), Hit::Inside);
     }
 
     #[test]

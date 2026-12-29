@@ -4,6 +4,8 @@
 mod app_unix;
 #[cfg(windows)]
 mod app_win;
+#[cfg(windows)]
+mod blur_ui;
 mod crash;
 #[cfg(windows)]
 mod cut_ui;
@@ -11,6 +13,7 @@ mod editor;
 mod history_ui;
 mod icon;
 mod live;
+mod photo_ui;
 #[cfg(not(windows))]
 mod pin_ui;
 mod qr_ui;
@@ -156,7 +159,7 @@ fn validate_args(args: &[std::ffi::OsString]) -> Result<(), String> {
     };
     let file_arg = matches!(
         flag,
-        "--edit" | "--translate" | "--pin" | "--text" | "--qr-result"
+        "--edit" | "--translate" | "--translate-photo" | "--pin" | "--text" | "--qr-result"
     ) || (cfg!(windows) && flag == "--cut");
     let window = matches!(flag, "--settings" | "--welcome" | "--gallery");
     let window = window || flag == "--print-paths";
@@ -252,6 +255,9 @@ fn main() {
     if args.len() == 3 && args[1] == "--qr-result" {
         let hooks = text_hooks();
         return qr_ui::run(std::path::Path::new(&args[2]), hooks.copy_text, hooks.warn);
+    }
+    if args.len() == 3 && args[1] == "--translate-photo" {
+        return photo_ui::run(std::path::Path::new(&args[2]));
     }
     if args.len() == 3 && args[1] == "--translate" {
         return translate_ui::run(std::path::Path::new(&args[2]), text_hooks(), false);

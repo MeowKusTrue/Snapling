@@ -34,8 +34,54 @@ pub enum MenuIcon {
     LastEdit,
     LastTranslate,
     LastPin,
+    /// The last recording: play it, cut it, show it in its folder.
+    LastPlay,
+    LastCut,
+    LastFolder,
     /// Option of the recording group, told apart by its number.
     Opt(u8),
+}
+
+/// What the last made thing is, and so what the menu does with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LastKind {
+    Shot,
+    Video,
+    Gif,
+}
+
+impl LastKind {
+    pub fn of(path: &std::path::Path) -> Option<Self> {
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        match ext.as_str() {
+            "png" | "jpg" | "jpeg" | "webp" => Some(Self::Shot),
+            "mp4" => Some(Self::Video),
+            "gif" => Some(Self::Gif),
+            _ => None,
+        }
+    }
+
+    /// The card itself, then its buttons.
+    fn parts(self) -> &'static [MenuIcon] {
+        use MenuIcon as I;
+        match self {
+            Self::Shot => &[
+                I::LastOpen,
+                I::LastCopy,
+                I::LastEdit,
+                I::LastTranslate,
+                I::LastPin,
+            ],
+            Self::Video => &[
+                I::LastOpen,
+                I::LastPlay,
+                I::LastCopy,
+                I::LastCut,
+                I::LastFolder,
+            ],
+            Self::Gif => &[I::LastOpen, I::LastPlay, I::LastCopy, I::LastFolder],
+        }
+    }
 }
 
 /// Small picture of the last shot, premultiplied BGRA.
@@ -53,8 +99,8 @@ pub enum MenuRow {
     Head(String, bool),
     /// Text and the button of a ready update.
     Update(String, String),
-    /// Title, age and picture of the last shot.
-    Last(String, String, Option<Arc<MenuThumb>>),
+    /// Title, age and picture of the last shot or recording.
+    Last(String, String, Option<Arc<MenuThumb>>, LastKind),
     /// The running recording: time, file size, stop, pause or resume, delete.
     Card(String, String, [String; 3]),
     /// Big buttons with their hotkeys.
@@ -116,6 +162,13 @@ pub(crate) fn menu_icon(i: MenuIcon) -> &'static [&'static str] {
         MenuIcon::LastCopy => icon_data(Button::Copy),
         MenuIcon::LastEdit => icon_data(Button::Edit),
         MenuIcon::LastPin => icon_data(Button::Pin),
+        MenuIcon::LastPlay => &["M 8 5 L 19 12 L 8 19 Z"],
+        MenuIcon::LastCut => &[
+            "M 6 4 C 9 4 9 10 6 10 C 3 10 3 4 6 4 Z",
+            "M 6 14 C 9 14 9 20 6 20 C 3 20 3 14 6 14 Z",
+            "M 8.5 8.5 L 20 18",
+            "M 8.5 15.5 L 20 6",
+        ],
         MenuIcon::Pause | MenuIcon::Opt(_) => &[],
         MenuIcon::Update => &["M 12 4 V 15", "M 7 11 L 12 16 L 17 11", "M 5 20 H 19"],
         MenuIcon::Replay | MenuIcon::SaveReplay => {
@@ -126,7 +179,7 @@ pub(crate) fn menu_icon(i: MenuIcon) -> &'static [&'static str] {
             "M 9 7 C 10.1 7 11 7.9 11 9 C 11 10.1 10.1 11 9 11 C 7.9 11 7 10.1 7 9 C 7 7.9 7.9 7 9 7 Z",
             "M 21 15 L 16 10 L 5 21",
         ],
-        MenuIcon::Folder => &[
+        MenuIcon::Folder | MenuIcon::LastFolder => &[
             "M 5 5 H 9 L 11 7 H 19 Q 21 7 21 9 V 17 Q 21 19 19 19 H 5 Q 3 19 3 17 V 7 Q 3 5 5 5 Z",
         ],
         MenuIcon::Settings => &[
@@ -147,13 +200,7 @@ pub fn menu_pick(row: &MenuRow, part: usize) -> Option<MenuIcon> {
     match row {
         MenuRow::Head(..) | MenuRow::Line => None,
         MenuRow::Update(..) => of(&[I::Update]),
-        MenuRow::Last(..) => of(&[
-            I::LastOpen,
-            I::LastCopy,
-            I::LastEdit,
-            I::LastTranslate,
-            I::LastPin,
-        ]),
+        MenuRow::Last(.., kind) => of(kind.parts()),
         MenuRow::Card(..) => of(&[I::Record, I::Pause, I::CancelRecord]),
         MenuRow::Tiles(v) => v.get(part).map(|t| t.0),
         MenuRow::Foot(v) => v.get(part).map(|t| t.0),
@@ -218,10 +265,11 @@ pub(crate) fn menu_parts(row: &MenuRow, [x, y, w, h]: [f32; 4]) -> Vec<[f32; 4]>
     match row {
         MenuRow::Head(..) | MenuRow::Line => Vec::new(),
         MenuRow::Update(..) => vec![[x + 4.0, y, w - 8.0, 44.0]],
-        MenuRow::Last(..) => {
-            let bx = right - 132.0;
+        MenuRow::Last(.., kind) => {
+            let n = kind.parts().len() - 1;
+            let bx = right - (n as f32 * 30.0 + 12.0);
             let mut out = vec![[x + 4.0, y, bx - x - 4.0, 56.0]];
-            out.extend((0..4).map(|k| [bx + k as f32 * 30.0, y + 13.0, 30.0, 30.0]));
+            out.extend((0..n).map(|k| [bx + k as f32 * 30.0, y + 13.0, 30.0, 30.0]));
             out
         }
         MenuRow::Card(_, _, names) => {
@@ -549,7 +597,7 @@ pub fn draw_menu(
                 let title = fit_text(&f.regular, title, px, kx - 8.0 * s - tx);
                 text(pm, &f.regular, &title, tx, cy, px, fg);
             }
-            MenuRow::Last(title, age, thumb) => {
+            MenuRow::Last(title, age, thumb, _) => {
                 let card = [x + 4.0 * s, y, bw - 8.0 * s, 56.0 * s];
                 fill(pm, card, 10.0 * s, tint(9));
                 if let Some(k) = hot {

@@ -69,6 +69,9 @@ pub(crate) fn lookup_qr(bgra: &[u8], w: u32, h: u32) -> bool {
     found.is_ok_and(|found| !found.is_empty())
 }
 
+/// Where it was written, and what went wrong with its project.
+type Saved = Result<(PathBuf, Option<String>), String>;
+
 /// Paragraphs of a picture and where their translations go.
 pub(crate) struct Placing<'a> {
     bgra: &'a [u8],
@@ -109,15 +112,22 @@ impl<'a> Placing<'a> {
         }
     }
 
+    /// Where paragraph `i` is.
+    pub fn area(&self, i: usize) -> [u32; 4] {
+        let [mut x0, mut y0, mut x1, mut y1] = [u32::MAX, u32::MAX, 0, 0];
+        for &i in &self.groups[i] {
+            let [x, y, w, h] = self.found[i].1;
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + w), y1.max(y + h));
+        }
+        [x0, y0, x1 - x0, y1 - y0]
+    }
+
     /// Lays `text` over paragraph `i`; one that stays as it was takes no room from the next.
     pub fn put(&mut self, i: usize, text: &str) -> Element {
         let (bgra, w, h, group) = (self.bgra, self.w, self.h, &self.groups[i]);
         let same = text.trim() == self.texts[i];
-        let [mut x0, mut y0, mut x1, mut y1] = [u32::MAX, u32::MAX, 0, 0];
-        for &i in group {
-            let [x, y, w, h] = self.found[i].1;
-            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + w), y1.max(y + h));
-        }
+        let [x0, y0, wide, tall] = self.area(i);
+        let (x1, y1) = (x0 + wide, y0 + tall);
         let (bg, ink) = annotate::patch_colors(bgra, w, h, [x0, y0, x1 - x0, y1 - y0]);
         let pad = 2;
         let (x, y) = (x0.saturating_sub(pad), y0.saturating_sub(pad));
@@ -186,7 +196,7 @@ pub(crate) fn place_lines(
 }
 
 /// The picture as a texture image, shrunk to the GPU's side limit.
-fn texture_image(ctx: &egui::Context, rgba: &[u8], w: usize, h: usize) -> ColorImage {
+pub(crate) fn texture_image(ctx: &egui::Context, rgba: &[u8], w: usize, h: usize) -> ColorImage {
     let max = ctx.input(|i| i.max_texture_side);
     if w <= max && h <= max {
         return ColorImage::from_rgba_unmultiplied([w, h], rgba);
@@ -251,6 +261,22 @@ const TOOLS: [(Tool, &str, &str, Key); 13] = [
     (Tool::Spotlight, icon::FLASHLIGHT, n("Прожектор"), Key::S),
     (Tool::Crop, icon::CROP, n("Обрезка"), Key::C),
 ];
+/// Pick `TOOLS[1..]` in the order the selection overlay numbers them.
+const DIGITS: [Key; 9] = [
+    Key::Num1,
+    Key::Num2,
+    Key::Num3,
+    Key::Num4,
+    Key::Num5,
+    Key::Num6,
+    Key::Num7,
+    Key::Num8,
+    Key::Num9,
+];
+const BLUR_SHAPES: [&str; 3] = ["brush", "rect", "oval"];
+
+/// Set for an editor whose shot auto save did not write.
+pub const UNSAVED_ENV: &str = "SNAPLING_UNSAVED";
 
 /// `file`: a hand-off `.raw` (deleted once read) or a `.snapling.json` project.
 pub fn run(file: &Path, hooks: Hooks) {
@@ -259,13 +285,17 @@ pub fn run(file: &Path, hooks: Hooks) {
     } else {
         let raw = annotate::read_raw(file);
         crate::remove_handoff(file);
+        crate::remove_handoff(&annotate::doc_path(file));
         raw.and_then(|raw| {
             let base = annotate::pixmap_from_bgra(&raw.bgra, raw.width, raw.height)
                 .ok_or_else(|| t("неверный размер").to_string())?;
             Ok(project::Project {
                 base,
                 app: raw.app,
-                doc: annotate::Doc::default(),
+                doc: annotate::Doc {
+                    elements: raw.elements,
+                    ..Default::default()
+                },
                 image: PathBuf::new(),
             })
         })
@@ -337,6 +367,8 @@ struct Editor {
     /// `[draw]` as last written, so only changes go to the file.
     draw_cfg: DrawCfg,
     blur: BlurStyle,
+    /// What «Размытие» draws, an index into `BLUR_SHAPES`.
+    blur_shape: usize,
     drag: Option<Element>,
     /// Text being typed: image position and content.
     /// Text being typed: position, content, the dragged frame (width, height) if any.
@@ -347,6 +379,8 @@ struct Editor {
     resizing: bool,
     /// Element under the «Выбор» tool.
     picked: Option<usize>,
+    /// Grip of the picked element being dragged, and its shape when the drag began.
+    stretching: Option<(usize, Kind)>,
     /// Picked element is being dragged, image position of the last step.
     moving: Option<Pt>,
     /// Display points per image pixel; `None` = fit the window.
@@ -365,8 +399,8 @@ struct Editor {
     status: String,
     /// Since when the text window has been on its way; it opens on its own.
     reading: Option<std::time::Instant>,
-    /// A save running on its thread.
-    saving: Option<std::thread::JoinHandle<Result<PathBuf, String>>>,
+    /// A save running on its thread; the second value is what went wrong with the project.
+    saving: Option<std::thread::JoinHandle<Saved>>,
     /// «Скрыть личное»: OCR running on its thread.
     hiding: Option<std::thread::JoinHandle<Result<Vec<[f32; 4]>, String>>>,
     /// «Перевести на картинке»: OCR and translation running on their thread.
@@ -375,7 +409,11 @@ struct Editor {
     placing_over: Vec<Element>,
     /// The doc as last saved or copied; `None` after a failed save.
     saved: Option<annotate::Doc>,
-    confirm_close: bool,
+    /// The unsaved changes menu is open, its top right corner here.
+    confirm_close: Option<Pos2>,
+    /// Bottom right of «Копировать и закрыть», and where the next such menu goes.
+    copy_at: Pos2,
+    ask_at: Option<Pos2>,
     /// Asks for the reading model before «Перевести на картинке» (`true`) or «Спрятать личное».
     ask_reader: Option<bool>,
     close_after_save: bool,
@@ -389,8 +427,11 @@ impl Editor {
         let cfg = Config::load_or_create(&ui::config_path()).unwrap_or_default();
         // The font list is slow to build the first time: not on the frame that opens the panel.
         std::thread::spawn(snapling_core::fonts::families);
-        let saved = (cfg.save.auto_save || !opened.image.as_os_str().is_empty())
-            .then(|| opened.doc.clone());
+        // Ctrl with plus, minus and 0 zooms the picture, not the interface.
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        let auto_saved = cfg.save.auto_save && std::env::var_os(UNSAVED_ENV).is_none();
+        let saved =
+            (auto_saved || !opened.image.as_os_str().is_empty()).then(|| opened.doc.clone());
         Self {
             base: opened.base,
             app: opened.app,
@@ -398,7 +439,9 @@ impl Editor {
             save_cfg: cfg.save.clone(),
             hooks,
             saved,
-            confirm_close: false,
+            confirm_close: None,
+            copy_at: Pos2::ZERO,
+            ask_at: None,
             ask_reader: None,
             close_after_save: false,
             leaving: false,
@@ -421,11 +464,15 @@ impl Editor {
                 strength: cfg.blur.strength.min(2),
             },
             draw_cfg: cfg.draw,
+            blur_shape: ui::state_get_str("blur-shape")
+                .and_then(|v| BLUR_SHAPES.iter().position(|s| *s == v))
+                .unwrap_or(0),
             drag: None,
             typing: None,
             retyping: None,
             resizing: false,
             picked: None,
+            stretching: None,
             moving: None,
             zoom: None,
             pan: Vec2::ZERO,
@@ -539,6 +586,7 @@ impl Editor {
         self.drag = None;
         self.moving = None;
         self.resizing = false;
+        self.stretching = None;
         self.wheel_at = None;
         self.zoom = None;
         self.pan = Vec2::ZERO;
@@ -557,12 +605,7 @@ impl Editor {
 
     /// The picture for recognition: without drawings, but what is hidden stays hidden.
     fn bare(&self) -> (Vec<u8>, u32, u32) {
-        let hidden = |e: &&Element| {
-            matches!(
-                e.kind,
-                Kind::Redact(..) | Kind::Blur(..) | Kind::Pixelate(..)
-            )
-        };
+        let hidden = |e: &&Element| annotate::hides(&e.kind);
         let doc = annotate::Doc {
             base: self.history.doc.base.clone(),
             elements: self
@@ -587,7 +630,10 @@ impl Editor {
         let (bgra, w, h) = self.export();
         match (self.hooks.copy)(&bgra, w, h) {
             Ok(()) => {
-                self.saved = Some(self.history.doc.clone());
+                // A saved project keeps new edits only through a save: a copy is not one.
+                if self.image.as_os_str().is_empty() {
+                    self.saved = Some(self.history.doc.clone());
+                }
                 self.status = tf("Скопировано в буфер · {w}×{h}", &[("w", &w), ("h", &h)]);
                 true
             }
@@ -616,7 +662,10 @@ impl Editor {
                 storage::write_bgra(&bgra, w, h, &image, format, quality).map(|()| image)
             };
             ctx.request_repaint();
-            done.inspect(|p| keep(p))
+            done.map(|p| {
+                let note = keep(&p).err();
+                (p, note)
+            })
         }));
         self.status = t("Сохраняю…").into();
     }
@@ -779,36 +828,43 @@ impl Editor {
         self.typing.is_some() || self.saved.as_ref() != Some(&self.history.doc)
     }
 
+    /// Unsaved changes: a small menu grown from the button that asked to close.
     fn close_modal(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().close_requested()) && !self.leaving && self.unsaved() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.confirm_close = true;
+            // The cross and Alt+F4: under the cross.
+            let corner = Pos2::new(ctx.content_rect().right() - 8.0, 48.0);
+            self.confirm_close = Some(self.ask_at.take().unwrap_or(corner));
         }
-        if !self.confirm_close {
+        let Some(at) = self.confirm_close else {
             return;
-        }
+        };
         let (mut save, mut discard) = (false, false);
-        let resp = egui::Modal::new(egui::Id::new("close-confirm")).show(ctx, |ui| {
-            ui.set_width(320.0);
-            ui.heading(t("Сохранить изменения?"));
-            ui.horizontal(|ui| {
-                save = ui.button(t("Сохранить")).clicked();
-                discard = ui.button(t("Не сохранять")).clicked();
-                if ui.button(t("Отмена")).clicked() {
-                    ui.close();
-                }
+        let resp = egui::Area::new(egui::Id::new("close-confirm"))
+            .fixed_pos(at)
+            .pivot(Align2::RIGHT_TOP)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                Self::panel(ctx, 12, Margin::same(12)).show(ui, |ui| {
+                    ui.set_width(220.0);
+                    ui.label(t("Правки не сохранены"));
+                    save = ui::primary(ui, t("Сохранить и закрыть"), Some(220.0), 34.0).clicked();
+                    let text = t("Закрыть без сохранения");
+                    discard = ui::ghost_text_w(ui, text, 220.0, 34.0).clicked();
+                });
             });
-        });
         if save {
-            self.confirm_close = false;
+            self.confirm_close = None;
             self.close_after_save = true;
             self.save();
         } else if discard {
-            self.confirm_close = false;
+            self.confirm_close = None;
             self.leaving = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        } else if resp.should_close() {
-            self.confirm_close = false;
+        } else if resp.response.clicked_elsewhere()
+            || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.confirm_close = None;
         }
     }
 
@@ -819,8 +875,13 @@ impl Editor {
             self.saved = None;
         }
         match done {
-            Some(Ok(Ok(p))) => {
-                let said = tf("Сохранено: {0}", &[("0", &p.display())]);
+            Some(Ok(Ok((p, note)))) => {
+                let mut said = tf("Сохранено: {0}", &[("0", &p.display())]);
+                if let Some(note) = note {
+                    // Closing now would hide it.
+                    self.close_after_save = false;
+                    said = format!("{said}. {note}");
+                }
                 if self.image.as_os_str().is_empty() {
                     self.image = p;
                 }
@@ -837,17 +898,18 @@ impl Editor {
         self.status = match (self.hooks.save_as)(&bgra, w, h, &self.app) {
             Ok(Some(p)) => {
                 self.saved = Some(self.history.doc.clone());
-                self.keep_project()(&p);
+                let note = self.keep_project()(&p).err();
                 self.image = p.clone();
-                tf("Сохранено: {0}", &[("0", &p.display())])
+                let said = tf("Сохранено: {0}", &[("0", &p.display())]);
+                note.map_or(said.clone(), |note| format!("{said}. {note}"))
             }
             Ok(None) => String::new(),
             Err(e) => tf("Не удалось сохранить: {e}", &[("e", &e)]),
         };
     }
 
-    /// Writes the project next to a saved image, when enabled; a failure only goes to the log.
-    fn keep_project(&self) -> impl Fn(&Path) + Send + 'static {
+    /// Writes the project next to a saved image, or takes the old one away.
+    fn keep_project(&self) -> impl Fn(&Path) -> Result<(), String> + Send + 'static {
         let on = self.save_cfg.project;
         let (base, app, doc) = (
             self.base.clone(),
@@ -855,9 +917,8 @@ impl Editor {
             self.history.doc.clone(),
         );
         move |image: &Path| {
-            if on && let Err(e) = project::save(image, &base, &app, &doc) {
-                tracing::warn!("project: {e}");
-            }
+            project::keep(image, &base, &app, &doc, on)
+                .inspect_err(|e| tracing::warn!("project: {e}"))
         }
     }
 
@@ -950,12 +1011,18 @@ impl Editor {
             self.redo();
         }
         if copy && self.copy() {
+            self.ask_at = Some(self.copy_at);
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if save {
             self.save();
         }
         if !typing {
+            for (key, (tool, ..)) in DIGITS.into_iter().zip(TOOLS.into_iter().skip(1)) {
+                if ctx.input(|i| i.key_pressed(key) && i.modifiers.is_none()) {
+                    self.set_tool(tool);
+                }
+            }
             for (tool, _, _, key) in TOOLS {
                 if ctx.input(|i| i.key_pressed(key) && i.modifiers.is_none()) {
                     self.set_tool(tool);
@@ -1026,6 +1093,7 @@ impl Editor {
         let mut style = false;
         let (mut undo, mut redo) = (false, false);
         let idle = self.hiding.is_none();
+        let mut copy_at = self.copy_at;
         egui::Panel::top("top")
             .exact_size(52.0)
             .show_separator_line(false)
@@ -1069,15 +1137,17 @@ impl Editor {
                         ui::window_buttons(ui, 36.0);
                         ui.add_space(6.0);
                         let tip = t("Копировать и закрыть");
-                        copy = ui::primary(ui, tip, None, 36.0).clicked();
+                        let button = ui::primary(ui, tip, None, 36.0);
+                        copy_at = button.rect.right_bottom() + vec2(0.0, 4.0);
+                        copy = button.clicked();
                         ui.add_space(4.0);
                         let busy = !idle || self.placing.is_some();
                         let more = ui::ghost_icon(ui, icon::DOTS_THREE, 36.0, t("Ещё"));
                         egui::Popup::menu(&more).show(|ui| {
                             ui.set_min_width(220.0);
                             let item = |ui: &mut egui::Ui, glyph: &str, name: &str, on: bool| {
-                                let label = format!("{glyph}  {name}");
-                                ui.add_enabled(on, egui::Button::new(label).frame(false))
+                                ui.add_enabled_ui(on, |ui| ui::menu_row(ui, glyph, name))
+                                    .inner
                                     .clicked()
                             };
                             text = item(ui, icon::TEXT_AA, t("Текст и перевод"), true);
@@ -1125,7 +1195,9 @@ impl Editor {
         if redo {
             self.redo();
         }
+        self.copy_at = copy_at;
         if copy && self.copy() {
+            self.ask_at = Some(copy_at);
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if save {
@@ -1153,10 +1225,6 @@ impl Editor {
         if style {
             self.commit_text();
             self.styling = !self.styling;
-            if self.styling && self.history.doc.style.is_none() {
-                self.history
-                    .change(|d| d.style = Some(beautify::Style::default()));
-            }
         }
         if text {
             self.commit_text();
@@ -1186,8 +1254,12 @@ impl Editor {
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        for (tool, glyph, tip, _) in TOOLS {
-                            let name = format!("{} ({})", t(tip), key_name(tool));
+                        for (at, (tool, glyph, tip, _)) in TOOLS.into_iter().enumerate() {
+                            let mut keys = key_name(tool).to_string();
+                            if (1..=DIGITS.len()).contains(&at) {
+                                keys = format!("{keys}, {at}");
+                            }
+                            let name = format!("{} ({keys})", t(tip));
                             if ui::rail_button(ui, glyph, self.tool == tool, true, &name).clicked()
                             {
                                 pick = Some(tool);
@@ -1212,7 +1284,7 @@ impl Editor {
                 Kind::Marker(..) => t("Маркер"),
                 Kind::Text(..) => t("Текст"),
                 Kind::Step(..) => t("Нумерация"),
-                Kind::Pixelate(..) | Kind::Blur(..) => t("Размытие"),
+                Kind::Pixelate(..) | Kind::Blur(..) | Kind::BlurArea(..) => t("Размытие"),
                 Kind::Redact(..) => t("Скрыть данные"),
                 Kind::Patch(..) => t("Перевод на месте"),
                 Kind::Spotlight(..) => t("Прожектор"),
@@ -1238,7 +1310,10 @@ impl Editor {
             matches!(e.kind, Kind::Text(..))
         });
         let blur = picked.map_or(self.tool == Tool::Pixelate, |e| {
-            matches!(e.kind, Kind::Blur(..))
+            matches!(e.kind, Kind::Blur(..) | Kind::BlurArea(..))
+        });
+        let area = picked.map_or(self.tool == Tool::Pixelate && self.blur_shape != 0, |e| {
+            matches!(e.kind, Kind::BlurArea(..))
         });
         let spot = picked.map_or(self.tool == Tool::Spotlight, |e| {
             matches!(e.kind, Kind::Spotlight(..))
@@ -1258,7 +1333,7 @@ impl Editor {
             _ => self.style.step,
         };
         let blur_now = match picked.map(|e| &e.kind) {
-            Some(Kind::Blur(_, b)) => *b,
+            Some(Kind::Blur(_, b) | Kind::BlurArea(.., b)) => *b,
             _ => self.blur,
         };
         let font_now = match picked.map(|e| &e.kind) {
@@ -1278,6 +1353,8 @@ impl Editor {
         let mut size_step = None;
         let mut new_arrow = None;
         let mut new_blur = None;
+        let mut new_shape = None;
+        let shape_now = self.blur_shape;
         let title = self.inspector_title();
         let current = self.size_px();
         if self.resize[1] != current {
@@ -1347,7 +1424,7 @@ impl Editor {
                         return;
                     }
                     if self.tool == Tool::Redact || picked.is_some_and(|e| matches!(e.kind, Kind::Redact(..))) {
-                        ui.label(t("Сплошная заливка удаляет пиксели под рамкой из сохранённого изображения. При сохранении проекта все пометки закрепляются: скрытый оригинал в проект не попадёт."));
+                        ui.label(t("Сплошная заливка удаляет пиксели под рамкой из сохранённого изображения. При сохранении проекта всё под заливкой закрепляется в картинке: скрытый оригинал в проект не попадёт."));
                     }
                     if bare {
                         let hint = if self.tool == Tool::Crop {
@@ -1397,6 +1474,11 @@ impl Editor {
                         }
                     } else {
                         ui.add_space(16.0);
+                        if drawing_new {
+                            ui.label(RichText::new(t("Форма")).size(ui::TEXT_XS).color(p.muted));
+                            let items = [t("Кисть"), t("Прямоугольник"), t("Овал")];
+                            new_shape = ui::segmented_w(ui, &items, shape_now, 30.0, Some(216.0));
+                        }
                         ui.label(RichText::new(t("Вид")).size(ui::TEXT_XS).color(p.muted));
                         let items = [t("Кубики"), t("Гаусс")];
                         let now = usize::from(blur_now.gauss);
@@ -1416,20 +1498,22 @@ impl Editor {
                             });
                         }
                     }
-                    ui.add_space(16.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(t("Толщина")).size(ui::TEXT_XS).color(p.muted));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let v = format!("{} px", size.round());
-                            ui.label(RichText::new(v).font(ui::mono(ui::TEXT_XS)).color(p.muted));
+                    if !area {
+                        ui.add_space(16.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(t("Толщина")).size(ui::TEXT_XS).color(p.muted));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let v = format!("{} px", size.round());
+                                ui.label(RichText::new(v).font(ui::mono(ui::TEXT_XS)).color(p.muted));
+                            });
                         });
-                    });
-                    ui.spacing_mut().slider_width = 216.0;
-                    let r = ui.add(egui::Slider::new(&mut size, 1.0..=16.0).show_value(false));
-                    if r.drag_started() || r.clicked() {
-                        size_step = Some((size, true));
-                    } else if r.changed() {
-                        size_step = Some((size, false));
+                        ui.spacing_mut().slider_width = 216.0;
+                        let r = ui.add(egui::Slider::new(&mut size, 1.0..=16.0).show_value(false));
+                        if r.drag_started() || r.clicked() {
+                            size_step = Some((size, true));
+                        } else if r.changed() {
+                            size_step = Some((size, false));
+                        }
                     }
                     if arrow {
                         ui.add_space(16.0);
@@ -1583,6 +1667,10 @@ impl Editor {
                 Err(e) => self.status = e,
             }
         }
+        if let Some(i) = new_shape {
+            self.blur_shape = i;
+            ui::state_set_str("blur-shape", BLUR_SHAPES[i]);
+        }
         if let Some(b) = new_blur {
             self.blur = b;
             let path = ui::config_path();
@@ -1593,7 +1681,7 @@ impl Editor {
             }
             if let Some(i) = self.picked {
                 self.history.change(|d| {
-                    if let Kind::Blur(_, old) = &mut d.elements[i].kind {
+                    if let Kind::Blur(_, old) | Kind::BlurArea(.., old) = &mut d.elements[i].kind {
                         *old = b;
                     }
                 });
@@ -1633,6 +1721,19 @@ impl Editor {
                     actual = ui.add(b).on_hover_text(t("Масштаб 100%")).clicked();
                 });
             });
+        let key = |k| {
+            let shortcut = KeyboardShortcut::new(Modifiers::COMMAND, k);
+            ctx.input_mut(|i| i.consume_shortcut(&shortcut))
+        };
+        let (plus, minus, zero) = (
+            key(Key::Plus) | key(Key::Equals),
+            key(Key::Minus),
+            key(Key::Num0),
+        );
+        if plus || minus || zero {
+            ctx.request_repaint();
+        }
+        (into, out, fit) = (into | plus, out | minus, fit | zero);
         if out || into {
             let step = if into { ZOOM_STEP } else { 1.0 / ZOOM_STEP };
             self.zoom = Some((k * step).clamp(ZOOM_RANGE.0, ZOOM_RANGE.1));
@@ -1664,6 +1765,31 @@ impl Editor {
                     ui.add(egui::Label::new(t).truncate());
                 });
             });
+    }
+
+    /// «Оформление» is on: the export differs from the bare canvas, so say it and offer off.
+    fn style_mark(&mut self, ctx: &egui::Context) {
+        if self.history.doc.style.is_none() {
+            return;
+        }
+        let p = ui::pal(ctx);
+        let mut off = false;
+        egui::Area::new(egui::Id::new("styled-mark"))
+            .anchor(Align2::RIGHT_BOTTOM, vec2(-256.0, -8.0))
+            .order(egui::Order::Middle)
+            .show(ctx, |ui| {
+                Self::panel(ctx, 12, Margin::symmetric(10, 4)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(t("Оформлено")).size(ui::TEXT_S).color(p.soft));
+                        let tip = t("Убрать оформление");
+                        off = ui::ghost_icon(ui, icon::X, 24.0, tip).clicked();
+                    });
+                });
+            });
+        if off {
+            self.history.change(|d| d.style = None);
+            ctx.request_repaint();
+        }
     }
 
     /// Fit-to-window scale, never above one image pixel per physical pixel.
@@ -1715,14 +1841,11 @@ impl Editor {
 
     fn style_panel(&mut self, ui: &mut egui::Ui) {
         let p = ui::pal(ui.ctx());
-        if self.history.doc.style.is_none() {
-            self.history.doc.style = Some(beautify::Style::default());
-        }
-        let Some(mut st) = self.history.doc.style else {
-            self.styling = false;
-            return;
-        };
+        // Opening the panel changes nothing: the style appears with the first choice.
+        let current = self.history.doc.style;
+        let mut st = current.unwrap_or_default();
         let before = st;
+        let mut chosen = false;
         let mut dragging = false;
         let mut started = false;
         let mut done = false;
@@ -1747,8 +1870,8 @@ impl Editor {
                     label(ui, t("Готовые"));
                     let names = [t("Для Twitter"), t("Для презентации"), t("Минимал")];
                     for (name, (_, look)) in names.into_iter().zip(beautify::presets()) {
-                        if preset_row(ui, name, look == st).clicked() {
-                            st = look;
+                        if preset_row(ui, name, current == Some(look)).clicked() {
+                            (st, chosen) = (look, true);
                         }
                     }
                     label(ui, t("Фон"));
@@ -1759,6 +1882,7 @@ impl Editor {
                     };
                     let items = [t("Градиент"), t("Цвет"), t("Размытие")];
                     if let Some(i) = ui::segmented_w(ui, &items, kind, 30.0, Some(216.0)) {
+                        chosen = true;
                         st.back = match i {
                             0 => beautify::Back::Gradient(
                                 beautify::GRADIENTS[0].0,
@@ -1775,6 +1899,7 @@ impl Editor {
                                 for (ga, gb) in beautify::GRADIENTS {
                                     if gradient_swatch(ui, ga, gb, (a, b) == (ga, gb)).clicked() {
                                         st.back = beautify::Back::Gradient(ga, gb);
+                                        chosen = true;
                                     }
                                 }
                             }
@@ -1782,6 +1907,7 @@ impl Editor {
                                 for s in beautify::SOLIDS {
                                     if swatch(ui, s, s == c).clicked() {
                                         st.back = beautify::Back::Solid(s);
+                                        chosen = true;
                                     }
                                 }
                             }
@@ -1793,6 +1919,7 @@ impl Editor {
                         let r = ui.add(egui::Slider::new(v, 0..=max).show_value(false));
                         started |= r.drag_started();
                         dragging |= r.dragged();
+                        chosen |= r.drag_started() || r.changed();
                     };
                     slider(ui, t("Отступ, %"), &mut st.pad, 20);
                     slider(ui, t("Скругление"), &mut st.radius, 40);
@@ -1805,6 +1932,7 @@ impl Editor {
                     };
                     let items = [t("Нет"), "macOS", "Windows"];
                     if let Some(i) = ui::segmented_w(ui, &items, now, 30.0, Some(216.0)) {
+                        chosen = true;
                         st.chrome = [
                             beautify::Chrome::None,
                             beautify::Chrome::Mac,
@@ -1819,6 +1947,7 @@ impl Editor {
                     };
                     let items = [t("Как есть"), "16:9", "1:1"];
                     if let Some(i) = ui::segmented_w(ui, &items, now, 30.0, Some(216.0)) {
+                        chosen = true;
                         st.ratio = [
                             beautify::Ratio::Auto,
                             beautify::Ratio::Wide,
@@ -1836,7 +1965,7 @@ impl Editor {
         if remove {
             self.history.change(|d| d.style = None);
             self.styling = false;
-        } else if st != before {
+        } else if st != before || current.is_none() && chosen {
             if dragging || started {
                 self.history.doc.style = Some(st);
             } else {
@@ -1851,7 +1980,7 @@ impl Editor {
     fn canvas(&mut self, ui: &mut egui::Ui) -> f32 {
         let (w, h) = self.size_px();
         let (iw, ih) = (w as f32, h as f32);
-        let dragging = self.moving.is_some() || self.resizing;
+        let dragging = self.moving.is_some() || self.resizing || self.stretching.is_some();
         let wait = std::time::Duration::from_millis(33).saturating_sub(self.composed_at.elapsed());
         if self.dirty && dragging && !wait.is_zero() && self.tex.is_some() {
             ui.ctx().request_repaint_after(wait);
@@ -1950,8 +2079,29 @@ impl Editor {
         let near_handle = |p: Pt| {
             handle.is_some_and(|h| (h.x - p.x).abs() < 10.0 / k && (h.y - p.y).abs() < 10.0 / k)
         };
+        let grips = self
+            .picked
+            .filter(|_| self.tool == Tool::Select)
+            .and_then(|i| self.history.doc.elements.get(i))
+            .map_or_else(Vec::new, |e| annotate::handles(&e.kind));
+        let grip_at = |p: Pt| {
+            grips
+                .iter()
+                .position(|h| (h.x - p.x).abs() <= 7.0 / k && (h.y - p.y).abs() <= 7.0 / k)
+        };
         let hover_img = resp.hover_pos().map(to_img);
         if resp.hovered()
+            && !panning
+            && let Some(i) = hover_img.and_then(grip_at)
+        {
+            ui.ctx().set_cursor_icon(match (grips.len(), i) {
+                (2, _) => egui::CursorIcon::Grab,
+                (_, 0 | 4) => egui::CursorIcon::ResizeNwSe,
+                (_, 2 | 6) => egui::CursorIcon::ResizeNeSw,
+                (_, 1 | 5) => egui::CursorIcon::ResizeVertical,
+                _ => egui::CursorIcon::ResizeHorizontal,
+            });
+        } else if resp.hovered()
             && !panning
             && self.tool == Tool::Select
             && hover_img.is_some_and(near_handle)
@@ -1993,6 +2143,12 @@ impl Editor {
                 if self.tool == Tool::Select && near_handle(start) {
                     self.history.snapshot();
                     self.resizing = true;
+                } else if let Some(i) = grip_at(start)
+                    && let Some(at) = self.picked
+                {
+                    let from = self.history.doc.elements[at].kind.clone();
+                    self.history.snapshot();
+                    self.stretching = Some((i, from));
                 } else if self.tool == Tool::Select {
                     self.picked = annotate::pick(&self.history.doc, start);
                     if self.picked.is_some() {
@@ -2007,7 +2163,10 @@ impl Editor {
                     Tool::Ellipse => Some(Kind::Ellipse(start, start)),
                     Tool::Pen => Some(Kind::Pen(vec![start])),
                     Tool::Marker => Some(Kind::Marker(vec![start])),
-                    Tool::Pixelate => Some(Kind::Blur(vec![start], self.blur)),
+                    Tool::Pixelate => Some(match self.blur_shape {
+                        0 => Kind::Blur(vec![start], self.blur),
+                        shape => Kind::BlurArea(start, start, shape == 2, self.blur),
+                    }),
                     Tool::Crop => Some(Kind::Pixelate(start, start)),
                     Tool::Redact => Some(Kind::Redact(start, start)),
                     Tool::Spotlight => Some(Kind::Spotlight(start, start)),
@@ -2035,6 +2194,15 @@ impl Editor {
             self.moving = Some(at);
             self.dirty = true;
         }
+        if let Some((i, from)) = &self.stretching
+            && let Some(p) = resp.interact_pointer_pos().map(to_img)
+            && let Some(at) = self.picked
+            && let Some(e) = self.history.doc.elements.get_mut(at)
+        {
+            e.kind = from.clone();
+            annotate::drag_handle(&mut e.kind, *i, p, shift);
+            self.dirty = true;
+        }
         if let (Some(el), Some(p)) = (&mut self.drag, resp.interact_pointer_pos()) {
             let p = to_img(p);
             annotate::drag_to(&mut el.kind, p, shift, 1.5 / k);
@@ -2042,6 +2210,7 @@ impl Editor {
         if resp.drag_stopped() {
             self.moving = None;
             self.resizing = false;
+            self.stretching = None;
             if let Some(el) = self.drag.take() {
                 match (self.tool, el.kind) {
                     (Tool::Crop, Kind::Pixelate(a, b)) => {
@@ -2116,7 +2285,10 @@ impl Editor {
             let r = Rect::from_two_pos(to_scr(a), to_scr(b)).expand(3.0);
             let s = Stroke::new(1.5, ACCENT);
             painter.rect_stroke(r, 4.0, s, StrokeKind::Outside);
-            if let Some(h) = self.text_handle() {
+            for h in annotate::handles(&e.kind)
+                .into_iter()
+                .chain(self.text_handle())
+            {
                 let h = Rect::from_center_size(to_scr(h), vec2(9.0, 9.0));
                 painter.rect(h, 3.0, Color32::WHITE, s, StrokeKind::Outside);
             }
@@ -2521,6 +2693,7 @@ impl eframe::App for Editor {
             self.zoom_pill(&ctx, k);
         }
         self.status_pill(&ctx);
+        self.style_mark(&ctx);
         self.close_modal(&ctx);
         self.reader_modal(&ctx);
         ui::set_busy(self.unsaved() || self.saving.is_some());
@@ -2620,6 +2793,15 @@ fn preview(
                 Color32::from_white_alpha(60),
             );
             painter.add(Shape::line(pts.iter().map(|p| to_scr(*p)).collect(), s));
+        }
+        Kind::BlurArea(a, b, oval, _) => {
+            let r = Rect::from_two_pos(to_scr(*a), to_scr(*b));
+            let fill = Color32::from_white_alpha(60);
+            if *oval {
+                painter.add(Shape::ellipse_filled(r.center(), r.size() / 2.0, fill));
+            } else {
+                painter.rect_filled(r, 0.0, fill);
+            }
         }
         Kind::Marker(pts) => {
             let s = Stroke::new(

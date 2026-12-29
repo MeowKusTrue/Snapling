@@ -8,6 +8,7 @@ use snapling_core::mix::Mix;
 use snapling_core::ocr::resize;
 use snapling_core::studio::{Plan, Seg, Track};
 use snapling_core::studio_comp::{CamFrame, Comp, Moment};
+use snapling_core::track::Area;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -27,6 +28,8 @@ pub struct Job<'a> {
     pub ranges: &'a [(f64, f64)],
     pub speed: f64,
     pub mix: &'a Mix,
+    /// Blurred areas of the recording.
+    pub blurs: &'a [Area],
 }
 
 /// Writes `dst`, or a free name beside it; returns the path and size in bytes. `progress` gets
@@ -87,6 +90,7 @@ pub fn render(
         job.ranges,
         job.speed,
         job.join,
+        job.blurs,
         Some(&fx),
         Some(job.mix),
         progress,
@@ -174,6 +178,7 @@ mod live {
                 ranges: &[(0.0, seconds)],
                 speed: 1.0,
                 mix: &Mix::default(),
+                blurs: &[],
             },
             &dst,
             |_| true,

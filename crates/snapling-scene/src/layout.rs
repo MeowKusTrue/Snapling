@@ -209,6 +209,14 @@ pub(crate) fn loupe_side(s: f32) -> f32 {
     loupe_cell(s) * LOUPE_CELLS as f32
 }
 
+pub(crate) fn place_warning(out: &mut Layout, label: &'static str, mon: Rect, s: f32) {
+    let w = text_w(&fonts().semibold, label, 13.0 * s) + 36.0 * s;
+    let x = mon.left as f32 + (mon.width as f32 - w) / 2.0;
+    let pill = r(x, mon.top as f32 + 24.0 * s, w, 36.0 * s);
+    out.bounds = union(out.bounds, inflate(pill, (24.0 * s).ceil() as i32));
+    out.warn = Some((pill, label));
+}
+
 pub(crate) fn hints(sc: &Scene<'_>) -> &'static [(&'static str, &'static str)] {
     let t = sc.tools.as_ref();
     let painting = t.is_some_and(|t| t.tool.is_some());

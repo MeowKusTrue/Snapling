@@ -53,7 +53,7 @@ pub fn kde_wayland() -> bool {
 
 pub fn kde_unsupported() -> &'static str {
     t(
-        "В KDE/Wayland запись и длинные скриншоты пока не поддерживаются: wf-recorder, grim и wlrctl требуют протоколы wlroots.",
+        "В KDE/Wayland запись и длинные снимки пока не поддерживаются: wf-recorder, grim и wlrctl требуют протоколы wlroots.",
     )
 }
 
@@ -400,7 +400,7 @@ pub fn scroll_down(area: Rect, origin: (i32, i32), scale: f32) -> Result<(), Str
             output("xdotool", &["mousemove", &x.to_string(), &y.to_string()])?;
             output("xdotool", &["click", "--repeat", "3", "5"]).map(|_| ())
         }
-        Desktop::Mac => Err(t("Длинный скриншот здесь не поддерживается").into()),
+        Desktop::Mac => Err(t("Длинный снимок здесь не поддерживается").into()),
     }
 }
 

@@ -13,7 +13,7 @@ impl Control {
                 Button::Qr => n("Прочитать QR-код (Q)"),
                 Button::Pin => n("Закрепить поверх окон (P)"),
                 Button::Record => n("Записать область экрана (G)"),
-                Button::Scroll => n("Длинный скриншот с прокруткой (D)"),
+                Button::Scroll => n("Длинный снимок с прокруткой (D)"),
                 Button::Draw => n("Показать инструменты рисования"),
                 Button::Blur => n("Размыть часть снимка"),
                 Button::Cancel => n("Отменить захват (Esc)"),

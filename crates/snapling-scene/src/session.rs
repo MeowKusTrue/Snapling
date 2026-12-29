@@ -6,7 +6,10 @@ use snapling_core::annotate::{
     self, BlurStyle, DrawStyle, Element, Head, History, Kind, Pt, StepStyle,
 };
 use snapling_core::color::ColorFormat;
-use snapling_core::selection::{Corner, Hit, HoverChain, MIN_SELECTION_PX, Point, Rect, Selection};
+use snapling_core::i18n::t;
+use snapling_core::selection::{
+    Corner, Hit, HoverChain, MIN_SELECTION_PX, Point, Rect, Selection, Side,
+};
 use std::time::{Duration, Instant};
 
 use crate::live::{self, Act, Found, Lang, LangRow, LangsFn, State, View};
@@ -167,6 +170,8 @@ struct Pen {
 const STRETCH_STEP: i32 = 30;
 const STRETCH_GAP: Duration = Duration::from_millis(55);
 const STRETCH_PER_LEVEL: i32 = 180;
+/// How long after the first closing press the second one closes over drawings.
+const CONFIRM: Duration = Duration::from_secs(4);
 
 pub struct Session {
     shot: Shot,
@@ -228,6 +233,10 @@ pub struct Session {
     peek: bool,
     /// The selection holds a QR code.
     qr: bool,
+    /// When closing was asked for while there were drawings.
+    confirm: Option<Instant>,
+    /// Another window has the keyboard while drawings keep the overlay open.
+    away: bool,
     opts: Options,
 }
 
@@ -319,6 +328,8 @@ impl Session {
             copied: false,
             peek: false,
             qr: false,
+            confirm: None,
+            away: false,
             shot,
             opts,
         };
@@ -452,6 +463,15 @@ impl Session {
                 follow: self.opts.follow,
             };
             live::place(&mut lay, &view, sc.monitor, sc.scale);
+        }
+        let note = if self.away {
+            Some(t("Рисунки на месте. Нажми сюда, чтобы продолжить"))
+        } else {
+            self.warning_left()
+                .map(|_| t("Esc ещё раз: пометки пропадут"))
+        };
+        if let Some(note) = note {
+            crate::place_warning(&mut lay, note, sc.cursor_monitor, sc.scale);
         }
         lay
     }
@@ -615,6 +635,7 @@ impl Session {
     }
 
     fn commit(&mut self, el: Element) {
+        self.confirm = None;
         self.pen.history.push(el);
         self.bake();
     }
@@ -787,6 +808,7 @@ impl Session {
                     mut patch,
                     text,
                     same,
+                    ..
                 } => {
                     let (dx, dy) = (r.left.max(0) as f32, r.top.max(0) as f32);
                     annotate::translate(&mut patch.kind, dx, dy);
@@ -978,12 +1000,75 @@ impl Session {
         Step::Stay
     }
 
+    /// Something drawn would be lost by closing.
+    pub fn has_marks(&self) -> bool {
+        !self.pen.history.doc.elements.is_empty()
+            || self.pen.live.is_some()
+            || self.pen.typing.as_ref().is_some_and(|t| !t.1.is_empty())
+    }
+
+    /// How long the warning stays; the window repaints when it runs out.
+    pub fn warning_left(&self) -> Option<Duration> {
+        CONFIRM
+            .checked_sub(self.confirm?.elapsed())
+            .filter(|left| !left.is_zero())
+    }
+
+    /// `true`: the screen changed.
+    pub fn set_away(&mut self, away: bool) -> bool {
+        let changed = self.away != away;
+        self.away = away;
+        self.repaint_all |= changed;
+        changed
+    }
+
+    /// Steps that lose the drawings ask twice.
+    fn guard(&mut self, step: Step) -> Step {
+        let loses = matches!(
+            step,
+            Step::Cancel
+                | Step::Done(
+                    Outcome::Color
+                        | Outcome::ColorAs(_)
+                        | Outcome::Record
+                        | Outcome::Scroll
+                        | Outcome::Follow
+                )
+        );
+        if !loses || !self.has_marks() || self.warning_left().is_some() {
+            return step;
+        }
+        self.confirm = Some(Instant::now());
+        self.repaint_all = true;
+        Step::Stay
+    }
+
+    /// The window was asked to close.
+    pub fn close(&mut self) -> Step {
+        self.guard(Step::Cancel)
+    }
+
+    /// The corner or side a press at `p` pulls. Inside the selection a tool draws over the sides.
+    fn grab(&self, p: Point) -> Option<Hit> {
+        if !self.lasso.is_empty() {
+            return None;
+        }
+        let hit = self.sel.hit(p, self.handle_size(p));
+        let outside = || !self.sel.rect().is_some_and(|r| r.contains(p));
+        match hit {
+            Hit::Corner(_) => Some(hit),
+            Hit::Side(_) if self.pen.tool.is_none() || outside() => Some(hit),
+            _ => None,
+        }
+    }
+
     pub fn press(&mut self, p: Point, mods: Mods) -> Step {
         self.mouse = p;
         self.update_hover(p);
         self.ui_press = true;
         if let Some(c) = crate::button_at(&self.layout, p) {
-            return self.control(c);
+            let step = self.control(c);
+            return self.guard(step);
         }
         // A click beside the open menu only closes it.
         if self.menu.take().is_some() {
@@ -998,16 +1083,17 @@ impl Session {
             return Step::Stay;
         }
         let hs = self.handle_size(p);
-        let corner = self.lasso.is_empty() && matches!(self.sel.hit(p, hs), Hit::Corner(_));
+        let grab = self.grab(p);
+        let corner = matches!(grab, Some(Hit::Corner(_)));
         // A gap or the margin of a panel: nothing under it is meant.
         if !corner && self.on_panel(p) {
             return Step::Stay;
         }
         self.ui_press = false;
         if self.pen.picker && self.pen.tool.is_none() {
-            return Step::Done(Outcome::Color);
+            return self.guard(Step::Done(Outcome::Color));
         }
-        if let Some(tool) = self.pen.tool.filter(|_| !corner) {
+        if let Some(tool) = self.pen.tool.filter(|_| grab.is_none()) {
             self.pen_down(tool, p);
         } else if self.pen.lasso_mode && self.pen.tool.is_none() {
             self.stroke = vec![pen_point(p)];
@@ -1022,7 +1108,8 @@ impl Session {
         let lay = &self.layout;
         let live = lay.live.as_ref();
         let (panel, menu) = (live.map(|l| l.rect), live.and_then(|l| l.menu));
-        [lay.toolbar, lay.strip, lay.options, panel, menu]
+        let note = lay.warn.map(|w| w.0);
+        [lay.toolbar, lay.strip, lay.options, panel, menu, note]
             .iter()
             .flatten()
             .any(|r| r.contains(p))
@@ -1109,7 +1196,7 @@ impl Session {
         };
         let instant = self.opts.instant.then_some(Outcome::Copy);
         match self.opts.auto.or(instant).filter(|_| selected) {
-            Some(out) => Step::Done(out),
+            Some(out) => self.guard(Step::Done(out)),
             None => Step::Stay,
         }
     }
@@ -1117,7 +1204,7 @@ impl Session {
     /// Right button: takes the selection back; with none left, closes.
     pub fn cancel_click(&mut self) -> Step {
         if self.sel.rect().is_none() && self.lasso.is_empty() && self.stroke.is_empty() {
-            return Step::Cancel;
+            return self.guard(Step::Cancel);
         }
         self.sel = Selection::new(self.shot.width as i32, self.shot.height as i32);
         self.lasso.clear();
@@ -1221,14 +1308,23 @@ impl Session {
                 self.sel.set_rect(r);
             }
         }
-        self.key_step(key, mods)
+        let step = self.key_step(key, mods);
+        self.guard(step)
     }
 
-    /// Enter or Ctrl+C with drawings and nothing selected: the monitor under the cursor.
-    fn copy_monitor(&mut self) -> Step {
-        let monitor = self.monitor_at(self.mouse).0;
+    /// Copy or Save with drawings and nothing selected: the monitor of the newest drawing.
+    fn take_monitor(&mut self, out: Outcome) -> Step {
+        let newest = self.pen.history.doc.elements.last();
+        let at = newest.map_or(self.mouse, |e| {
+            let (a, b) = annotate::bounds(e);
+            Point {
+                x: ((a.x + b.x) / 2.0) as i32,
+                y: ((a.y + b.y) / 2.0) as i32,
+            }
+        });
+        let monitor = self.monitor_at(at).0;
         self.sel.set_rect(monitor);
-        Step::Done(Outcome::Copy)
+        Step::Done(out)
     }
 
     fn key_step(&mut self, key: Key, mods: Mods) -> Step {
@@ -1253,8 +1349,9 @@ impl Session {
             Key::Escape if self.pen.tool.take().is_some() => Step::Stay,
             Key::Escape => Step::Cancel,
             Key::Enter if confirmed => Step::Done(Outcome::Copy),
-            Key::Enter if drawn => self.copy_monitor(),
-            Key::Char('c' | 'C') if drawn && mods.ctrl => self.copy_monitor(),
+            Key::Enter if drawn => self.take_monitor(Outcome::Copy),
+            Key::Char('c' | 'C') if drawn && mods.ctrl => self.take_monitor(Outcome::Copy),
+            Key::Char('s' | 'S') if drawn => self.take_monitor(Outcome::Save),
             Key::Left | Key::Right | Key::Up | Key::Down if confirmed && self.lasso.is_empty() => {
                 let (dx, dy) = match key {
                     Key::Left => (-step, 0),
@@ -1342,18 +1439,58 @@ impl Session {
         if self.rail_grab.is_some() || self.layout.grip.is_some_and(|g| g.contains(p)) {
             return Pointer::Move;
         }
-        let hit = if self.lasso.is_empty() {
-            self.sel.hit(p, self.handle_size(p))
-        } else {
-            Hit::Outside
-        };
-        match (self.pen.tool, hit) {
-            (_, Hit::Corner(Corner::Nw | Corner::Se)) => Pointer::ResizeNwSe,
-            (_, Hit::Corner(_)) => Pointer::ResizeNeSw,
+        let inside = self.lasso.is_empty() && self.sel.hit(p, self.handle_size(p)) == Hit::Inside;
+        match (self.pen.tool, self.grab(p)) {
+            (_, Some(Hit::Corner(Corner::Nw | Corner::Se))) => Pointer::ResizeNwSe,
+            (_, Some(Hit::Corner(_))) => Pointer::ResizeNeSw,
+            (_, Some(Hit::Side(Side::Left | Side::Right))) => Pointer::ResizeEw,
+            (_, Some(Hit::Side(_))) => Pointer::ResizeNs,
             (Some(Tool::Text), _) => Pointer::Text,
-            (None, Hit::Inside) if !self.pen.lasso_mode => Pointer::Move,
+            (None, _) if inside && !self.pen.lasso_mode => Pointer::Move,
             _ => Pointer::Cross,
         }
+    }
+
+    /// The finished selection within the shot.
+    fn picked(&self) -> Option<Rect> {
+        let r = self.sel.rect().filter(|_| self.sel.confirmed())?;
+        let r = clip(r, self.bounds());
+        (r.width > 0 && r.height > 0).then_some(r)
+    }
+
+    /// Rows of `r` out of a frame as wide as the shot.
+    fn cut(&self, frame: &[u8], r: Rect) -> Vec<u8> {
+        let row = self.shot.width as usize * 4;
+        let mut out = Vec::with_capacity(r.width as usize * r.height as usize * 4);
+        for y in r.top..r.bottom() {
+            let at = y as usize * row + r.left as usize * 4;
+            out.extend_from_slice(&frame[at..at + r.width as usize * 4]);
+        }
+        out
+    }
+
+    /// For the editor, after `result`: the selection without the drawings, and them apart in its
+    /// coordinates. `None`: the result is all there is, as with nothing drawn or a lasso.
+    pub fn layers(&self) -> Option<(Vec<u8>, Vec<Element>)> {
+        let r = self.picked().filter(|_| self.lasso.is_empty())?;
+        let mut all: Vec<Element> = self
+            .patches
+            .iter()
+            .chain(&self.pen.history.doc.elements)
+            .cloned()
+            .collect();
+        for e in &mut all {
+            annotate::translate(&mut e.kind, -r.left as f32, -r.top as f32);
+        }
+        // What lies wholly outside must not travel into the project, its text least of all.
+        all.retain(|e| {
+            let (a, b) = annotate::bounds(e);
+            a.x < r.width as f32 && a.y < r.height as f32 && b.x > 0.0 && b.y > 0.0
+        });
+        if all.is_empty() {
+            return None;
+        }
+        Some((self.cut(&self.shot.bgra, r), all))
     }
 
     /// The picture an outcome works on.
@@ -1377,23 +1514,14 @@ impl Session {
                 bgra: self.annot[at..at + 4].to_vec(),
             });
         }
-        let r = self.sel.rect().filter(|_| self.sel.confirmed())?;
-        let (x0, y0) = (r.left.max(0), r.top.max(0));
-        let (x1, y1) = (r.right().min(w), r.bottom().min(h));
-        if x1 <= x0 || y1 <= y0 {
-            return None;
-        }
-        let (cw, ch) = ((x1 - x0) as u32, (y1 - y0) as u32);
-        let row = w as usize * 4;
+        let r = self.picked()?;
+        let (x0, y0) = (r.left, r.top);
+        let (cw, ch) = (r.width as u32, r.height as u32);
         let bare = matches!(out, Outcome::Text | Outcome::Translate) && !self.patches.is_empty();
         if bare {
             self.bake_with(false);
         }
-        let mut bgra = Vec::with_capacity((cw * ch * 4) as usize);
-        for y in y0..y1 {
-            let at = y as usize * row + x0 as usize * 4;
-            bgra.extend_from_slice(&self.annot[at..at + cw as usize * 4]);
-        }
+        let mut bgra = self.cut(&self.annot, r);
         if bare {
             self.bake();
         }
@@ -1427,6 +1555,8 @@ pub enum Pointer {
     Text,
     ResizeNwSe,
     ResizeNeSw,
+    ResizeEw,
+    ResizeNs,
 }
 
 #[cfg(test)]
@@ -1515,6 +1645,7 @@ mod tests {
             blocks: 2,
         };
         let block = |patch| Found::Block {
+            at: [0; 4],
             patch,
             text: "Привет".into(),
             same: false,
@@ -1571,6 +1702,7 @@ mod tests {
             ("ru", Act::Read, false)
         );
         let block = |y: f32, text: &str| Found::Block {
+            at: [0; 4],
             patch: Element {
                 kind: Kind::Patch(
                     Pt { x: 0.0, y },
@@ -2121,6 +2253,72 @@ mod tests {
         assert_eq!(s.cancel_click(), Step::Stay);
         assert_eq!(s.sel.rect(), None);
         assert_eq!(s.cancel_click(), Step::Cancel);
+    }
+
+    #[test]
+    fn closing_over_drawings_asks_twice() {
+        let mut s = session(Options::default());
+        s.key(Key::Char('3'), NONE);
+        drag(&mut s, pt(20, 30), pt(120, 80));
+        s.key(Key::Escape, NONE);
+        assert!(s.has_marks(), "losing focus keeps the overlay");
+        assert_eq!(s.key(Key::Escape, NONE), Step::Stay);
+        assert!(s.warning_left().is_some());
+        assert_eq!(s.cancel_click(), Step::Cancel);
+        s.confirm = None;
+        assert_eq!(s.key(Key::Char('i'), NONE), Step::Stay);
+        assert_eq!(s.key(Key::Char('s'), NONE), Step::Done(Outcome::Save));
+        for key in ['g', 'd'] {
+            s.confirm = None;
+            assert_eq!(s.key(Key::Char(key), NONE), Step::Stay, "{key}");
+        }
+        assert_eq!(s.key(Key::Char('g'), NONE), Step::Done(Outcome::Record));
+    }
+
+    #[test]
+    fn save_without_a_selection_takes_the_monitor_of_the_drawings() {
+        let half = |left| Rect {
+            left,
+            top: 0,
+            width: 200,
+            height: 300,
+        };
+        let mut s = session(Options {
+            monitors: vec![(half(0), 1.0), (half(200), 1.0)],
+            ..Options::default()
+        });
+        s.commit(Element {
+            kind: Kind::Rect(Pt { x: 250.0, y: 50.0 }, Pt { x: 300.0, y: 90.0 }),
+            color: [0; 3],
+            size: 2.0,
+        });
+        s.moved(pt(10, 10), NONE);
+        assert_eq!(s.key(Key::Char('s'), NONE), Step::Done(Outcome::Save));
+        assert_eq!(s.sel.rect(), Some(half(200)));
+    }
+
+    #[test]
+    fn the_editor_gets_drawings_apart_in_crop_coordinates() {
+        let mut s = session(Options::default());
+        drag(&mut s, pt(20, 30), pt(220, 180));
+        assert!(s.layers().is_none());
+        s.commit(Element {
+            kind: Kind::Rect(Pt { x: 50.0, y: 60.0 }, Pt { x: 90.0, y: 100.0 }),
+            color: [255, 0, 0],
+            size: 4.0,
+        });
+        s.commit(Element {
+            kind: Kind::Text(Pt { x: 300.0, y: 250.0 }, "secret".into(), "", None),
+            color: [255, 0, 0],
+            size: 4.0,
+        });
+        let (bgra, elements) = s.layers().expect("layers");
+        assert_eq!(elements.len(), 1, "the text outside stays behind");
+        assert_eq!(bgra, [10, 20, 30, 255].repeat(200 * 150));
+        assert_eq!(
+            elements[0].kind,
+            Kind::Rect(Pt { x: 30.0, y: 30.0 }, Pt { x: 70.0, y: 70.0 })
+        );
     }
 
     #[test]

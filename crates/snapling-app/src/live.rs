@@ -360,6 +360,7 @@ fn translate(look: &Lookup, seen: Option<&mut Seen>, tell: Tell, stop: Stop) -> 
         };
         let same = text.trim() == source;
         tell(Found::Block {
+            at: placing.area(i),
             patch: placing.put(i, &text),
             text: text.trim().into(),
             same,

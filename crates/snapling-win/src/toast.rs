@@ -206,6 +206,8 @@ pub fn show(img: Option<Image>, kind: ToastKind, title: String, sub: String, on_
         return;
     }
     let sub: String = sub.chars().take(200).collect();
+    // Undoes `warn_recording`.
+    set_hidden_from_capture(HIDDEN.load(Ordering::Relaxed));
     let scale = move_to(hwnd, kind, &title, &sub);
     STATE.with(|s| {
         *s.borrow_mut() = Some(State {
@@ -272,7 +274,14 @@ fn drag_out(hwnd: HWND) {
 fn arm(hwnd: HWND, kind: ToastKind) {
     unsafe {
         match kind {
-            ToastKind::Error { .. } | ToastKind::Memory(_) => {}
+            ToastKind::Error { .. }
+            | ToastKind::Memory(_)
+            | ToastKind::NotCopied
+            | ToastKind::Uploaded => {}
+            // Time to take the recording back.
+            ToastKind::Deleted => {
+                SetTimer(Some(hwnd), 1, 30_000, None);
+            }
             ToastKind::Progress { .. } => {
                 SetTimer(Some(hwnd), 2, 150, None);
             }
@@ -340,14 +349,34 @@ pub fn warn(title: String, key: String) {
     show(None, ToastKind::Warn, title, key, Box::new(|_, _| {}));
 }
 
+/// «Not now» while recording: said on screen, kept out of the video.
+pub fn warn_recording(title: String, key: String) {
+    warn(title, key);
+    let _ = unsafe { SetWindowDisplayAffinity(HWND_TOAST.get(), WDA_EXCLUDEFROMCAPTURE) };
+}
+
 /// Work of `export`: its percent and cancel; `img` is the frame of the video card it came from.
 pub fn progress(img: Option<Image>, title: String, sub: String) {
+    progress_with(
+        img,
+        title,
+        sub,
+        Box::new(|action, _| {
+            if action == ToastAction::Cancel {
+                crate::export::CANCEL.store(true, Ordering::Relaxed);
+            }
+        }),
+    );
+}
+
+/// The same card for other work, which cancels in its own way.
+pub fn progress_with(img: Option<Image>, title: String, sub: String, on_click: OnClick) {
     crate::export::PROGRESS.store(0, Ordering::Relaxed);
     let kind = ToastKind::Progress {
         pct: None,
         clip: img.is_some(),
     };
-    show(img, kind, title, sub, Box::new(|_, _| {}));
+    show(img, kind, title, sub, on_click);
 }
 
 pub fn is_open() -> bool {
@@ -623,13 +652,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             if progress && action.is_none() {
                 return LRESULT(0);
             }
-            match action {
-                Some(ToastAction::More) => {
-                    toggle_more(hwnd);
-                    return LRESULT(0);
-                }
-                Some(ToastAction::Cancel) => crate::export::CANCEL.store(true, Ordering::Relaxed),
-                _ => {}
+            if action == Some(ToastAction::More) {
+                toggle_more(hwnd);
+                return LRESULT(0);
             }
             let taken = STATE.with(|s| s.borrow_mut().take());
             unsafe {

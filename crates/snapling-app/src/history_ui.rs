@@ -1,6 +1,7 @@
 //! Gallery page of the app window: a grid of shots, a panel for the selected one and a view
 //! over the whole page.
 
+use crate::photo_ui::Photo;
 use crate::ui;
 use eframe::egui::{
     self, ColorImage, Frame, Key, Margin, Rect, RichText, Sense, TextEdit, TextureHandle,
@@ -29,6 +30,7 @@ fn thumbs_dir() -> PathBuf {
     crate::app_dir(env).join("thumbs")
 }
 
+#[derive(Clone)]
 pub struct Hooks {
     pub file: PathBuf,
     /// Current local time as `history::time_string`.
@@ -47,8 +49,122 @@ pub struct Hooks {
     pub pin: fn(&Path) -> Result<(), String>,
     /// Text of a saved shot, by the engine from the settings. Blocks.
     pub recognize: fn(&Path) -> Result<String, String>,
+    /// Uploads the shot: the link, or nothing when the user said no. Blocks. `None` for a
+    /// system without it.
+    pub link: Option<LinkFile>,
+    /// Whether a place to upload to is chosen in the settings.
+    pub link_on: fn() -> bool,
+    /// A smaller copy of a video, or a GIF of it. Blocks.
+    pub export: Option<ExportFile>,
+    /// Size of the smaller copy, from the settings.
+    pub share_mb: fn() -> u32,
+    /// Sends files to the recycle bin.
+    pub trash: fn(&[String]) -> Result<(), String>,
     /// Shots folder from the config, opened by the header button.
     pub open_folder: fn(),
+}
+
+/// Takes in what a job made; the line to say.
+fn settle(hooks: &Hooks, done: Done) -> Result<String, String> {
+    match done {
+        Done::Text(..) => Ok(String::new()),
+        Done::Said(res) => res,
+        Done::Link(res) => res.and_then(|url| match url {
+            Some(url) => (hooks.copy_text)(&url).map(|()| t("Ссылка скопирована").to_string()),
+            None => Ok(String::new()),
+        }),
+        Done::Made(from, res) => res.and_then(|path| {
+            let size = (from.width, from.height);
+            let name = path.to_string_lossy();
+            let new = Entry::new((hooks.now)(), &name, size, &from.app, "record", "");
+            history::append(&hooks.file, &new)?;
+            (hooks.copy_file)(&path)?;
+            Ok(t("Готово, файл в буфере и в галерее").to_string())
+        }),
+    }
+}
+
+/// A job that was running when the window closed.
+static LEFT: Mutex<Option<(Hooks, Receiver<Done>)>> = Mutex::new(None);
+
+impl Drop for History {
+    fn drop(&mut self) {
+        if let (Some(job), Ok(mut left)) = (self.job.take(), LEFT.lock()) {
+            *left = Some((self.hooks.clone(), job));
+        }
+    }
+}
+
+/// After the window is gone: a copy, a GIF or an upload begun in it is brought to its end.
+pub fn finish() {
+    let left = LEFT.lock().ok().and_then(|mut l| l.take());
+    if let Some((hooks, job)) = left
+        && let Ok(done) = job.recv()
+        && let Err(e) = settle(&hooks, done)
+    {
+        tracing::error!("gallery job: {e}");
+    }
+}
+
+fn blur_left() -> String {
+    t("Размытие ещё не в файле. Сохрани видео в студии").into()
+}
+
+type Deed = (fn(usize) -> Act, &'static str, String);
+
+/// What a background job of the gallery ends with.
+enum Done {
+    Text(Entry, Result<String, String>),
+    /// The line to say; empty says nothing.
+    Said(Result<String, String>),
+    Link(Result<Option<String>, String>),
+    Made(Entry, Result<PathBuf, String>),
+}
+
+const TILE_H: f32 = 52.0;
+const TILE_GAP: f32 = 7.0;
+
+/// Button with a glyph over its name.
+fn tile(ui: &mut egui::Ui, glyph: &str, label: &str, width: f32) -> egui::Response {
+    let p = ui::pal(ui.ctx());
+    let (rect, r) = ui.allocate_exact_size(vec2(width, TILE_H), Sense::click());
+    let on = ui.is_enabled();
+    let fill = if on && r.hovered() { p.ghost } else { p.tone };
+    ui.painter().rect_filled(rect, 10.0, fill);
+    let color = if on {
+        p.tone_text
+    } else {
+        p.tone_text.gamma_multiply(0.5)
+    };
+    ui.painter().text(
+        pos2(rect.center().x, rect.top() + 18.0),
+        egui::Align2::CENTER_CENTER,
+        glyph,
+        ui::icon_font(ui::TEXT_M),
+        color,
+    );
+    let fit = |px| {
+        ui.painter()
+            .layout_no_wrap(label.into(), ui::semi(px), color)
+    };
+    let mut name = fit(ui::TEXT_XS);
+    if name.size().x > width - 6.0 {
+        name = fit(ui::TEXT_XS * (width - 6.0) / name.size().x);
+    }
+    let at = pos2(rect.center().x, rect.top() + 38.0) - name.size() / 2.0;
+    ui.painter().galley(at, name, color);
+    ui::focus_ring(ui, &r, rect, 10.0);
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, on, label));
+    r
+}
+
+/// Line of a menu.
+fn row(ui: &mut egui::Ui, glyph: &str, name: &str) -> bool {
+    let r = ui::menu_row(ui, glyph, name);
+    if r.clicked() {
+        ui.close();
+    }
+    r.clicked()
 }
 
 const CARD_H: f32 = 178.0;
@@ -63,6 +179,8 @@ const THUMB_SIDE: u32 = 480;
 /// Previews kept in the GPU, about 200 MB; the ones on screen come back on the next frame.
 const MAX_PICTURES: usize = 400;
 
+pub type LinkFile = fn(&Path) -> Result<Option<String>, String>;
+pub type ExportFile = fn(&Path, bool) -> Result<PathBuf, String>;
 /// `true`: some window took the file.
 pub type DragFile = fn(&Path) -> Result<bool, String>;
 type Picture = (String, Option<ColorImage>, Option<f64>);
@@ -403,6 +521,8 @@ fn studio_of(cache: &mut HashMap<String, bool>, path: &str) -> bool {
 pub enum Wish {
     Settings,
     About,
+    /// «Ссылка» with no place to upload to.
+    Upload,
 }
 
 fn modified(path: &Path) -> Option<SystemTime> {
@@ -460,8 +580,14 @@ pub struct History {
     wish: Option<Wish>,
     /// A file being dragged out: handed over after the frame is drawn.
     drag: Option<String>,
-    /// Recognized text of a shot, while recognition runs.
-    reading: Option<Receiver<(Entry, Result<String, String>)>>,
+    /// The job running in the background: one at a time.
+    job: Option<Receiver<Done>>,
+    share_mb: u32,
+    /// The shot being translated in the big view, by its file.
+    photo: Option<(String, Photo)>,
+    ctx: egui::Context,
+    /// The entry the tag is being typed for.
+    tag_for: Option<Entry>,
 }
 
 enum Act {
@@ -474,16 +600,34 @@ enum Act {
     Cut(usize),
     Read(usize),
     Remove(usize),
+    /// Out of the gallery and the file to the recycle bin.
+    Trash(usize),
+    Translate(usize),
+    Link(usize),
+    Qr(usize),
+    Path(usize),
+    Shrink(usize),
+    Gif(usize),
     Fav(usize),
     Tag(usize, String),
     Untag(usize, String),
+}
+
+impl Act {
+    /// Goes on in the background, so not two at once.
+    fn is_slow(&self) -> bool {
+        matches!(
+            self,
+            Self::Read(_) | Self::Link(_) | Self::Qr(_) | Self::Shrink(_) | Self::Gif(_)
+        )
+    }
 }
 
 impl History {
     pub fn new(hooks: Hooks, open: fn(&Path), ctx: egui::Context) -> Self {
         let (ask, wrx) = channel();
         let (wtx, got) = channel();
-        let worker = ctx.clone();
+        let (worker, kept) = (ctx.clone(), ctx.clone());
         let cancel = Cancel::default();
         let worker_cancel = cancel.clone();
         std::thread::spawn(move || pictures(wrx, wtx, Some(THUMB_SIDE), worker, worker_cancel));
@@ -491,6 +635,7 @@ impl History {
         let (wtx, got_full) = channel();
         std::thread::spawn(move || pictures(wrx, wtx, None, ctx, Cancel::default()));
         let stamp = modified(&hooks.file);
+        let share_mb = (hooks.share_mb)();
         let mut entries = history::load(&hooks.file);
         entries.reverse();
         Self {
@@ -532,7 +677,11 @@ impl History {
             columns: 1,
             wish: None,
             drag: None,
-            reading: None,
+            job: None,
+            share_mb,
+            photo: None,
+            ctx: kept,
+            tag_for: None,
         }
     }
 
@@ -566,7 +715,7 @@ impl History {
                     .map(|l| (l.y, self.entries[visible[l.cells.start].0].clone()))
             })
             .flatten();
-        let selected = self.selected.map(|i| self.entries[i].clone());
+        let selected = self.selected.and_then(|i| self.entries.get(i).cloned());
         self.entries = history::load(&self.hooks.file);
         self.entries.reverse();
         self.studio.retain(|_, studio| *studio);
@@ -713,14 +862,32 @@ impl History {
                 f.1 = img.map(|i| ctx.load_texture("full", i, TextureOptions::LINEAR));
             }
         }
-        if let Some((entry, res)) = self.reading.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.reading = None;
-            self.status = match res {
-                Ok(text) if text.trim().is_empty() => t("Текста на снимке нет").into(),
-                Ok(text) => self.keep_text(&entry, text),
-                Err(e) => tf("Не получилось: {e}", &[("e", &e)]),
+        if let Some(done) = self.job.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.job = None;
+            let said = match done {
+                Done::Text(entry, res) => res.map(|text| {
+                    if text.trim().is_empty() {
+                        t("Текста на снимке нет").into()
+                    } else {
+                        self.keep_text(&entry, text)
+                    }
+                }),
+                done => settle(&self.hooks, done),
             };
+            self.status = said.unwrap_or_else(|e| tf("Не получилось: {e}", &[("e", &e)]));
         }
+    }
+
+    fn start(&mut self, say: &str, work: impl FnOnce() -> Done + Send + 'static) -> String {
+        if self.job.is_some() {
+            return t("Подожди, ещё не закончено прошлое").into();
+        }
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+        });
+        self.job = Some(rx);
+        say.to_string()
     }
 
     fn keep_text(&mut self, entry: &Entry, text: String) -> String {
@@ -755,6 +922,7 @@ impl History {
                 }
                 return;
             }
+            Act::Copy(i) if Self::unblurred(&self.entries[i].path) => Ok(blur_left()),
             Act::Copy(i) => {
                 let e = &self.entries[i];
                 let r = if e.path.is_empty() {
@@ -787,27 +955,83 @@ impl History {
                 .map(|_| String::new())
                 .map_err(|e| e.to_string()),
             Act::Read(i) => {
-                let entry = self.entries[i].clone();
-                let run = self.hooks.recognize;
-                let (tx, rx) = channel();
-                std::thread::spawn(move || {
+                let (entry, run) = (self.entries[i].clone(), self.hooks.recognize);
+                Ok(self.start(t("Распознаю…"), move || {
                     let res = run(Path::new(&entry.path));
-                    let _ = tx.send((entry, res));
-                });
-                self.reading = Some(rx);
-                Ok(t("Распознаю…").to_string())
+                    Done::Text(entry, res)
+                }))
             }
-            Act::Remove(i) => history::remove(&self.hooks.file, &self.entries[i]).map(|()| {
-                if let Some(f) =
-                    storage::thumb_cache_file(&thumbs_dir(), Path::new(&self.entries[i].path))
-                {
-                    let _ = std::fs::remove_file(f.with_extension("sec"));
-                    let _ = std::fs::remove_file(f);
+            Act::Translate(i) => {
+                let path = self.entries[i].path.clone();
+                if self.photo.take().is_none_or(|p| p.0 != path) {
+                    let file = PathBuf::from(&path);
+                    let photo = Photo::new(&self.ctx, move || storage::load_bgra(&file));
+                    self.photo = Some((path, photo));
+                    (self.big, self.selected) = (true, Some(i));
                 }
-                self.entries.remove(i);
-                self.big = false;
-                t("Убрано из галереи, файл на месте").to_string()
-            }),
+                return;
+            }
+            Act::Link(i) => {
+                if !(self.hooks.link_on)() {
+                    self.wish = Some(Wish::Upload);
+                    return;
+                }
+                let path = self.entries[i].path.clone();
+                match self.hooks.link {
+                    Some(run) => Ok(self.start(t("Загружаю…"), move || {
+                        Done::Link(run(Path::new(&path)))
+                    })),
+                    None => return,
+                }
+            }
+            Act::Qr(i) => {
+                let path = self.entries[i].path.clone();
+                Ok(self.start(t("Ищу QR-код…"), move || {
+                    let found = storage::load_bgra(Path::new(&path))
+                        .and_then(|(px, w, h)| crate::qr_ui::spawn(&px, w, h));
+                    Done::Said(found.map(|()| String::new()))
+                }))
+            }
+            Act::Shrink(i) | Act::Gif(i) => {
+                let gif = matches!(act, Act::Gif(_));
+                let entry = self.entries[i].clone();
+                match self.hooks.export {
+                    Some(run) => {
+                        let say = if gif {
+                            t("Делаю GIF…").to_string()
+                        } else {
+                            tf("Сжимаю до {n} МБ…", &[("n", &self.share_mb)])
+                        };
+                        Ok(self.start(&say, move || {
+                            let res = run(Path::new(&entry.path), gif);
+                            Done::Made(entry, res)
+                        }))
+                    }
+                    None => return,
+                }
+            }
+            Act::Path(i) => (self.hooks.copy_text)(&self.entries[i].path)
+                .map(|()| t("Путь скопирован").to_string()),
+            Act::Trash(i) => {
+                let file = PathBuf::from(&self.entries[i].path);
+                let mut all = vec![file.clone(), snapling_core::project::path_for(&file)];
+                all.extend(snapling_core::studio::side_files(&file));
+                let all: Vec<String> = all
+                    .iter()
+                    .filter(|p| p.is_file())
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
+                let gone = if all.is_empty() {
+                    Ok(())
+                } else {
+                    (self.hooks.trash)(&all)
+                };
+                gone.and_then(|()| self.forget(i))
+                    .map(|()| t("Файл в корзине").to_string())
+            }
+            Act::Remove(i) => self
+                .forget(i)
+                .map(|()| t("Убрано из галереи, файл на месте").to_string()),
             Act::Fav(i) => {
                 let on = !self.entries[i].fav;
                 self.write(i, |e| e.fav = on)
@@ -825,6 +1049,28 @@ impl History {
             }
         };
         self.status = res.unwrap_or_else(|e| tf("Не получилось: {e}", &[("e", &e)]));
+    }
+
+    /// The file still shows what was covered in the studio.
+    fn unblurred(path: &str) -> bool {
+        is_mp4(path) && !snapling_core::track::load(Path::new(path)).is_ok_and(|a| a.is_empty())
+    }
+
+    fn forget(&mut self, i: usize) -> Result<(), String> {
+        history::remove(&self.hooks.file, &self.entries[i])?;
+        let path = Path::new(&self.entries[i].path);
+        if let Some(f) = storage::thumb_cache_file(&thumbs_dir(), path) {
+            let _ = std::fs::remove_file(f.with_extension("sec"));
+            let _ = std::fs::remove_file(f);
+        }
+        self.entries.remove(i);
+        // The next one takes the place of the removed; the others stay chosen.
+        if let Some(s) = self.selected {
+            let s = if i < s { s - 1 } else { s };
+            self.selected = self.entries.len().checked_sub(1).map(|last| s.min(last));
+        }
+        self.big = false;
+        Ok(())
     }
 
     /// Changes an entry in the file and here.
@@ -863,7 +1109,7 @@ impl History {
             "window" => t("Окно"),
             "ocr" => t("Текст"),
             "record" => t("Запись"),
-            "long" => t("Длинный скриншот"),
+            "long" => t("Длинный снимок"),
             _ => t("Область"),
         }
         .to_string()
@@ -1057,7 +1303,11 @@ impl History {
         let ctx = ui.ctx().clone();
         let p = ui::pal(&ctx);
         let e = self.entries[index].clone();
-        let r = ui.interact(rect, ui.id().with(("card", index)), Sense::click_and_drag());
+        let r = ui.interact(
+            rect,
+            ui.id().with(("card", &e.time, &e.path, &e.kind)),
+            Sense::click_and_drag(),
+        );
         if r.drag_started_by(egui::PointerButton::Primary) && !e.path.is_empty() {
             self.drag = Some(e.path.clone());
         }
@@ -1146,7 +1396,9 @@ impl History {
         if self.selected == Some(index) {
             ui::crop_corners(ui.painter(), rect);
         }
-        if fav {
+        if let Some(act) = self.context_menu(&r, index) {
+            Some(act)
+        } else if fav {
             Some(Act::Fav(index))
         } else if r.double_clicked() {
             Some(Act::Big(index))
@@ -1155,88 +1407,129 @@ impl History {
         }
     }
 
-    fn actions(&self, ui: &mut egui::Ui, index: usize, act: &mut Option<Act>) {
-        let e = &self.entries[index];
-        let w = ui.available_width();
-        let half = (w - 8.0) / 2.0;
-        let cut = self.cuttable.get(&e.path) == Some(&true);
-        let studio = cut && self.studio.get(&e.path) == Some(&true);
-        let button = |ui: &mut egui::Ui, label: &str, width: f32| {
-            ui::tone(ui, label, Some(width), 38.0).clicked()
-        };
-        let remove = |ui: &mut egui::Ui, width: f32| {
-            ui::tone(ui, t("Убрать"), Some(width), 38.0)
-                .on_hover_text(t("Файл на диске остаётся"))
-                .clicked()
-        };
-        let main = if studio {
-            t("Открыть в студии")
+    /// Everything that can be done with an entry besides copying: the panel, the big view and
+    /// the right click all show this list.
+    fn deeds(&mut self, index: usize) -> Vec<Deed> {
+        let e = self.entries[index].clone();
+        if e.path.is_empty() {
+            return Vec::new();
+        }
+        let kind = kind_of(&e);
+        let mut v: Vec<Deed> = Vec::new();
+        if kind == Kind::Photo {
+            v.push((Act::Edit, icon::PENCIL_SIMPLE, t("Изменить").into()));
+            v.push((Act::Read, icon::TEXT_T, t("Текст").into()));
+            v.push((Act::Translate, icon::TRANSLATE, t("Перевести").into()));
+            v.push((Act::Pin, icon::PUSH_PIN, t("Закрепить").into()));
+            if self.hooks.link.is_some() {
+                v.push((Act::Link, icon::LINK_SIMPLE, t("Ссылка").into()));
+            }
+            v.push((Act::Qr, icon::QR_CODE, t("QR-код").into()));
         } else {
-            t("Копировать")
-        };
-        if ui::primary(ui, main, Some(w), 40.0).clicked() {
-            *act = Some(if studio {
-                Act::Cut(index)
+            v.push((Act::Big, icon::PLAY, t("Смотреть").into()));
+        }
+        if kind == Kind::Video && self.can_cut(&e) {
+            if !self.is_studio(&e) {
+                v.push((Act::Cut, icon::SCISSORS, t("Обрезать").into()));
+            }
+            if self.hooks.export.is_some() {
+                let small = tf("До {n} МБ", &[("n", &self.share_mb)]);
+                v.push((Act::Shrink, icon::ARROWS_IN_SIMPLE, small));
+                v.push((Act::Gif, icon::GIF, "GIF".into()));
+            }
+        }
+        v.push((Act::Reveal, icon::FOLDER_OPEN, t("В папке").into()));
+        v.push((Act::Path, icon::CLIPBOARD_TEXT, t("Путь").into()));
+        v
+    }
+
+    /// «Убрать…»: from the gallery alone or with the file.
+    fn remove_menu(&self, r: &egui::Response, index: usize, act: &mut Option<Act>) {
+        egui::Popup::menu(r).show(|ui| {
+            ui.set_min_width(230.0);
+            Self::remove_rows(ui, index, act);
+        });
+    }
+
+    fn remove_rows(ui: &mut egui::Ui, index: usize, act: &mut Option<Act>) {
+        if row(ui, icon::EYE_SLASH, t("Только из галереи")) {
+            *act = Some(Act::Remove(index));
+        }
+        if row(ui, icon::TRASH, t("Вместе с файлом в корзину")) {
+            *act = Some(Act::Trash(index));
+        }
+    }
+
+    fn context_menu(&mut self, r: &egui::Response, index: usize) -> Option<Act> {
+        let mut act = None;
+        r.context_menu(|ui| {
+            ui.set_min_width(230.0);
+            if row(ui, icon::COPY, t("Копировать")) {
+                act = Some(Act::Copy(index));
+            }
+            for (make, glyph, label) in self.deeds(index) {
+                if row(ui, glyph, &label) {
+                    act = Some(make(index));
+                }
+            }
+            ui.separator();
+            if self.entries[index].path.is_empty() {
+                if row(ui, icon::TRASH, t("Убрать")) {
+                    act = Some(Act::Remove(index));
+                }
             } else {
-                Act::Copy(index)
+                Self::remove_rows(ui, index, &mut act);
+            }
+        });
+        act
+    }
+
+    fn actions(&mut self, ui: &mut egui::Ui, index: usize, act: &mut Option<Act>) {
+        let w = ui.available_width();
+        let e = self.entries[index].clone();
+        let studio = kind_of(&e) == Kind::Video && self.can_cut(&e) && self.is_studio(&e);
+        ui.spacing_mut().item_spacing = vec2(TILE_GAP, TILE_GAP);
+        if studio {
+            ui.horizontal(|ui| {
+                let half = (w - TILE_GAP) / 2.0;
+                if ui::primary(ui, t("Открыть в студии"), Some(half), 40.0).clicked()
+                {
+                    *act = Some(Act::Cut(index));
+                }
+                if ui::tone(ui, t("Копировать"), Some(half), 40.0).clicked() {
+                    *act = Some(Act::Copy(index));
+                }
             });
+        } else if ui::primary(ui, t("Копировать"), Some(w), 40.0).clicked() {
+            *act = Some(Act::Copy(index));
         }
         if e.path.is_empty() {
-            if remove(ui, w) {
+            if ui::tone(ui, t("Убрать"), Some(w), 38.0).clicked() {
                 *act = Some(Act::Remove(index));
             }
-        } else if Self::is_recording(e) {
+            return;
+        }
+        let deeds = self.deeds(index);
+        let total = deeds.len() + 1;
+        let mut left = deeds.into_iter();
+        for line in 0..total.div_ceil(3) {
+            let n = (total - line * 3).min(3);
+            let width = (w - TILE_GAP * (n - 1) as f32) / n as f32;
             ui.horizontal(|ui| {
-                if button(ui, t("Смотреть"), half) {
-                    *act = Some(Act::Big(index));
-                }
-                if studio {
-                    if button(ui, t("Копировать"), half) {
-                        *act = Some(Act::Copy(index));
+                for _ in 0..n {
+                    let Some((make, glyph, label)) = left.next() else {
+                        let r = tile(ui, icon::TRASH, t("Убрать…"), width);
+                        self.remove_menu(&r, index, act);
+                        continue;
+                    };
+                    let made = make(index);
+                    let free = self.job.is_none() || !made.is_slow();
+                    let r = ui.add_enabled_ui(free, |ui| tile(ui, glyph, &label, width));
+                    if r.inner.clicked() {
+                        *act = Some(made);
                     }
-                } else if cut {
-                    if button(ui, t("Обрезать"), half) {
-                        *act = Some(Act::Cut(index));
-                    }
-                } else if button(ui, t("В папке"), half) {
-                    *act = Some(Act::Reveal(index));
                 }
             });
-            ui.horizontal(|ui| {
-                if cut && button(ui, t("В папке"), half) {
-                    *act = Some(Act::Reveal(index));
-                }
-                if remove(ui, if cut { half } else { w }) {
-                    *act = Some(Act::Remove(index));
-                }
-            });
-        } else {
-            ui.horizontal(|ui| {
-                if button(ui, t("Изменить"), half) {
-                    *act = Some(Act::Edit(index));
-                }
-                if button(ui, t("Закрепить"), half) {
-                    *act = Some(Act::Pin(index));
-                }
-            });
-            ui.horizontal(|ui| {
-                let label = if self.reading.is_some() {
-                    t("Распознаю…")
-                } else {
-                    t("Текст")
-                };
-                let free = self.reading.is_none();
-                let r = ui.add_enabled_ui(free, |ui| button(ui, label, half));
-                if r.inner {
-                    *act = Some(Act::Read(index));
-                }
-                if button(ui, t("В папке"), half) {
-                    *act = Some(Act::Reveal(index));
-                }
-            });
-            if remove(ui, w) {
-                *act = Some(Act::Remove(index));
-            }
         }
     }
 
@@ -1258,7 +1551,7 @@ impl History {
             None => self.placeholder(ui, area, &e),
         }
         self.marks(ui, area, &e, true);
-        if r.double_clicked() {
+        if !e.path.is_empty() && r.on_hover_text(t("Открыть большим")).clicked() {
             *act = Some(Act::Big(index));
         }
         ui.spacing_mut().item_spacing.y = 2.0;
@@ -1305,24 +1598,17 @@ impl History {
             let line = format!("«{hit}»");
             ui::short(ui, RichText::new(line).size(ui::TEXT_XS).color(p.warn));
         }
-        self.tag_row(ui, index, &e, act);
-        // The buttons read both caches.
-        self.is_studio(&e);
-        self.can_cut(&e);
-        let rows = if e.path.is_empty() {
-            1.0
-        } else if Self::is_recording(&e) {
-            2.0
-        } else {
-            3.0
-        };
-        let foot = 40.0 + 38.0 * rows + 10.0 * (rows + 1.0);
-        if !e.path.is_empty()
-            && !Self::is_recording(&e)
-            && ui::ghost_text_w(ui, t("Открыть большим"), ui.available_width(), 34.0).clicked()
-        {
-            *act = Some(Act::Big(index));
+        if !self.tag_for.as_ref().is_some_and(|x| x.same(&e)) {
+            self.new_tag.clear();
+            self.tag_for = Some(e.clone());
         }
+        self.tag_row(ui, index, &e, act);
+        let foot = if e.path.is_empty() {
+            40.0 + 38.0 + 20.0
+        } else {
+            let rows = (self.deeds(index).len() + 1).div_ceil(3) as f32;
+            50.0 + (TILE_H + TILE_GAP) * rows
+        };
         let left = ui.available_height() - foot;
         if !e.text.is_empty() && left > 40.0 {
             Frame::new()
@@ -1402,12 +1688,21 @@ impl History {
                             *act = Some(Act::Big(i));
                         }
                     }
-                    ui.label(RichText::new(Self::title(&e)).font(ui::semi(ui::TEXT_S)));
-                    ui.label(
-                        RichText::new(self.meta(&e))
-                            .font(ui::mono(ui::TEXT_XS))
-                            .color(p.muted),
-                    );
+                    let title = RichText::new(Self::title(&e)).font(ui::semi(ui::TEXT_S));
+                    let meta = RichText::new(self.meta(&e))
+                        .font(ui::mono(ui::TEXT_XS))
+                        .color(p.muted);
+                    // What is left by the buttons on the right.
+                    let icons = self.deeds(index).len() as f32;
+                    let room = (ui.available_width() - 48.0 * icons - 240.0).max(60.0);
+                    ui.allocate_ui(vec2(room, 38.0), |ui| {
+                        ui.horizontal_centered(|ui| {
+                            ui.add(egui::Label::new(title).truncate());
+                            if ui.available_width() > 60.0 {
+                                ui.add(egui::Label::new(meta).truncate());
+                            }
+                        });
+                    });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui::tone(ui, t("Редактор"), None, 38.0).clicked() {
                             *act = Some(Act::Edit(index));
@@ -1415,9 +1710,31 @@ impl History {
                         if ui::primary(ui, t("Копировать"), None, 38.0).clicked() {
                             *act = Some(Act::Copy(index));
                         }
+                        let more = ui::ghost_icon(ui, icon::TRASH, 38.0, t("Убрать…"));
+                        self.remove_menu(&more, index, act);
+                        for (make, glyph, label) in self.deeds(index).into_iter().skip(1).rev() {
+                            let made = make(index);
+                            let free = self.job.is_none() || !made.is_slow();
+                            let r = ui
+                                .add_enabled_ui(free, |ui| ui::ghost_icon(ui, glyph, 38.0, &label));
+                            if r.inner.clicked() {
+                                *act = Some(made);
+                            }
+                        }
                     });
                 });
             });
+        if let Some((_, photo)) = &mut self.photo {
+            photo.poll();
+            egui::Panel::top("big-photo")
+                .show_separator_line(false)
+                .frame(
+                    Frame::new()
+                        .fill(p.well)
+                        .inner_margin(Margin::symmetric(12, 4)),
+                )
+                .show(ui, |ui| photo.bar(ui));
+        }
         if !self.status.is_empty() {
             egui::Panel::bottom("big-foot")
                 .show_separator_line(false)
@@ -1437,13 +1754,17 @@ impl History {
                 let r = ui.allocate_rect(area, Sense::click());
                 match tex {
                     Some(t) => {
+                        let at = fit(area, t.size());
                         egui::Image::new((t.id(), area.size()))
                             .corner_radius(6)
-                            .paint_at(ui, fit(area, t.size()));
+                            .paint_at(ui, at);
+                        if let Some((_, photo)) = &mut self.photo {
+                            photo.over(ui, at, &r);
+                        }
                     }
                     None => self.placeholder(ui, area, &e),
                 }
-                if r.double_clicked() {
+                if r.double_clicked() && self.photo.is_none() {
                     self.big = false;
                 }
             });
@@ -1558,8 +1879,18 @@ impl History {
         let ctx = ui.ctx().clone();
         self.refresh(&ctx);
         self.poll(&ctx);
-        if active && self.big && ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if active
+            && self.big
+            && ctx.input(|i| i.key_pressed(Key::Escape))
+            && !self.photo.as_mut().is_some_and(|p| p.1.unpin())
+        {
             self.big = false;
+        }
+        // Another shot or the grid: the translation is not wanted any more.
+        let shown = self.selected.filter(|_| self.big);
+        let shown = shown.and_then(|i| self.entries.get(i)).map(|e| &e.path);
+        if self.photo.as_ref().is_some_and(|p| Some(&p.0) != shown) {
+            self.photo = None;
         }
         let p = ui::pal(&ctx);
         let mut visible = self.found();
@@ -1780,6 +2111,10 @@ impl History {
             });
         if let Some(a) = act {
             self.apply(a);
+        }
+        if self.drag.as_ref().is_some_and(|p| Self::unblurred(p)) {
+            self.drag = None;
+            self.status = blur_left();
         }
         if let (Some(path), Some(drag)) = (self.drag.take(), self.hooks.drag_file)
             && let Err(e) = drag(Path::new(&path))

@@ -75,6 +75,24 @@ pub fn draw(pm: &mut PixmapMut<'_>, sc: &Scene<'_>, lay: &Layout) {
                 pm.stroke_path(&p, &paint([255, 255, 255, 255]), &stroke(2.0 * s), id, None);
             }
         }
+        // Side handles, where a side is long enough to keep them clear of the corners.
+        if sc.confirmed {
+            let (mx, my) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+            let half = 7.0 * s;
+            for (cx, cy, dx, dy, side) in [
+                (mx, y0, half, 0.0, a.width),
+                (mx, y1, half, 0.0, a.width),
+                (x0, my, 0.0, half, a.height),
+                (x1, my, 0.0, half, a.height),
+            ] {
+                let mut pb = PathBuilder::new();
+                pb.move_to(cx - dx, cy - dy);
+                pb.line_to(cx + dx, cy + dy);
+                if let Some(p) = pb.finish().filter(|_| side as f32 >= 48.0 * s) {
+                    pm.stroke_path(&p, &paint([255, 255, 255, 255]), &stroke(2.0 * s), id, None);
+                }
+            }
+        }
     }
     if let Some((pill, label)) = &lay.size_pill {
         glass(pm, *pill, 7.0 * s, GLASS_HINT, 20.0 * s, false);
@@ -425,6 +443,18 @@ pub fn draw(pm: &mut PixmapMut<'_>, sc: &Scene<'_>, lay: &Layout) {
             tip.top as f32 + tip.height as f32 / 2.0,
             12.5 * s,
             [255; 4],
+        );
+    }
+    if let Some((pill, label)) = lay.warn {
+        glass(pm, pill, pill.height as f32 / 2.0, GLASS, 24.0 * s, true);
+        text(
+            pm,
+            &f.semibold,
+            label,
+            pill.left as f32 + 18.0 * s,
+            pill.top as f32 + pill.height as f32 / 2.0,
+            13.0 * s,
+            TEXT,
         );
     }
 }

@@ -323,7 +323,7 @@ const TABS: [(Tab, &str, &str); 10] = [
     (Tab::Notify, icon::BELL, n("Уведомления и звуки")),
     (Tab::General, icon::GEAR_SIX, n("Основные")),
     (Tab::Privacy, icon::SHIELD_CHECK, n("Приватность и сеть")),
-    (Tab::About, icon::INFO, n("Программа")),
+    (Tab::About, icon::INFO, n("О программе")),
 ];
 
 const NAV_GROUPS: [(usize, &str); 3] = [(0, n("Захват")), (5, n("Текст")), (6, n("Программа"))];
@@ -457,6 +457,7 @@ pub fn run(hooks: Hooks, page: Page) {
             Ok(Box::new(Settings::new(path, cfg, hooks, page, ctx)))
         }),
     );
+    crate::history_ui::finish();
     if let Err(e) = res {
         warn(&tf("Окно настроек не запустилось.\n{e}", &[("e", &e)]));
     }
@@ -560,6 +561,8 @@ struct Settings {
     next_host: Option<(UploadHost, &'static str)>,
     /// A widget had keyboard focus last frame: Esc only drops it.
     had_focus: bool,
+    /// Settings were just imported: the old ones can be brought back.
+    imported: bool,
     /// The settings panel is out over the gallery.
     panel_open: bool,
     /// Opens after the first frame, so a window started on settings slides them in too.
@@ -722,6 +725,7 @@ impl Settings {
             next_online: None,
             next_host: None,
             had_focus: false,
+            imported: false,
             #[cfg(windows)]
             meter: None,
             hooks,
@@ -868,6 +872,18 @@ impl Settings {
             self.meter = None;
         }
         let width = ui.max_rect().width();
+        // Pinned above the scrolled page, so the close cross never lies on its text.
+        let cross_left =
+            self.cfg.ui.panel_side == PanelSide::Left && self.cfg.ui.nav_side == PanelSide::Right;
+        let title = TABS.iter().find(|x| x.0 == self.tab).map_or("", |x| t(x.2));
+        Frame::new()
+            .inner_margin(Margin {
+                left: if cross_left { 56 } else { 24 },
+                right: 56,
+                top: 14,
+                bottom: 8,
+            })
+            .show(ui, |ui| ui::heading(ui, title, ui::TEXT_XL));
         if !self.store.error.is_empty() {
             // Side margins keep the text clear of the close button.
             Frame::new()
@@ -881,7 +897,12 @@ impl Settings {
             .max_width(width)
             .show(ui, |ui| {
                 Frame::new()
-                    .inner_margin(Margin::symmetric(24, 22))
+                    .inner_margin(Margin {
+                        left: 24,
+                        right: 24,
+                        top: 6,
+                        bottom: 22,
+                    })
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 14.0;
@@ -968,7 +989,7 @@ impl Settings {
                         ui.set_max_size(vec2(width, body.height()));
                         let nav_right = self.cfg.ui.nav_side == PanelSide::Right;
                         let all = ui.max_rect();
-                        let nav_w = 224.0;
+                        let nav_w = 240.0;
                         let (nav, page) = if nav_right {
                             let x = all.right() - nav_w;
                             (all.with_min_x(x), all.with_max_x(x))
@@ -1111,7 +1132,6 @@ impl Settings {
 
     fn general(&mut self, ui: &mut egui::Ui) {
         let store = &mut self.store;
-        ui::heading(ui, t("Основные"), ui::TEXT_XL);
         caption(ui, t("Запуск"));
         card(ui, |ui| {
             Self::autostart_row(ui, &self.hooks, &mut self.autostart, store);
@@ -1191,25 +1211,31 @@ impl Settings {
     fn settings_file(&mut self, ui: &mut egui::Ui) {
         let store = &mut self.store;
         let mut imported = None;
+        let was_imported = &mut self.imported;
+        let before = store.path.with_file_name("config.before-import.toml");
         card(ui, |ui| {
             let hint = t("Ключи API в файл не попадают.");
             row(ui, t("Файл настроек"), hint, |ui| {
                 if ui::tone(ui, t("Импорт…"), None, 30.0).clicked()
                     && let Some(file) = (self.hooks.pick_toml)()
                 {
-                    let file = Path::new(&file);
                     let done = std::fs::read_to_string(file)
                         .map_err(|e| e.to_string())
                         .and_then(|text| {
-                            let cfg: Config = toml::from_str(&text).map_err(|e| e.to_string())?;
-                            let part = store.path.with_extension("toml.import.part");
-                            std::fs::write(&part, text)
-                                .and_then(|()| std::fs::rename(&part, &store.path))
-                                .map_err(|e| e.to_string())?;
+                            let cfg = Config::import(&text)?;
+                            // A second import must not replace the copy of the own settings.
+                            if !*was_imported {
+                                std::fs::copy(&store.path, &before).map_err(|e| e.to_string())?;
+                            }
+                            Config::replace(&store.path, &text)?;
                             Ok(cfg)
                         });
                     match done {
-                        Ok(cfg) => imported = Some(cfg),
+                        Ok(cfg) => {
+                            imported = Some(cfg);
+                            *was_imported = true;
+                            store.error.clear();
+                        }
                         Err(e) => store.error = tf("Файл не подошёл: {e}", &[("e", &e)]),
                     }
                 }
@@ -1220,6 +1246,27 @@ impl Settings {
                     store.error = e.to_string();
                 }
             });
+            if *was_imported {
+                divider(ui);
+                row(ui, t("Настройки загружены"), "", |ui| {
+                    if ui::tone(ui, t("Вернуть прежние"), None, 30.0).clicked() {
+                        let done = std::fs::read_to_string(&before)
+                            .map_err(|e| e.to_string())
+                            .and_then(|text| {
+                                let cfg = Config::import(&text)?;
+                                Config::replace(&store.path, &text)?;
+                                Ok(cfg)
+                            });
+                        match done {
+                            Ok(cfg) => {
+                                imported = Some(cfg);
+                                *was_imported = false;
+                            }
+                            Err(e) => store.error = e,
+                        }
+                    }
+                });
+            }
         });
         if let Some(cfg) = imported {
             ui::apply_language(&cfg.ui.language);
@@ -1230,7 +1277,6 @@ impl Settings {
 
     fn notify(&mut self, ui: &mut egui::Ui) {
         let store = &mut self.store;
-        ui::heading(ui, t("Уведомления и звуки"), ui::TEXT_XL);
         caption(ui, t("Уведомление"));
         card(ui, |ui| {
             let title = t("Уведомление после снимка");
@@ -1485,7 +1531,6 @@ impl Settings {
 
     fn capture(&mut self, ui: &mut egui::Ui) {
         let p = ui::pal(ui.ctx());
-        ui::heading(ui, t("Снимки"), ui::TEXT_XL);
         caption(ui, t("Сохранение"));
         self.folder_card(ui);
         let store = &mut self.store;
@@ -1768,19 +1813,25 @@ impl Settings {
                 ui.allocate_ui_with_layout(size, center, |ui| {
                     ui.label(a.title());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if !combo.is_empty()
-                            && ui::ghost_icon(ui, icon::X, 30.0, t("Убрать сочетание")).clicked()
+                        // An absent button keeps its place, so the combos stay in one column.
+                        let gap = |ui: &mut egui::Ui| {
+                            ui.allocate_exact_size(egui::Vec2::splat(ui::BTN_S), Sense::hover());
+                        };
+                        if combo.is_empty() {
+                            gap(ui);
+                        } else if ui::ghost_icon(ui, icon::X, 30.0, t("Убрать сочетание")).clicked()
                         {
                             set = Some(String::new());
                         }
-                        if combo != default
-                            && ui::ghost_icon(
-                                ui,
-                                icon::ARROW_COUNTER_CLOCKWISE,
-                                30.0,
-                                t("Вернуть по умолчанию"),
-                            )
-                            .clicked()
+                        if combo == default {
+                            gap(ui);
+                        } else if ui::ghost_icon(
+                            ui,
+                            icon::ARROW_COUNTER_CLOCKWISE,
+                            30.0,
+                            t("Вернуть по умолчанию"),
+                        )
+                        .clicked()
                         {
                             set = Some(default.clone());
                         }
@@ -1825,8 +1876,6 @@ impl Settings {
         #[cfg(windows)]
         let meter = &mut self.meter;
         let tab = self.tab;
-        let title = TABS.iter().find(|x| x.0 == tab).map_or("", |x| t(x.2));
-        ui::heading(ui, title, ui::TEXT_XL);
         if tab == Tab::Record {
             record_summary(ui, rec, &monitors);
             caption(ui, t("Пресеты"));
@@ -1884,67 +1933,65 @@ impl Settings {
                         }
                     },
                 );
-                if rec.format == RecordFormat::Mp4 {
-                    divider(ui);
-                    row(
-                        ui,
-                        t("Качество"),
-                        t("Выше — чётче мелкий текст, но файл больше."),
-                        |ui| {
-                            let items = [t("Низкое"), t("Среднее"), t("Высокое")];
-                            let now = usize::from(rec.quality.min(2));
-                            if let Some(i) = segmented(ui, &items, now, 30.0) {
-                                rec.quality = i as u8;
-                                store.set("record", "quality", i as i64);
-                            }
-                        },
-                    );
-                    divider(ui);
-                    row(
-                        ui,
-                        t("Разрешение"),
-                        t("Больше исходного не растягивается."),
-                        |ui| {
-                            egui::ComboBox::from_id_salt("record_scale")
-                                .selected_text(rec.scale.title())
-                                .width(190.0)
-                                .show_ui(ui, |ui| {
-                                    for s in Scale::ALL {
-                                        if ui.selectable_label(rec.scale == s, s.title()).clicked()
-                                        {
-                                            rec.scale = s;
-                                            store.set("record", "scale", s.key());
-                                        }
+                // The replay is always MP4, so these act with GIF too.
+                divider(ui);
+                row(
+                    ui,
+                    t("Качество"),
+                    t("Выше: чётче мелкий текст, но файл больше. Для MP4 и повтора."),
+                    |ui| {
+                        let items = [t("Низкое"), t("Среднее"), t("Высокое")];
+                        let now = usize::from(rec.quality.min(2));
+                        if let Some(i) = segmented(ui, &items, now, 30.0) {
+                            rec.quality = i as u8;
+                            store.set("record", "quality", i as i64);
+                        }
+                    },
+                );
+                divider(ui);
+                row(
+                    ui,
+                    t("Разрешение"),
+                    t("Больше исходного не растягивается. Для MP4 и повтора."),
+                    |ui| {
+                        egui::ComboBox::from_id_salt("record_scale")
+                            .selected_text(rec.scale.title())
+                            .width(190.0)
+                            .show_ui(ui, |ui| {
+                                for s in Scale::ALL {
+                                    if ui.selectable_label(rec.scale == s, s.title()).clicked() {
+                                        rec.scale = s;
+                                        store.set("record", "scale", s.key());
                                     }
-                                });
-                        },
-                    );
-                    divider(ui);
-                    row(
-                        ui,
-                        t("Монитор"),
-                        t("Для записи всего экрана."),
-                        |ui| {
-                            let mut all = vec![(0, t("Основной").to_string())];
-                            all.extend(monitors.iter().map(|m| (m.n, m.label.clone())));
-                            let shown = all
-                                .iter()
-                                .find(|m| m.0 == rec.monitor)
-                                .map_or(t("Основной"), |m| m.1.as_str());
-                            egui::ComboBox::from_id_salt("record_monitor")
-                                .selected_text(shown)
-                                .width(300.0)
-                                .show_ui(ui, |ui| {
-                                    for (n, name) in &all {
-                                        if ui.selectable_label(rec.monitor == *n, name).clicked() {
-                                            rec.monitor = *n;
-                                            store.set("record", "monitor", i64::from(*n));
-                                        }
+                                }
+                            });
+                    },
+                );
+                divider(ui);
+                row(
+                    ui,
+                    t("Монитор"),
+                    t("Для записи всего экрана и повтора."),
+                    |ui| {
+                        let mut all = vec![(0, t("Основной").to_string())];
+                        all.extend(monitors.iter().map(|m| (m.n, m.label.clone())));
+                        let shown = all
+                            .iter()
+                            .find(|m| m.0 == rec.monitor)
+                            .map_or(t("Основной"), |m| m.1.as_str());
+                        egui::ComboBox::from_id_salt("record_monitor")
+                            .selected_text(shown)
+                            .width(300.0)
+                            .show_ui(ui, |ui| {
+                                for (n, name) in &all {
+                                    if ui.selectable_label(rec.monitor == *n, name).clicked() {
+                                        rec.monitor = *n;
+                                        store.set("record", "monitor", i64::from(*n));
                                     }
-                                });
-                        },
-                    );
-                }
+                                }
+                            });
+                    },
+                );
                 divider(ui);
                 let studio = rec.studio;
                 ui.add_enabled_ui(!studio, |ui| {
@@ -1979,9 +2026,22 @@ impl Settings {
                     t("Запись закончится сама.")
                 };
                 row(ui, t("Останавливать"), hint, |ui| {
-                    let all = [0, 60, 120, 300];
+                    // A value set by a preset or by hand is shown as it is.
+                    let mut all = vec![0, 10, 60, 120, 300];
+                    if !all.contains(&rec.max_seconds) {
+                        all.push(rec.max_seconds);
+                        all.sort_unstable();
+                    }
                     let now = all.iter().position(|v| *v == rec.max_seconds).unwrap_or(0);
-                    let items = [t("Вручную"), t("1 мин"), t("2 мин"), t("5 мин")];
+                    let names: Vec<String> = all
+                        .iter()
+                        .map(|&v| match v {
+                            0 => t("Вручную").to_string(),
+                            v if v.is_multiple_of(60) => tf("{n} мин", &[("n", &(v / 60))]),
+                            v => tf("{n} с", &[("n", &v)]),
+                        })
+                        .collect();
+                    let items: Vec<&str> = names.iter().map(String::as_str).collect();
                     if let Some(i) = segmented(ui, &items, now, 30.0) {
                         rec.max_seconds = all[i];
                         store.set("record", "max_seconds", i64::from(all[i]));
@@ -2043,17 +2103,14 @@ impl Settings {
             caption(ui, t("Уровни сейчас"));
             levels_card(ui, meter, &audio.output, &audio.input, rec.mic);
         }
-        if tab == Tab::Audio && rec.format != RecordFormat::Mp4 {
-            ui.label(t("Звук пишется только в MP4."));
-        }
-        if tab == Tab::Audio && rec.format == RecordFormat::Mp4 {
+        if tab == Tab::Audio {
             caption(ui, t("Звук"));
             card(ui, |ui| {
                 Self::flag(
                     ui,
                     store,
                     t("Системный звук"),
-                    t("То, что играет в колонках или наушниках."),
+                    t("То, что играет в колонках или наушниках. Для MP4 и повтора."),
                     &mut rec.system_audio,
                     ("record", "system_audio"),
                 );
@@ -2121,7 +2178,9 @@ impl Settings {
                     ui,
                     store,
                     t("Микрофон"),
-                    t("Тот, что выбран в «Устройствах»."),
+                    t(
+                        "Тот, что выбран в «Устройствах». Только для MP4, у повтора свой переключатель.",
+                    ),
                     &mut rec.mic,
                     ("record", "mic"),
                 );
@@ -2130,7 +2189,7 @@ impl Settings {
                     ui,
                     store,
                     t("Отдельные дорожки звука"),
-                    t("Дорожка 1 — общий звук, 2 — система, 3 — микрофон"),
+                    t("Дорожка 1 — общий звук, 2 — система, 3 — микрофон. Только для MP4."),
                     &mut rec.split_audio,
                     ("record", "split_audio"),
                 );
@@ -2200,8 +2259,11 @@ impl Settings {
                 });
             });
         }
-        if tab == Tab::Audio && cfg!(windows) && rec.format == RecordFormat::Mp4 {
+        if tab == Tab::Audio && cfg!(windows) {
             caption(ui, t("Веб-камера"));
+            if rec.format != RecordFormat::Mp4 {
+                ui.label(t("Камера попадает только в MP4, с GIF не работает."));
+            }
             card(ui, |ui| {
                 let studio = rec.studio;
                 ui.add_enabled_ui(!studio, |ui| {
@@ -2340,7 +2402,7 @@ impl Settings {
                 }
             });
         }
-        if tab == Tab::Record && cfg!(windows) && rec.format == RecordFormat::Mp4 {
+        if tab == Tab::Record && cfg!(windows) {
             egui::CollapsingHeader::new(t("Расширенные"))
                 .default_open(false)
                 .show(ui, |ui| {
@@ -2348,7 +2410,7 @@ impl Settings {
                         row(
                             ui,
                             t("Битрейт видео, Мбит/с"),
-                            t("Авто — по качеству. Повтор тоже использует его."),
+                            t("Авто: по качеству. Для MP4 и повтора."),
                             |ui| {
                                 let all = [0, 5, 10, 20, 40, 80];
                                 let now = all.iter().position(|v| *v == rec.video_mbps);
@@ -2365,7 +2427,7 @@ impl Settings {
                         row(
                             ui,
                             t("Ключевой кадр раз в, с"),
-                            t("Чаще — точнее перемотка, но файл больше. В повторе не действует."),
+                            t("Чаще: точнее перемотка, но файл больше. Только для MP4, не для повтора."),
                             |ui| {
                                 let all = [0, 1, 2, 5, 10];
                                 let now = all.iter().position(|v| *v == rec.keyframe_secs);
@@ -2379,7 +2441,7 @@ impl Settings {
                             },
                         );
                         divider(ui);
-                        row(ui, t("Битрейт звука, кбит/с"), "", |ui| {
+                        row(ui, t("Битрейт звука, кбит/с"), t("Для MP4 и повтора."), |ui| {
                             let all = [96, 128, 160, 192];
                             let now = all.iter().position(|v| *v == rec.audio_kbps);
                             let items = ["96", "128", "160", "192"];
@@ -2393,7 +2455,7 @@ impl Settings {
                         row(
                             ui,
                             t("Кодировщик"),
-                            t("«Видеокарта»: без неё запись не начнётся."),
+                            t("«Видеокарта»: без неё запись не начнётся. Для MP4 и повтора."),
                             |ui| {
                                 let now = Encoder::ALL
                                     .iter()
@@ -2582,7 +2644,6 @@ impl Settings {
 
     fn hotkeys(&mut self, ui: &mut egui::Ui) {
         let p = ui::pal(ui.ctx());
-        ui::heading(ui, t("Горячие клавиши"), ui::TEXT_XL);
         self.snipping_card(ui);
         #[cfg(target_os = "linux")]
         if snapling_unix::kde_wayland() {
@@ -2638,6 +2699,8 @@ impl Settings {
         let (_, problems) = hotkey::check(&self.cfg.hotkeys, self.hooks.reserved);
         let mut click = None;
         let mut set = None;
+        let replay_off = !self.cfg.replay.enabled;
+        let mut enable = false;
         card(ui, |ui| {
             for (i, a) in Action::ALL.into_iter().enumerate() {
                 if i > 0 {
@@ -2650,8 +2713,22 @@ impl Settings {
                 if let Some(combo) = combo {
                     set = Some((a, combo));
                 }
+                if replay_off && matches!(a, Action::SaveReplay | Action::ShareClip) {
+                    row(
+                        ui,
+                        t("Работает, когда включён повтор"),
+                        "",
+                        |ui| {
+                            enable |= ui::tone(ui, t("Включить"), None, 30.0).clicked();
+                        },
+                    );
+                }
             }
         });
+        if enable {
+            self.cfg.replay.enabled = true;
+            self.store.set("replay", "enabled", true);
+        }
         self.hotkey_pressed(click, set);
         ui.label(
             RichText::new(t(
@@ -2726,7 +2803,6 @@ impl Settings {
     fn ocr_tab(&mut self, ui: &mut egui::Ui) {
         use snapling_translate::paddle;
         let p = ui::pal(ui.ctx());
-        ui::heading(ui, t("Текст и перевод"), ui::TEXT_XL);
         caption(ui, t("Распознавание"));
         let root = self.hooks.models.clone();
         let installed = paddle::installed(&root);
@@ -2860,6 +2936,10 @@ impl Settings {
             if g == 1 {
                 caption(ui, t("Через интернет"));
             }
+            // Side by side they are of one height: the tallest of the last frame.
+            let id = egui::Id::new(("online-tall", g));
+            let tall: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(0.0);
+            let mut most = 0.0_f32;
             ui.columns(group.len(), |cols| {
                 for (ui, &(v, title, note, color, key)) in cols.iter_mut().zip(group) {
                     let on = online == v;
@@ -2873,10 +2953,6 @@ impl Settings {
                         .inner_margin(16)
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            // Side by side they are of one height.
-                            if group.len() > 1 {
-                                ui.set_min_height(76.0);
-                            }
                             ui.spacing_mut().item_spacing.y = 8.0;
                             let dot = if on { icon::RADIO_BUTTON } else { icon::CIRCLE };
                             ui.horizontal(|ui| {
@@ -2886,6 +2962,10 @@ impl Settings {
                             ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
                                 ui.label(RichText::new(note).size(ui::TEXT_XS).color(color));
                             });
+                            if group.len() > 1 {
+                                most = most.max(ui.min_rect().height());
+                                ui.expand_to_include_y(ui.min_rect().top() + tall);
+                            }
                         })
                         .response;
                     if r.interact(Sense::click()).clicked() && !on {
@@ -2893,6 +2973,10 @@ impl Settings {
                     }
                 }
             });
+            if most != tall {
+                ui.data_mut(|d| d.insert_temp(id, most));
+                ui.ctx().request_repaint();
+            }
         }
         if online == Online::Off {
             caption(ui, t("Языки"));
@@ -3011,7 +3095,6 @@ impl Settings {
 
     fn privacy(&mut self, ui: &mut egui::Ui) {
         let p = ui::pal(ui.ctx());
-        ui::heading(ui, t("Приватность и сеть"), ui::TEXT_XL);
         Frame::new()
             .fill(p.ok.gamma_multiply(0.12))
             .stroke(egui::Stroke::new(1.0, p.ok.gamma_multiply(0.35)))
@@ -3026,8 +3109,9 @@ impl Settings {
                             .color(p.ok),
                     );
                     ui.label(t(
-                        "В сеть ходит только онлайн-перевод, скачивание языков и моделей по кнопке \
-                         и проверка обновлений (её можно выключить в «Программе»).",
+                        "В сеть ходят только онлайн-перевод, скачивание языков, моделей и музыки, \
+                         проверка обновлений (её можно выключить в «О программе») и загрузка снимка \
+                         по кнопке «Ссылка».",
                     ));
                 });
             });
@@ -3528,6 +3612,14 @@ impl eframe::App for Settings {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         ui::preview(&ctx);
+        // A field saves its text when it loses the focus: it gets that frame before closing.
+        if ctx.input(|i| i.viewport().close_requested())
+            && let Some(id) = ctx.memory(|m| m.focused())
+        {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         if !self.welcome {
             ui::remember_window(&ctx, "settings");
         }
@@ -3589,6 +3681,10 @@ impl eframe::App for Settings {
         match gallery.wish() {
             Some(Wish::Settings) => {
                 self.tab = Tab::Capture;
+                self.panel_open = true;
+            }
+            Some(Wish::Upload) => {
+                self.tab = Tab::Privacy;
                 self.panel_open = true;
             }
             Some(Wish::About) => {

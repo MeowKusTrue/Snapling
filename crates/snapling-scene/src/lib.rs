@@ -278,6 +278,8 @@ pub struct Layout {
     loupe: Option<Rect>,
     tooltip: Option<(Rect, String)>,
     pub(crate) live: Option<live::Panel>,
+    /// A plate about the drawings: about to be lost, or waiting for the keyboard.
+    warn: Option<(Rect, &'static str)>,
 }
 
 // Mockup tokens.

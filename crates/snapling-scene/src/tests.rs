@@ -235,7 +235,10 @@ pub(crate) fn menu_states() -> [Vec<MenuRow>; 3] {
     use MenuIcon as I;
     let item = |i, a: &str, b: &str| MenuRow::Item(i, a.into(), b.into());
     let head = |status: &str, rec| MenuRow::Head(status.into(), rec);
-    let last = || MenuRow::Last("Последний".into(), "2 мин назад".into(), None);
+    let last = || {
+        let age = "2 мин назад".into();
+        MenuRow::Last("Последний".into(), age, None, LastKind::Shot)
+    };
     let tiles = || {
         MenuRow::Tiles(vec![
             (I::Region, "Область".into(), "PrtScn".into()),
@@ -349,6 +352,28 @@ fn menu_parts_are_hit_and_do_not_overlap() {
 }
 
 #[test]
+fn menu_last_actions_follow_the_file() {
+    use MenuIcon as I;
+    let picks = |file: &str| {
+        let kind = LastKind::of(std::path::Path::new(file)).unwrap();
+        let row = MenuRow::Last("Последний".into(), String::new(), None, kind);
+        (1..8)
+            .filter_map(|k| menu_pick(&row, k))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        picks("a.PNG"),
+        [I::LastCopy, I::LastEdit, I::LastTranslate, I::LastPin]
+    );
+    assert_eq!(
+        picks("a.mp4"),
+        [I::LastPlay, I::LastCopy, I::LastCut, I::LastFolder]
+    );
+    assert_eq!(picks("a.gif"), [I::LastPlay, I::LastCopy, I::LastFolder]);
+    assert_eq!(LastKind::of(std::path::Path::new("a.txt")), None);
+}
+
+#[test]
 fn menu_keys_walk_rows_and_parts() {
     let [a, ..] = menu_states();
     let mut at = None;
@@ -427,10 +452,7 @@ fn draw_kind(
 
 #[test]
 fn toast_draws_a_shot_and_finds_its_tiles() {
-    let kind = ToastKind::Shot {
-        file: true,
-        link: false,
-    };
+    let kind = ToastKind::Shot { file: true };
     let long = "очень длинное имя файла ".repeat(10);
     let shot = [200u8, 200, 200, 255].repeat(40 * 20);
     let w = toast_size(1.0, kind, "", &long).0;
@@ -438,8 +460,8 @@ fn toast_draws_a_shot_and_finds_its_tiles() {
     let at = |x: u32, y: u32| buf[((y * w + x) * 4) as usize];
     assert_eq!(at(48, 36), 200, "the shot fills the thumbnail");
     let tiles = toast_buttons(1.0, kind);
-    assert_eq!(tiles.len(), 5);
-    assert_eq!(tiles[2].action, ToastAction::Pin);
+    assert_eq!(tiles.len(), 7);
+    assert_eq!(tiles[2].action, ToastAction::Translate);
     let b = tiles[1].rect;
     let p = Point {
         x: b.left + 2,
@@ -458,27 +480,11 @@ fn toast_draws_a_shot_and_finds_its_tiles() {
 fn toast_buttons_fit_the_toast() {
     for s in [1.0, 2.0] {
         for (kind, n) in [
-            (
-                ToastKind::Shot {
-                    file: false,
-                    link: false,
-                },
-                4,
-            ),
-            (
-                ToastKind::Shot {
-                    file: true,
-                    link: false,
-                },
-                5,
-            ),
-            (
-                ToastKind::Shot {
-                    file: true,
-                    link: true,
-                },
-                6,
-            ),
+            (ToastKind::Shot { file: false }, 6),
+            (ToastKind::Shot { file: true }, 7),
+            (ToastKind::NotCopied, 2),
+            (ToastKind::Deleted, 2),
+            (ToastKind::Uploaded, 2),
             (video(Some(10), false), 4),
             (video(None, false), 3),
             (video(Some(10), true), 6),
@@ -521,8 +527,8 @@ fn toast_buttons_fit_the_toast() {
                 matches!(kind, ToastKind::Shot { .. }).then_some(ToastAction::Editor)
             });
         }
-        for link in [false, true] {
-            let kind = ToastKind::Shot { file: true, link };
+        for file in [false, true] {
+            let kind = ToastKind::Shot { file };
             let tiles = toast_buttons(s, kind);
             let w = toast_size(s, kind, "", "").0 as i32;
             let right = tiles.last().unwrap().rect.right();
@@ -581,10 +587,7 @@ fn every_kind_draws() {
     let frame = Some((&shot[..], 64, 36));
     for s in [1.0, 2.0] {
         draw_kind(
-            ToastKind::Shot {
-                file: false,
-                link: true,
-            },
+            ToastKind::Shot { file: false },
             s,
             "Снимок",
             "1920 × 1080",

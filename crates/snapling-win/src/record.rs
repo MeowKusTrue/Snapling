@@ -1166,6 +1166,7 @@ mod live {
                 ranges: &[(0.0, seconds)],
                 speed: 1.0,
                 mix: &snapling_core::mix::Mix::default(),
+                blurs: &[],
             },
             &out,
             |_| true,

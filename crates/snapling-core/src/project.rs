@@ -1,7 +1,7 @@
 //! Editable project next to a saved shot: `shot.png` → `shot.png.snapling.json`. Holds the
 //! original pixels and the annotations, so the editor can move or change them later.
 
-use crate::annotate::{Doc, Pixmap};
+use crate::annotate::{Doc, Element, Kind, Pixmap, bounds, compose, hides};
 use crate::config::Format;
 use crate::i18n::tf;
 use serde::{Deserialize, Serialize};
@@ -45,18 +45,50 @@ pub fn find(image: &Path) -> Option<PathBuf> {
     }
     let stem = image.file_stem()?.to_string_lossy();
     let old = image.with_file_name(format!("{stem}{EXT}"));
+    names(&old, image).then_some(old)
+}
+
+/// Whether `path` is a Snapling project of `image`.
+fn names(path: &Path, image: &Path) -> bool {
     #[derive(Deserialize)]
     struct Head {
+        #[serde(rename = "snapling_project")]
+        _version: u32,
         image: String,
     }
-    let head: Head = serde_json::from_slice(&std::fs::read(&old).ok()?).ok()?;
-    let name = image.file_name()?.to_str()?;
-    let same = if cfg!(windows) {
-        head.image.eq_ignore_ascii_case(name)
-    } else {
-        head.image == name
+    let Ok(data) = std::fs::read(path) else {
+        return false;
     };
-    same.then_some(old)
+    let head = serde_json::from_slice::<Head>(&data);
+    let name = image.file_name().and_then(|n| n.to_str());
+    head.ok().zip(name).is_some_and(|(head, name)| {
+        if cfg!(windows) {
+            head.image.eq_ignore_ascii_case(name)
+        } else {
+            head.image == name
+        }
+    })
+}
+
+/// After a save of `image`: writes its project, or with `on` off or a failed write takes the old
+/// one away. That one holds the clean original of a picture which may be painted over now.
+pub fn keep(image: &Path, base: &Pixmap, app: &str, doc: &Doc, on: bool) -> Result<(), String> {
+    let written = if on {
+        save(image, base, app, doc).map(drop)
+    } else {
+        Ok(())
+    };
+    if !on || written.is_err() {
+        while let Some(old) = find(image).filter(|p| names(p, image)) {
+            std::fs::remove_file(&old).map_err(|e| {
+                tf(
+                    "Старый проект не удалён, в нём чистый оригинал: {e}",
+                    &[("e", &format!("{}: {e}", old.display()))],
+                )
+            })?;
+        }
+    }
+    written.map_err(|e| tf("Проект не записан: {e}", &[("e", &e)]))
 }
 
 pub fn is_project(path: &Path) -> bool {
@@ -73,29 +105,69 @@ pub fn format_of(image: &Path) -> Format {
     }
 }
 
+/// Draws into the picture what hides, and whatever lies under that (or the order would break);
+/// the rest stays editable. `None`: nothing hides.
+fn bake(base: &Pixmap, doc: &Doc) -> Option<(Pixmap, Doc)> {
+    let els = &doc.elements;
+    let patch = |e: &Element| matches!(e.kind, Kind::Patch(..));
+    let spot = |e: &Element| matches!(e.kind, Kind::Spotlight(..));
+    // A blur also reads the pixels around it.
+    let meets = |e: &Element, over: &Element| {
+        let pad = 1.0
+            + match over.kind {
+                Kind::Blur(_, s) | Kind::BlurArea(.., s) => {
+                    (s.amount() * if s.gauss { 3 } else { 1 }) as f32
+                }
+                _ => 0.0,
+            };
+        let ((a, b), (c, d)) = (bounds(e), bounds(over));
+        a.x < d.x + pad && c.x - pad < b.x && a.y < d.y + pad && c.y - pad < b.y
+    };
+    let mut inside = vec![false; els.len()];
+    for i in (0..els.len()).rev() {
+        let e = &els[i];
+        // Patches are drawn first whatever their place, so nothing lies under them.
+        inside[i] = !spot(e)
+            && (patch(e)
+                || hides(&e.kind)
+                || (i + 1..els.len()).any(|j| inside[j] && !patch(&els[j]) && meets(e, &els[j])));
+    }
+    if !inside.contains(&true) {
+        return None;
+    }
+    // Spotlights darken before shapes are drawn: they go in too, or would darken twice.
+    let dim = els.iter().zip(&inside).any(|(e, b)| *b && !patch(e));
+    let (mut under, mut kept) = (Vec::new(), Vec::new());
+    for (e, b) in els.iter().zip(inside) {
+        if b || dim && spot(e) {
+            under.push(e.clone());
+        } else {
+            kept.push(e.clone());
+        }
+    }
+    let flat = compose(
+        base,
+        &Doc {
+            elements: under,
+            base: doc.base.clone(),
+            ..Doc::default()
+        },
+    );
+    let rest = Doc {
+        elements: kept,
+        crop: doc.crop,
+        style: doc.style,
+        ..Doc::default()
+    };
+    Some((flat, rest))
+}
+
 /// Writes the project for `image`; returns its path.
 pub fn save(image: &Path, base: &Pixmap, app: &str, doc: &Doc) -> Result<PathBuf, String> {
     use image::ImageEncoder;
     // A project must not retain source pixels that an element hides.
-    let flattened;
-    let flattened_doc;
-    let (base, doc) = if doc.elements.iter().any(|e| {
-        use crate::annotate::Kind;
-        matches!(
-            e.kind,
-            Kind::Redact(..) | Kind::Patch(..) | Kind::Pixelate(..) | Kind::Blur(..)
-        )
-    }) {
-        flattened = crate::annotate::compose(base, doc);
-        flattened_doc = Doc {
-            crop: doc.crop,
-            style: doc.style,
-            ..Doc::default()
-        };
-        (&flattened, &flattened_doc)
-    } else {
-        (base, doc)
-    };
+    let baked = bake(base, doc);
+    let (base, doc) = baked.as_ref().map_or((base, doc), |(p, d)| (p, d));
     let base = doc.image(base);
     let (w, h) = (base.width(), base.height());
     let mut png = Vec::new();
@@ -107,7 +179,7 @@ pub fn save(image: &Path, base: &Pixmap, app: &str, doc: &Doc) -> Result<PathBuf
         snapling_project: if doc
             .elements
             .iter()
-            .any(|e| matches!(e.kind, crate::annotate::Kind::Spotlight(..)))
+            .any(|e| matches!(e.kind, Kind::Spotlight(..)))
         {
             VERSION
         } else {
@@ -212,7 +284,7 @@ fn unb64(text: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::annotate::{ArrowStyle, Element, Kind, Pt};
+    use crate::annotate::{ArrowStyle, BlurStyle, Pt};
 
     #[test]
     fn redacted_projects_discard_embedded_original_and_editable_annotations() {
@@ -248,6 +320,78 @@ mod tests {
                 .all(|px| *px == [0, 0, 0, 255])
         );
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn only_what_is_hidden_is_baked_into_a_project() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/testdata");
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = dir.join(format!("baked-project-{}.png", std::process::id()));
+        let mut base = Pixmap::new(80, 40).unwrap();
+        for (i, px) in base
+            .data_mut()
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let v = if (i % 80 + i / 80) % 2 == 0 { 0 } else { 255 };
+            *px = [v, v, v, 255];
+        }
+        let pt = |x, y| Pt { x, y };
+        let el = |kind| Element {
+            kind,
+            color: [255, 0, 0],
+            size: 2.0,
+        };
+        let arrow = el(Kind::Arrow(
+            pt(64.0, 10.0),
+            pt(75.0, 30.0),
+            ArrowStyle::default(),
+        ));
+        let doc = Doc {
+            elements: vec![
+                el(Kind::Text(pt(8.0, 8.0), "secret".into(), "", None)),
+                arrow.clone(),
+                el(Kind::BlurArea(
+                    pt(4.0, 4.0),
+                    pt(36.0, 36.0),
+                    false,
+                    BlurStyle::default(),
+                )),
+            ],
+            ..Doc::default()
+        };
+        let path = save(&image, &base, "app", &doc).unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("secret"));
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.doc.elements, [arrow]);
+        for y in 5..35 {
+            for x in 5..35 {
+                let c = loaded.base.pixel(x, y).unwrap();
+                assert!(
+                    c.green() != 0 && c.green() != 255,
+                    "source pixel at {x},{y}"
+                );
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn keep_off_removes_only_the_project_of_this_image() {
+        let dir = std::env::temp_dir().join(format!("snapling-keep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("shot.png");
+        let base = Pixmap::new(2, 2).unwrap();
+        keep(&image, &base, "app", &Doc::default(), true).unwrap();
+        assert!(path_for(&image).exists());
+        keep(&image, &base, "app", &Doc::default(), false).unwrap();
+        assert!(!path_for(&image).exists());
+        std::fs::write(path_for(&image), b"{}").unwrap();
+        keep(&image, &base, "app", &Doc::default(), false).unwrap();
+        assert!(path_for(&image).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

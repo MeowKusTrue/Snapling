@@ -11,6 +11,7 @@ use snapling_core::mix::Mix;
 use snapling_core::ocr::resize;
 use snapling_core::record::GifWriter;
 use snapling_core::storage::unique;
+use snapling_core::track::{self, Area};
 use std::collections::VecDeque;
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -448,16 +449,18 @@ fn encode(src: &Path, dst: &Path, share_mb: u32) -> Result<(), String> {
     .map_err(err)?;
     s.scale_to(plan.width, plan.height);
     let mut pace = Pace::new(1.0);
+    let areas = track::load(src)?;
     while let Some(item) = s.next()? {
         match item {
             Item::Video {
-                bgra,
+                mut bgra,
                 w,
                 h,
                 at,
                 span,
             } => {
                 tick(at, seconds)?;
+                track::apply(&mut bgra, w, h, &areas, middle(at, span));
                 let (px, w) = fit(bgra, w, h, (plan.width, plan.height));
                 mp4.push(&px, w, nanos(at), nanos(span)).map_err(err)?;
                 let heard = if s.audio_eof {
@@ -476,6 +479,11 @@ fn encode(src: &Path, dst: &Path, share_mb: u32) -> Result<(), String> {
     mp4.finish().map_err(err)
 }
 
+/// The second a frame is mostly seen at, where the blurred areas are taken from.
+fn middle(at: i64, span: i64) -> f64 {
+    (at + span / 2) as f64 / 1e7
+}
+
 /// Seconds of the video that went in when the GIF was cut short.
 fn gif(src: &Path, dst: &Path, share_mb: u32) -> Result<Option<u32>, String> {
     let mut s = Source::open(src, false)?;
@@ -489,8 +497,16 @@ fn gif(src: &Path, dst: &Path, share_mb: u32) -> Result<Option<u32>, String> {
     let mut held: Option<(Vec<u8>, i64)> = None;
     let mut last = None;
     let (mut cut, mut frames) = (None, 0u32);
+    let areas = track::load(src)?;
     while let Some(item) = s.next()? {
-        let Item::Video { bgra, w, h, at, .. } = item else {
+        let Item::Video {
+            mut bgra,
+            w,
+            h,
+            at,
+            span,
+        } = item
+        else {
             continue;
         };
         tick(at, seconds)?;
@@ -508,6 +524,7 @@ fn gif(src: &Path, dst: &Path, share_mb: u32) -> Result<Option<u32>, String> {
             continue;
         }
         last = Some(at);
+        track::apply(&mut bgra, w, h, &areas, middle(at, span));
         let px = if (gw, gh) == (w, h) {
             bgra
         } else {
@@ -641,9 +658,10 @@ pub fn cut(
     ranges: &[(f64, f64)],
     speed: f64,
     join: Option<&Path>,
+    blurs: &[Area],
     progress: impl Fn(f32) -> bool,
 ) -> Result<(PathBuf, u64), String> {
-    cut_fx(src, dst, ranges, speed, join, None, None, progress)
+    cut_fx(src, dst, ranges, speed, join, blurs, None, None, progress)
 }
 
 /// [`cut`] with every frame of `src` painted by `fx` and its sound made by `mix`.
@@ -654,6 +672,7 @@ pub(crate) fn cut_fx(
     ranges: &[(f64, f64)],
     speed: f64,
     join: Option<&Path>,
+    blurs: &[Area],
     fx: Option<&Fx>,
     mix: Option<&Mix>,
     progress: impl Fn(f32) -> bool,
@@ -662,7 +681,7 @@ pub(crate) fn cut_fx(
         sweep_parts(dir);
     }
     run(dst, false, |p| {
-        trim(src, p, ranges, speed, join, fx, mix, progress)
+        trim(src, p, ranges, speed, join, blurs, fx, mix, progress)
     })
     .map(|r| (r.0, r.1))
 }
@@ -783,6 +802,7 @@ fn decode(
     ranges: &[(f64, f64)],
     speed: f64,
     join: Option<&Path>,
+    blurs: &[Area],
     fx: Option<&Fx>,
     mix: Option<&Mix>,
     pool: Pool,
@@ -804,6 +824,7 @@ fn decode(
         return Err("nothing to keep".into());
     }
     let joined = join.map(|p| Source::open(p, true)).transpose()?;
+    let joined_blurs = join.map(track::load).transpose()?.unwrap_or_default();
     let sound =
         mix.is_some() || s.audio.is_some() || joined.as_ref().is_some_and(|j| j.audio.is_some());
     let len = std::fs::metadata(src).map_err(|e| e.to_string())?.len();
@@ -833,7 +854,7 @@ fn decode(
             let Some(item) = s.next()? else { break };
             match item {
                 Item::Video {
-                    bgra,
+                    mut bgra,
                     w,
                     h,
                     at,
@@ -851,6 +872,7 @@ fn decode(
                         continue;
                     }
                     last_out = Some(out);
+                    track::apply(&mut bgra, w, h, blurs, middle(at, span));
                     let span = if speed > 1.0 {
                         scaled(span).max(gap)
                     } else {
@@ -916,12 +938,13 @@ fn decode(
         while let Some(item) = j.next()? {
             match item {
                 Item::Video {
-                    bgra,
+                    mut bgra,
                     w,
                     h,
                     at,
                     span,
                 } => {
+                    track::apply(&mut bgra, w, h, &joined_blurs, middle(at, span));
                     let cols = (w.min(to.0 - ox) * 4) as usize;
                     for y in 0..h.min(to.1 - oy) {
                         let d = ((oy + y) * to.0 + ox) as usize * 4;
@@ -1069,6 +1092,7 @@ fn pipeline(
     ranges: &[(f64, f64)],
     speed: f64,
     join: Option<&Path>,
+    blurs: &[Area],
     fx: Option<&Fx>,
     mix: Option<&Mix>,
     progress: &impl Fn(f32) -> bool,
@@ -1087,7 +1111,8 @@ fn pipeline(
     std::thread::scope(|scope| {
         let (tx, decoded) = sync_channel(2);
         let buffers = pool.clone();
-        let decoder = scope.spawn(move || decode(src, ranges, speed, join, fx, mix, buffers, &tx));
+        let decoder =
+            scope.spawn(move || decode(src, ranges, speed, join, blurs, fx, mix, buffers, &tx));
         let Ok(Decoded::Head(mut head)) = decoded.recv() else {
             let why = decoder.join().ok().and_then(Result::err);
             return Err(why.map_or_else(lost, |e| (e, false)));
@@ -1213,12 +1238,17 @@ fn trim(
     ranges: &[(f64, f64)],
     speed: f64,
     join: Option<&Path>,
+    blurs: &[Area],
     fx: Option<&Fx>,
     mix: Option<&Mix>,
     progress: impl Fn(f32) -> bool,
 ) -> Result<(), String> {
     let speed = speed.max(0.1);
-    let go = |to: &Path, card| pipeline(src, to, ranges, speed, join, fx, mix, &progress, card);
+    let go = |to: &Path, card| {
+        pipeline(
+            src, to, ranges, speed, join, blurs, fx, mix, &progress, card,
+        )
+    };
     // A stuck encoder keeps its file open, so the card gets a name of its own.
     let first = part_of(dst);
     let mut done = go(&first, true);
@@ -1507,6 +1537,7 @@ mod live {
                 &[(1.0, 4.0), (8.0, 12.0)],
                 speed,
                 None,
+                &[],
                 |_| true,
             )
             .unwrap();

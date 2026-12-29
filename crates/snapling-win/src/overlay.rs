@@ -3,7 +3,7 @@
 //! only Windows knows: monitors, windows and their elements through UI Automation.
 
 use crate::{Image, dib_header, lparam_point, targets, uia};
-use snapling_core::annotate::{ArrowStyle, BlurStyle, DrawStyle, Head, StepStyle};
+use snapling_core::annotate::{ArrowStyle, BlurStyle, DrawStyle, Element, Head, StepStyle};
 use snapling_core::color::ColorFormat;
 use snapling_core::i18n::t;
 use snapling_core::selection::{Point, Rect};
@@ -31,15 +31,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, GetCursorPos, HWND_TOPMOST, IDC_CROSS, IDC_HAND,
-    IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENWSE, LoadCursorW, PostMessageW, RegisterClassW,
-    SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SetCursor, SetCursorPos, SetForegroundWindow, SetWindowPos,
-    ShowWindow, WM_ACTIVATE, WM_CHAR, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_RBUTTONDOWN, WM_SETCURSOR, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, KillTimer,
+    LoadCursorW, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SetCursor,
+    SetCursorPos, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, WM_ACTIVATE, WM_CHAR,
+    WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDBLCLK,
+    WM_RBUTTONDOWN, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
 type Done = Box<dyn FnOnce(Option<(Image, Outcome)>)>;
+type Layers = (Vec<u8>, Vec<Element>);
 
 struct State {
     session: Session,
@@ -119,6 +121,7 @@ thread_local! {
     };
     static ON_STRETCH: Cell<Option<fn(usize)>> = const { Cell::new(None) };
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+    static LAYERS: Cell<Option<Layers>> = const { Cell::new(None) };
     static UIA: RefCell<Option<Sender<uia::Request>>> = const { RefCell::new(None) };
 }
 
@@ -129,6 +132,11 @@ fn rect_from(r: RECT, origin: (i32, i32)) -> Rect {
         width: r.right - r.left,
         height: r.bottom - r.top,
     }
+}
+
+/// The clean picture and the drawings of the last `Outcome::Edit`; `None`: nothing drawn apart.
+pub fn take_layers() -> Option<(Vec<u8>, Vec<Element>)> {
+    LAYERS.take()
 }
 
 /// Sends what the session wants looked up, and what changed in the panels.
@@ -188,6 +196,11 @@ fn pump(s: &mut State) {
             tx
         });
         let _ = tx.send((hwnd, ticket, look));
+    }
+    if let Some(left) = s.session.warning_left() {
+        // Past the end: a timer may fire a tick early.
+        let ms = left.as_millis() as u32 + 50;
+        unsafe { SetTimer(Some(HWND_OVERLAY.get()), 1, ms, None) };
     }
     let prefs = s.session.prefs();
     if prefs != s.prefs {
@@ -397,9 +410,30 @@ fn lost_focus(hwnd: HWND) {
     }
     let tries = RETAKEN.get();
     if user || tries >= 5 {
-        return finish(hwnd, None);
+        // Drawings are not thrown away unasked: the overlay waits to be clicked again.
+        if with(|s| s.session.has_marks()) != Some(true) {
+            return finish(hwnd, None);
+        }
+        // The button may be let go in another window.
+        with(|s| {
+            s.session.release();
+            s.session.set_away(true);
+        });
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        return invalidate(hwnd, true);
     }
     RETAKEN.set(tries + 1);
+    unsafe {
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+    }
+}
+
+/// The capture hotkey over an open overlay: it may be waiting for the keyboard after Alt+Tab.
+pub fn refocus() {
+    let hwnd = HWND_OVERLAY.get();
     unsafe {
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(Some(hwnd));
@@ -413,8 +447,12 @@ fn finish(hwnd: HWND, out: Option<Outcome>) {
         return;
     };
     snapling_scene::drop_cache();
+    LAYERS.set(None);
     let result = out.and_then(|out| {
         let shot = s.session.result(out)?;
+        if out == Outcome::Edit {
+            LAYERS.set(s.session.layers());
+        }
         let img = Image {
             x: shot.x,
             y: shot.y,
@@ -564,6 +602,8 @@ fn set_cursor() {
         Pointer::Text => IDC_IBEAM,
         Pointer::ResizeNwSe => IDC_SIZENWSE,
         Pointer::ResizeNeSw => IDC_SIZENESW,
+        Pointer::ResizeEw => IDC_SIZEWE,
+        Pointer::ResizeNs => IDC_SIZENS,
     })
     .unwrap_or(IDC_CROSS);
     unsafe {
@@ -647,7 +687,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             | WM_MOUSEMOVE
             | WM_LBUTTONUP
             | WM_RBUTTONDOWN
+            | WM_RBUTTONDBLCLK
             | WM_MBUTTONDOWN
+            | WM_MBUTTONDBLCLK
+            | WM_CLOSE
             | WM_KEYDOWN
     ) {
         with(pump);
@@ -698,7 +741,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             }
         }
         // The first press takes the selection back, the next one closes.
-        WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+        WM_RBUTTONDOWN | WM_RBUTTONDBLCLK | WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
             if let Some(done) = with(|s| s.session.cancel_click())
                 && step(hwnd, done)
             {
@@ -707,6 +750,17 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 }
                 invalidate(hwnd, true);
             }
+        }
+        WM_CLOSE => {
+            if let Some(done) = with(|s| s.session.close())
+                && step(hwnd, done)
+            {
+                invalidate(hwnd, true);
+            }
+        }
+        WM_TIMER => {
+            let _ = unsafe { KillTimer(Some(hwnd), 1) };
+            invalidate(hwnd, true);
         }
         WM_MOUSEWHEEL => {
             let outward = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 > 0;
@@ -725,6 +779,12 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             }
         }
         WM_ACTIVATE if wp.0 & 0xFFFF == 0 => lost_focus(hwnd),
+        WM_ACTIVATE => {
+            if with(|s| s.session.set_away(false)) == Some(true) {
+                invalidate(hwnd, true);
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+        }
         WM_CHAR => {
             // UTF-16: an emoji comes as two messages, the high half first.
             let unit = wp.0 as u16;
@@ -765,6 +825,11 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 with(|s| s.session.shift(down));
                 invalidate(hwnd, false);
             } else if down {
+                // A held key must not answer the «press again» plate by itself.
+                let held = lp.0 & (1 << 30) != 0;
+                if held && (vk == VK_ESCAPE.0 || vk == u16::from(b'I') || vk == u16::from(b'C')) {
+                    return LRESULT(0);
+                }
                 key_down(hwnd, vk);
             }
         }

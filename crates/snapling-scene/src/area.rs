@@ -82,7 +82,9 @@ impl Area {
                 self.coming.clear();
                 State::Going { done: 0, blocks }
             }
-            Found::Block { patch, text, same } => {
+            Found::Block {
+                patch, text, same, ..
+            } => {
                 self.coming.push((patch, text, same));
                 let State::Going { blocks, .. } = self.state else {
                     return false;
@@ -317,6 +319,7 @@ mod tests {
     fn block(text: &str) -> Found {
         let (a, b) = (Pt { x: 0.0, y: 0.0 }, Pt { x: 90.0, y: 20.0 });
         Found::Block {
+            at: [0; 4],
             patch: Element {
                 kind: Kind::Patch(a, b, text.into(), [0; 3]),
                 color: [255; 3],

@@ -44,6 +44,8 @@ pub enum Kind {
     Redact(Pt, Pt),
     /// Brush stroke that hides what is under it.
     Blur(Vec<Pt>, BlurStyle),
+    /// The same over a rectangle, or over an oval if the flag is set.
+    BlurArea(Pt, Pt, bool, BlurStyle),
     /// Text laid over the picture in place of what was there: a box of the element's color with
     /// the text fitted inside in its own color. Like Redact, the pixels under it are discarded.
     Patch(Pt, Pt, String, [u8; 3]),
@@ -331,7 +333,8 @@ pub fn image_op(original: &Pixmap, doc: &Doc, op: ImageOp) -> Option<Doc> {
             | Kind::Pixelate(a, b)
             | Kind::Redact(a, b)
             | Kind::Spotlight(a, b)
-            | Kind::Patch(a, b, ..) => (*a, *b) = (map(*a), map(*b)),
+            | Kind::Patch(a, b, ..)
+            | Kind::BlurArea(a, b, ..) => (*a, *b) = (map(*a), map(*b)),
             Kind::Pen(p) | Kind::Marker(p) | Kind::Blur(p, _) | Kind::Curve(p, _) => {
                 p.iter_mut().for_each(|p| *p = map(*p))
             }
@@ -525,7 +528,8 @@ fn tiny(e: &Element) -> bool {
         | Kind::Pixelate(a, b)
         | Kind::Redact(a, b)
         | Kind::Spotlight(a, b)
-        | Kind::Patch(a, b, ..) => (a.x - b.x).abs() < 3.0 || (a.y - b.y).abs() < 3.0,
+        | Kind::Patch(a, b, ..)
+        | Kind::BlurArea(a, b, ..) => (a.x - b.x).abs() < 3.0 || (a.y - b.y).abs() < 3.0,
         Kind::Pen(p) | Kind::Marker(p) | Kind::Blur(p, _) => p.is_empty(),
         Kind::Curve(p, _) => p.iter().all(|q| short(p[0], *q)),
         Kind::Text(_, t, ..) => t.trim().is_empty(),
@@ -543,7 +547,8 @@ pub fn drag_to(kind: &mut Kind, p: Pt, shift: bool, min_step: f32) {
         | Kind::Pixelate(a, b)
         | Kind::Redact(a, b)
         | Kind::Spotlight(a, b)
-        | Kind::Patch(a, b, ..) => *b = if shift { square(*a, p) } else { p },
+        | Kind::Patch(a, b, ..)
+        | Kind::BlurArea(a, b, ..) => *b = if shift { square(*a, p) } else { p },
         Kind::Pen(pts) | Kind::Marker(pts) | Kind::Blur(pts, _) | Kind::Curve(pts, _)
             if pts
                 .last()
@@ -574,18 +579,109 @@ fn square(a: Pt, p: Pt) -> Pt {
     }
 }
 
+/// Grips of a resizable element: the ends of a line, or the corners and sides of a box,
+/// clockwise from the top left.
+pub fn handles(kind: &Kind) -> Vec<Pt> {
+    match kind {
+        Kind::Arrow(a, b, _) | Kind::Line(a, b) => vec![*a, *b],
+        Kind::Rect(a, b)
+        | Kind::Ellipse(a, b)
+        | Kind::Pixelate(a, b)
+        | Kind::Redact(a, b)
+        | Kind::Spotlight(a, b)
+        | Kind::Patch(a, b, ..)
+        | Kind::BlurArea(a, b, ..) => {
+            let (x0, x1, y0, y1) = (a.x.min(b.x), a.x.max(b.x), a.y.min(b.y), a.y.max(b.y));
+            let (mx, my) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+            [
+                (x0, y0),
+                (mx, y0),
+                (x1, y0),
+                (x1, my),
+                (x1, y1),
+                (mx, y1),
+                (x0, y1),
+                (x0, my),
+            ]
+            .map(|(x, y)| Pt { x, y })
+            .to_vec()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Drags grip `i` of `handles` to `p`. Shift: lines snap to 45°, boxes keep their proportion.
+pub fn drag_handle(kind: &mut Kind, i: usize, p: Pt, shift: bool) {
+    match kind {
+        Kind::Arrow(a, b, _) | Kind::Line(a, b) => {
+            let (end, other) = if i == 0 { (a, *b) } else { (b, *a) };
+            *end = if shift { snap45(other, p) } else { p };
+        }
+        Kind::Rect(a, b)
+        | Kind::Ellipse(a, b)
+        | Kind::Pixelate(a, b)
+        | Kind::Redact(a, b)
+        | Kind::Spotlight(a, b)
+        | Kind::Patch(a, b, ..)
+        | Kind::BlurArea(a, b, ..) => {
+            let (left, right) = (matches!(i, 0 | 6 | 7), matches!(i, 2..=4));
+            let (top, bottom) = (matches!(i, 0..=2), matches!(i, 4..=6));
+            let (x0, x1, y0, y1) = (a.x.min(b.x), a.x.max(b.x), a.y.min(b.y), a.y.max(b.y));
+            let (w, h) = (x1 - x0, y1 - y0);
+            let mut x = (if left { p.x } else { x0 }, if right { p.x } else { x1 });
+            let mut y = (if top { p.y } else { y0 }, if bottom { p.y } else { y1 });
+            if shift && w > 0.0 && h > 0.0 {
+                let (sx, sy) = ((x.1 - x.0).abs() / w, (y.1 - y.0).abs() / h);
+                let k = match (left || right, top || bottom) {
+                    (true, true) => sx.max(sy),
+                    (true, false) => sx,
+                    _ => sy,
+                };
+                // Grows from the opposite corner; a side grip keeps the other axis centered.
+                let grow = |low: bool, high: bool, from: f32, to: f32, at: f32| {
+                    let len = (to - from) * k;
+                    if low {
+                        (to + len.copysign(at - to), to)
+                    } else if high {
+                        (from, from + len.copysign(at - from))
+                    } else {
+                        ((from + to - len) / 2.0, (from + to + len) / 2.0)
+                    }
+                };
+                x = grow(left, right, x0, x1, p.x);
+                y = grow(top, bottom, y0, y1, p.y);
+            }
+            let (low, high) = if a.x <= b.x {
+                (&mut a.x, &mut b.x)
+            } else {
+                (&mut b.x, &mut a.x)
+            };
+            (*low, *high) = x;
+            let (low, high) = if a.y <= b.y {
+                (&mut a.y, &mut b.y)
+            } else {
+                (&mut b.y, &mut a.y)
+            };
+            (*low, *high) = y;
+        }
+        _ => {}
+    }
+}
+
+/// Whether the element is there to hide what is under it.
+pub fn hides(kind: &Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Redact(..) | Kind::Blur(..) | Kind::BlurArea(..) | Kind::Pixelate(..)
+    )
+}
+
 /// `patch` meets something that hides: its translated words move and could come out beside it.
 pub fn under_cover<'a>(patch: &Element, drawn: impl IntoIterator<Item = &'a Element>) -> bool {
     let (a, b) = bounds(patch);
     drawn.into_iter().any(|e| {
         let (c, d) = bounds(e);
-        matches!(
-            e.kind,
-            Kind::Redact(..) | Kind::Blur(..) | Kind::Pixelate(..)
-        ) && a.x < d.x
-            && c.x < b.x
-            && a.y < d.y
-            && c.y < b.y
+        hides(&e.kind) && a.x < d.x && c.x < b.x && a.y < d.y && c.y < b.y
     })
 }
 
@@ -599,7 +695,8 @@ pub fn bounds(e: &Element) -> (Pt, Pt) {
         | Kind::Pixelate(a, b)
         | Kind::Redact(a, b)
         | Kind::Spotlight(a, b)
-        | Kind::Patch(a, b, ..) => (vec![*a, *b], e.size),
+        | Kind::Patch(a, b, ..)
+        | Kind::BlurArea(a, b, ..) => (vec![*a, *b], e.size),
         Kind::Curve(p, _) => (p.clone(), arrow_head_len(e.size)),
         Kind::Pen(p) => (p.clone(), e.size),
         Kind::Marker(p) => (p.clone(), marker_width(e.size) / 2.0),
@@ -666,7 +763,8 @@ pub fn translate(kind: &mut Kind, dx: f32, dy: f32) {
         | Kind::Pixelate(a, b)
         | Kind::Redact(a, b)
         | Kind::Spotlight(a, b)
-        | Kind::Patch(a, b, ..) => {
+        | Kind::Patch(a, b, ..)
+        | Kind::BlurArea(a, b, ..) => {
             mv(a);
             mv(b);
         }
@@ -1099,7 +1197,14 @@ pub fn box_blur(pm: &mut Pixmap, radius: usize) {
     }
 }
 
-fn blur_pass(src: &[u8], dst: &mut [u8], w: usize, h: usize, rad: usize, horizontal: bool) {
+pub(crate) fn blur_pass(
+    src: &[u8],
+    dst: &mut [u8],
+    w: usize,
+    h: usize,
+    rad: usize,
+    horizontal: bool,
+) {
     let (len, lines) = if horizontal { (w, h) } else { (h, w) };
     let at = |line: usize, i: usize| {
         if horizontal {
@@ -1151,9 +1256,12 @@ fn grab(pm: &PixmapMut<'_>, x0: i32, y0: i32, x1: i32, y1: i32) -> Option<(Pixma
 
 /// Brush that pixelates (grid fixed to the image, so strokes join seamlessly) or blurs.
 fn blur_brush(pm: &mut PixmapMut<'_>, pts: &[Pt], width: f32, style: BlurStyle) {
-    let Some(outline) = polyline(pts).and_then(|p| p.stroke(&stroke(width), 1.0)) else {
-        return;
-    };
+    if let Some(outline) = polyline(pts).and_then(|p| p.stroke(&stroke(width), 1.0)) {
+        blur_fill(pm, &outline, style);
+    }
+}
+
+fn blur_fill(pm: &mut PixmapMut<'_>, outline: &tiny_skia::Path, style: BlurStyle) {
     let b = outline.bounds();
     let amount = style.amount() as i32;
     let pad = if style.gauss { amount * 3 } else { amount };
@@ -1190,7 +1298,7 @@ fn blur_brush(pm: &mut PixmapMut<'_>, pts: &[Pt], width: f32, style: BlurStyle) 
         anti_alias: true,
         ..Paint::default()
     };
-    pm.fill_path(&outline, &p, FillRule::Winding, Transform::identity(), None);
+    pm.fill_path(outline, &p, FillRule::Winding, Transform::identity(), None);
 }
 
 fn draw_arrow(pm: &mut PixmapMut<'_>, pts: &[Pt], e: &Element, style: ArrowStyle) {
@@ -1574,6 +1682,18 @@ pub fn draw(pm: &mut PixmapMut<'_>, e: &Element) {
             patch_text(pm, *a, *b, text, *ink);
         }
         Kind::Blur(pts, style) => blur_brush(pm, pts, blur_width(e.size), *style),
+        Kind::BlurArea(a, b, oval, style) => {
+            let path = rect(*a, *b).and_then(|r| {
+                if *oval {
+                    PathBuilder::from_oval(r)
+                } else {
+                    Some(PathBuilder::from_rect(r))
+                }
+            });
+            if let Some(p) = path {
+                blur_fill(pm, &p, *style);
+            }
+        }
         Kind::Spotlight(..) => {}
     }
 }
@@ -1691,6 +1811,22 @@ pub struct Raw {
     pub width: u32,
     pub height: u32,
     pub app: String,
+    pub elements: Vec<Element>,
+}
+
+/// Drawings handed over beside a raw file.
+pub fn doc_path(raw: &std::path::Path) -> std::path::PathBuf {
+    let mut name = raw.as_os_str().to_owned();
+    name.push(".doc.json");
+    name.into()
+}
+
+pub fn write_elements(raw: &std::path::Path, elements: &[Element]) -> std::io::Result<()> {
+    if elements.is_empty() {
+        return Ok(());
+    }
+    let json = serde_json::to_vec(elements).map_err(std::io::Error::other)?;
+    std::fs::write(doc_path(raw), json)
 }
 
 pub fn read_raw(path: &std::path::Path) -> Result<Raw, String> {
@@ -1712,11 +1848,18 @@ pub fn read_raw(path: &std::path::Path) -> Result<Raw, String> {
     }
     let app = String::from_utf8_lossy(&d[18..start]).into_owned();
     d.drain(..start);
+    // A damaged file fails the whole hand-off: opening without it would uncover what was hidden.
+    let elements = match std::fs::read(doc_path(path)) {
+        Ok(json) => serde_json::from_slice(&json).map_err(|_| bad())?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => return Err(bad()),
+    };
     Ok(Raw {
         bgra: d,
         width,
         height,
         app,
+        elements,
     })
 }
 
@@ -2131,6 +2274,25 @@ mod tests {
             px(&pm, 39, 39),
             "cubes sit on the image grid"
         );
+    }
+
+    #[test]
+    fn handles_stretch_boxes_and_line_ends() {
+        let mut k = Kind::Rect(p(30.0, 20.0), p(10.0, 10.0));
+        assert_eq!(handles(&k).len(), 8);
+        drag_handle(&mut k, 4, p(50.0, 30.0), false);
+        assert_eq!(k, Kind::Rect(p(50.0, 30.0), p(10.0, 10.0)));
+        drag_handle(&mut k, 7, p(0.0, 99.0), false);
+        assert_eq!(k, Kind::Rect(p(50.0, 30.0), p(0.0, 10.0)));
+        let mut k = Kind::Rect(p(10.0, 10.0), p(30.0, 20.0));
+        drag_handle(&mut k, 4, p(50.0, 12.0), true);
+        assert_eq!(k, Kind::Rect(p(10.0, 10.0), p(50.0, 30.0)));
+        let mut k = Kind::Line(p(0.0, 0.0), p(10.0, 0.0));
+        drag_handle(&mut k, 1, p(20.0, 2.0), true);
+        let Kind::Line(_, end) = k else {
+            unreachable!()
+        };
+        assert!(end.y.abs() < 1e-3 && end.x > 19.0);
     }
 
     #[test]

@@ -178,7 +178,26 @@ fn deliver(cfg: &Config, img: &Shot, kind: &str, force_copy: bool) {
         unix::notify(title, &body);
     }
     if cfg.capture.open_editor {
-        open_editor(img);
+        open_editor(img, &[], false);
+    }
+}
+
+/// «Редактор»: auto save writes the picture with its drawings first, the editor counts on it.
+fn edit(cfg: &Config, img: &Shot, layers: Option<(Vec<u8>, Vec<annotate::Element>)>) {
+    let failed = cfg.save.auto_save.then(|| save(cfg, img, "region").err());
+    let failed = failed.flatten();
+    if let Some(e) = &failed {
+        unix::warn(e);
+    }
+    match layers {
+        Some((bgra, elements)) => {
+            let clean = Shot {
+                bgra,
+                ..img.clone()
+            };
+            open_editor(&clean, &elements, failed.is_some());
+        }
+        None => open_editor(img, &[], failed.is_some()),
     }
 }
 
@@ -197,11 +216,24 @@ fn temp_file(extension: &str) -> Result<PathBuf, String> {
     Ok(dir.join(format!("{nanos}.{extension}")))
 }
 
-fn open_editor(img: &Shot) {
+fn open_editor(img: &Shot, elements: &[annotate::Element], unsaved: bool) {
     let opened = temp_file("raw").and_then(|path| {
-        annotate::write_raw(&path, &img.bgra, img.width, img.height, "")
-            .map_err(|e| e.to_string())?;
-        spawn_self("--edit", &path)
+        let started = annotate::write_elements(&path, elements)
+            .and_then(|()| annotate::write_raw(&path, &img.bgra, img.width, img.height, ""))
+            .and_then(|()| std::env::current_exe())
+            .and_then(|exe| {
+                let mut editor = std::process::Command::new(exe);
+                editor.arg("--edit").arg(&path);
+                if unsaved {
+                    editor.env(crate::editor::UNSAVED_ENV, "1");
+                }
+                editor.spawn()
+            });
+        if started.is_err() {
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(annotate::doc_path(&path));
+        }
+        started.map(|_| ()).map_err(|e| e.to_string())
     });
     if let Err(e) = opened {
         unix::warn(&e);
@@ -254,29 +286,32 @@ fn read_words(
 }
 
 fn recognize(cfg: &Config, img: &Shot, translate: bool) {
+    if translate {
+        if let Err(e) = crate::photo_ui::spawn(&img.bgra, img.width, img.height) {
+            unix::warn(&e);
+        }
+        return;
+    }
     let (text, words) = match read_words(&img.bgra, img.width, img.height) {
         Ok((t, _)) if t.trim().is_empty() => return play(cfg, Sound::Error),
         Ok(t) => t,
         Err(e) => return fail(cfg, &tf("Не удалось распознать текст.\n{e}", &[("e", &e)])),
     };
     remember(Path::new(""), img.width, img.height, "ocr", &text);
-    if !translate {
-        if let Err(e) = unix::copy_text(&text) {
-            return fail(cfg, &e);
-        }
-        play(cfg, Sound::Copy);
-        if !cfg.ocr.panel {
-            return;
-        }
+    if let Err(e) = unix::copy_text(&text) {
+        return fail(cfg, &e);
     }
-    let flag = if translate { "--translate" } else { "--text" };
+    play(cfg, Sound::Copy);
+    if !cfg.ocr.panel {
+        return;
+    }
     let opened = temp_file("txt").and_then(|path| {
         std::fs::write(&path, &text).map_err(|e| e.to_string())?;
-        if let Some(t) = snapling_core::table::table(&words).filter(|_| !translate) {
+        if let Some(t) = snapling_core::table::table(&words) {
             let cells = snapling_core::table::tsv(&t);
             std::fs::write(path.with_extension("tsv"), cells).map_err(|e| e.to_string())?;
         }
-        spawn_self(flag, &path)
+        spawn_self("--text", &path)
     });
     if let Err(e) = opened {
         unix::warn(&e);
@@ -326,7 +361,7 @@ fn start_recording(cfg: &Config, cap: &unix::Capture, img: &Shot) -> Result<(), 
     )?;
     play(cfg, Sound::Capture);
     unix::notify(
-        t("Запись экрана"),
+        t("Запись области"),
         t("Идёт запись. Нажми то же сочетание, чтобы остановить."),
     );
     Ok(())
@@ -367,7 +402,7 @@ fn recorded(cfg: &Config, res: Result<PathBuf, String>) {
                 let _ = unix::copy_file(&path);
             }
             play(cfg, Sound::Copy);
-            unix::notify(t("Запись экрана"), &path.display().to_string());
+            unix::notify(t("Запись области"), &path.display().to_string());
         }
         Err(e) => fail(cfg, &tf("Запись не удалась.\n{e}", &[("e", &e)])),
     }
@@ -419,7 +454,7 @@ fn after(cfg: &Config, cap: &unix::Capture, img: Shot, outcome: Outcome) -> Resu
             play(cfg, Sound::Capture);
             save(cfg, &img, "region")?;
         }
-        Outcome::Edit => open_editor(&img),
+        Outcome::Edit => edit(cfg, &img, None),
         Outcome::Qr => crate::qr_ui::spawn(&img.bgra, img.width, img.height)?,
         Outcome::Text => recognize(cfg, &img, false),
         Outcome::Translate => recognize(cfg, &img, true),
@@ -522,9 +557,13 @@ fn region(cfg: &Config, auto: Option<Outcome>) -> Result<bool, String> {
     }
     let mut cfg = cfg.clone();
     cfg.capture.color_format = prefs.color_format;
-    match ended.result {
-        Some((img, outcome)) => after(&cfg, &cap, img, outcome).map(|()| true),
-        None => Ok(false),
+    match (ended.result, ended.layers) {
+        (Some((img, _)), layers @ Some(_)) => {
+            edit(&cfg, &img, layers);
+            Ok(true)
+        }
+        (Some((img, outcome)), None) => after(&cfg, &cap, img, outcome).map(|()| true),
+        (None, _) => Ok(false),
     }
 }
 
@@ -669,6 +708,18 @@ pub fn run_tray() {
     };
     let cfg = config();
     let _ = std::fs::remove_dir_all(models_dir().join("update"));
+    // Hand-offs no window took; a fresh one may still be on its way.
+    for file in std::fs::read_dir(temp_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let changed = file.metadata().and_then(|m| m.modified());
+        let age = changed.ok().and_then(|at| at.elapsed().ok());
+        if age.is_some_and(|a| a.as_secs() > 24 * 60 * 60) {
+            let _ = std::fs::remove_file(file.path());
+        }
+    }
     #[cfg(target_os = "linux")]
     if let Ok(exe) = std::env::current_exe() {
         let exe = std::path::PathBuf::from(
@@ -872,13 +923,14 @@ pub fn history_hooks() -> crate::history_ui::Hooks {
                 return spawn_self("--edit", &saved);
             }
             let (bgra, width, height) = storage::load_bgra(path)?;
-            open_editor(&Shot {
+            let shot = Shot {
                 x: 0,
                 y: 0,
                 width,
                 height,
                 bgra,
-            });
+            };
+            open_editor(&shot, &[], false);
             Ok(())
         },
         reveal: unix::reveal,
@@ -886,6 +938,18 @@ pub fn history_hooks() -> crate::history_ui::Hooks {
         recognize: |path| {
             let (bgra, w, h) = storage::load_bgra(path)?;
             read_words(&bgra, w, h).map(|r| r.0)
+        },
+        link: None,
+        link_on: || false,
+        export: None,
+        share_mb: || config().record.share_mb,
+        trash: |files| {
+            let files: Vec<&str> = files.iter().map(String::as_str).collect();
+            unix::to_trash(&files);
+            match files.iter().any(|f| Path::new(f).exists()) {
+                true => Err(t("Файл не удалось переместить в корзину").into()),
+                false => Ok(()),
+            }
         },
         open_folder: || match save_dir(&config().save).and_then(|d| storage::prepare_dir(&d)) {
             Ok(d) => unix::open(&d),

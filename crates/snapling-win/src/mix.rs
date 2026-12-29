@@ -480,11 +480,18 @@ mod tests {
             );
         }
         let level = |mix: &Mix, dst: &Path| {
-            let (out, _) =
-                crate::export::cut_fx(&src, dst, &[(0.0, 4.0)], 1.0, None, None, Some(mix), |_| {
-                    true
-                })
-                .unwrap();
+            let (out, _) = crate::export::cut_fx(
+                &src,
+                dst,
+                &[(0.0, 4.0)],
+                1.0,
+                None,
+                &[],
+                None,
+                Some(mix),
+                |_| true,
+            )
+            .unwrap();
             assert_eq!(tracks(&out), 1);
             let v = peaks(&out, 0, 10).unwrap();
             let _ = std::fs::remove_file(out);
@@ -519,6 +526,7 @@ mod tests {
             &[(0.0, 4.0)],
             1.0,
             None,
+            &[],
             None,
             Some(&mix),
             |_| true,

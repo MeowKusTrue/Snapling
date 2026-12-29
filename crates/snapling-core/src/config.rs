@@ -25,7 +25,7 @@ capture_window = "Alt+PrintScreen"
 repeat_region = "Ctrl+PrintScreen"
 # Выделение откроется через [capture] delay секунд
 delayed = ""
-# Запись экрана: первое нажатие выбирает область, второе останавливает
+# Запись области: первое нажатие выбирает область, второе останавливает
 record = ""
 # Выделить область и снять её с прокруткой
 long_shot = ""
@@ -1191,12 +1191,12 @@ impl Action {
             Action::CaptureWindow => t("Активное окно"),
             Action::RepeatRegion => t("Повторить область"),
             Action::DelayedRegion => t("Снимок с задержкой"),
-            Action::Record => t("Запись экрана"),
-            Action::LongShot => t("Длинный скриншот"),
+            Action::Record => t("Запись области"),
+            Action::LongShot => t("Длинный снимок"),
             Action::RecognizeText => t("Распознать текст"),
             Action::TranslateText => t("Текст + перевод"),
             Action::SaveReplay => t("Сохранить повтор"),
-            Action::RecordScreen => t("Запись всего экрана"),
+            Action::RecordScreen => t("Запись экрана"),
             Action::ShareClip => t("Клип в буфер"),
             Action::Mark => t("Метка в записи"),
         }
@@ -1258,6 +1258,22 @@ impl Config {
         toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
+    /// Settings from a file the user picked. A foreign TOML would parse into plain defaults and
+    /// wipe everything, so it must share at least one section and key with the template.
+    pub fn import(text: &str) -> Result<Self, String> {
+        let table: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
+        let known: toml::Table = toml::from_str(TEMPLATE).map_err(|e| e.to_string())?;
+        let ours = table.iter().any(|(name, section)| {
+            let keys = known.get(name).and_then(toml::Value::as_table);
+            keys.zip(section.as_table())
+                .is_some_and(|(k, s)| s.keys().any(|key| k.contains_key(key)))
+        });
+        if !ours {
+            return Err(t("это не настройки Snapling").into());
+        }
+        toml::from_str(text).map_err(|e| e.to_string())
+    }
+
     /// Changes one key in the file, keeping comments. A result that no longer parses is not
     /// written. The tray notices the new mtime and applies it.
     pub fn update(
@@ -1275,6 +1291,16 @@ impl Config {
         section: &str,
         pairs: &[(&str, toml::Value)],
     ) -> Result<(), String> {
+        Self::locked(path, || Self::update_locked(path, section, pairs))
+    }
+
+    /// The whole file at once, as an import does.
+    pub fn replace(path: &Path, text: &str) -> Result<(), String> {
+        Self::locked(path, || write_beside(path, text))
+    }
+
+    /// Two processes writing the config at once would lose one of the changes.
+    fn locked(path: &Path, work: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
         let lock = path.with_extension("toml.lock");
         let stale = |l: &Path| {
             std::fs::metadata(l)
@@ -1297,7 +1323,7 @@ impl Config {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
         }
-        let res = Self::update_locked(path, section, pairs);
+        let res = work();
         let _ = std::fs::remove_file(&lock);
         res
     }
@@ -1313,14 +1339,19 @@ impl Config {
             text = set_value(&text, section, key, value.clone());
         }
         toml::from_str::<Config>(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-        let part = path.with_extension(format!("toml.{}.part", std::process::id()));
-        std::fs::write(&part, text)
-            .and_then(|()| swap(&part, path))
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&part);
-                format!("{}: {e}", path.display())
-            })
+        write_beside(path, &text)
     }
+}
+
+/// Written beside and renamed over, so the file is never half written.
+fn write_beside(path: &Path, text: &str) -> Result<(), String> {
+    let part = path.with_extension(format!("toml.{}.part", std::process::id()));
+    std::fs::write(&part, text)
+        .and_then(|()| swap(&part, path))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&part);
+            format!("{}: {e}", path.display())
+        })
 }
 
 /// An antivirus or a cloud folder may hold the file for a moment: a choice is not lost over it.
@@ -1382,6 +1413,15 @@ mod tests {
         assert_eq!(Config::load_or_create(&p).unwrap(), Config::default());
         assert_eq!(Config::load_or_create(&p).unwrap(), Config::default());
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn import_refuses_foreign_toml() {
+        assert!(Config::import("[package]\nname = \"x\"").is_err());
+        assert!(Config::import("").is_err());
+        assert!(Config::import("[ui]\nfoo = 1").is_err());
+        assert!(Config::import("[record]\nfps = 30").is_ok());
+        assert!(Config::import(TEMPLATE).is_ok());
     }
 
     #[test]

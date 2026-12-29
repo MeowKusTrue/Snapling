@@ -6,6 +6,8 @@ use snapling_core::i18n::tf;
 pub enum ToastAction {
     Editor,
     Text,
+    /// Shot only: the text of it, translated.
+    Translate,
     /// Shot only: a window pinned on top of others.
     Pin,
     /// Shot only: uploads it and copies the link.
@@ -49,8 +51,8 @@ pub enum MemoryCard {
 /// What the notification says, and so what it offers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastKind {
-    /// A shot with its thumbnail; `file`: it has a saved file; `link`: upload is on.
-    Shot { file: bool, link: bool },
+    /// A shot with its thumbnail; `file`: it has a saved file.
+    Shot { file: bool },
     /// A saved video with its frame. `clip`: it is on the clipboard; `secs`: its length;
     /// `share_mb`: offers a copy of that size; `more`: the folder and path rows are open.
     Video {
@@ -62,6 +64,12 @@ pub enum ToastKind {
     },
     /// Any other finished file (a GIF): only its folder and path.
     File,
+    /// The shot did not reach the clipboard; stays until closed.
+    NotCopied,
+    /// A deleted recording that can still be taken back.
+    Deleted,
+    /// An upload cancelled after the server had the shot; stays until closed.
+    Uploaded,
     /// Work going on. `clip`: inside the card of a video, with its frame and a cancel button.
     Progress { pct: Option<u8>, clip: bool },
     /// A short confirmation without a card.
@@ -109,6 +117,19 @@ const TEXT: Def = (
     n("Найти текст на снимке и скопировать"),
     &["M 5 6 V 4 H 19 V 6", "M 12 4 V 20", "M 9 20 H 15"],
 );
+const TRANSLATE: Def = (
+    ToastAction::Translate,
+    n("Перевести"),
+    n("Перевести текст на снимке"),
+    &[
+        "M 4 6 H 13",
+        "M 8.5 4 V 6",
+        "M 11.5 6 C 10.5 10 7.5 13 4 14.5",
+        "M 6 9 C 7.5 11.5 9.5 13.5 12 14.5",
+        "M 12 20 L 16.5 10 L 21 20",
+        "M 13.5 17 H 19.5",
+    ],
+);
 const PIN: Def = (
     ToastAction::Pin,
     n("Закрепить"),
@@ -149,6 +170,12 @@ const COPY: Def = (
     n("Путь к файлу в буфер обмена"),
     COPY_ICON,
 );
+const FILE_PATH: Def = (
+    ToastAction::CopyPath,
+    n("Путь к файлу"),
+    n("Путь к файлу в буфер обмена"),
+    COPY_ICON,
+);
 const COPY_TILE: Def = (
     ToastAction::CopyPath,
     n("Путь"),
@@ -178,6 +205,9 @@ const CANCEL: Def = (ToastAction::Cancel, n("Отмена"), "", &[]);
 const RETRY: Def = (ToastAction::Retry, n("Запустить снова"), "", &[]);
 const AGAIN: Def = (ToastAction::Retry, n("Повторить"), "", &[]);
 const TRY_AGAIN: Def = (ToastAction::Retry, n("Попробовать снова"), "", &[]);
+const COPY_AGAIN: Def = (ToastAction::Retry, n("Скопировать ещё раз"), "", &[]);
+const COPY_LINK: Def = (ToastAction::Retry, n("Скопировать ссылку"), "", &[]);
+const RESTORE: Def = (ToastAction::Retry, n("Вернуть"), "", &[]);
 const TASKS: Def = (ToastAction::Tasks, n("Диспетчер задач"), "", &[]);
 const SETTINGS: Def = (ToastAction::Settings, n("Настройки"), "", &[]);
 const LOG: Def = (ToastAction::Log, n("Лог"), "", &[]);
@@ -188,7 +218,7 @@ const CLOSE: Def = (
     &["M 7 7 L 17 17", "M 17 7 L 7 17"],
 );
 
-const PLAIN_BUTTONS: [Def; 2] = [FOLDER_SHOW, COPY];
+const PLAIN_BUTTONS: [Def; 2] = [FOLDER_SHOW, FILE_PATH];
 
 pub(crate) const TOAST_THUMB: (f32, f32) = (116.0, 76.0);
 const CARD_W: f32 = 490.0;
@@ -295,7 +325,7 @@ pub fn toast_size(s: f32, kind: ToastKind, title: &str, sub: &str) -> (u32, u32)
                 MSG_H * s,
             )
         }
-        ToastKind::Shot { file, link } => (shot_w(file, link) * s, (TILE_Y + TILE_H + 12.0) * s),
+        ToastKind::Shot { file } => (shot_w(file) * s, (TILE_Y + TILE_H + 12.0) * s),
         ToastKind::Video { more, .. } => {
             let rows = if more { 2.0 * ROW_H + 8.0 } else { 0.0 };
             (VIDEO_W * s, (VIDEO_H + rows) * s)
@@ -314,7 +344,11 @@ pub fn toast_size(s: f32, kind: ToastKind, title: &str, sub: &str) -> (u32, u32)
             let end = count_cancel(s, total, video).right() as f32 + 5.0 * s;
             (end, PILL_H * s)
         }
-        ToastKind::Error { .. } | ToastKind::Memory(_) => (ERROR_W * s, ERROR_H * s),
+        ToastKind::Error { .. }
+        | ToastKind::Memory(_)
+        | ToastKind::NotCopied
+        | ToastKind::Deleted
+        | ToastKind::Uploaded => (ERROR_W * s, ERROR_H * s),
         ToastKind::Warn => {
             let key = if sub.is_empty() {
                 0.0
@@ -328,20 +362,16 @@ pub fn toast_size(s: f32, kind: ToastKind, title: &str, sub: &str) -> (u32, u32)
     (w.ceil() as u32, h.ceil() as u32)
 }
 
-fn shot_tiles(file: bool, link: bool) -> Vec<Def> {
-    let mut defs = if file {
-        vec![EDIT, TEXT, PIN, FOLDER_TILE, COPY_TILE]
+fn shot_tiles(file: bool) -> Vec<Def> {
+    if file {
+        vec![EDIT, TEXT, TRANSLATE, PIN, FOLDER_TILE, COPY_TILE, LINK]
     } else {
-        vec![EDIT, TEXT, PIN, FOLDER_OPEN]
-    };
-    if link {
-        defs.push(LINK);
+        vec![EDIT, TEXT, TRANSLATE, PIN, FOLDER_OPEN, LINK]
     }
-    defs
 }
 
-fn shot_w(file: bool, link: bool) -> f32 {
-    if shot_tiles(file, link).len() >= 6 {
+fn shot_w(file: bool) -> f32 {
+    if shot_tiles(file).len() >= 6 {
         SHOT_WIDE
     } else {
         SHOT_W
@@ -350,11 +380,11 @@ fn shot_w(file: bool, link: bool) -> f32 {
 
 pub(crate) fn toast_buttons(s: f32, kind: ToastKind) -> Vec<ToastButton> {
     match kind {
-        ToastKind::Shot { file, link } => {
-            let defs = shot_tiles(file, link);
+        ToastKind::Shot { file } => {
+            let defs = shot_tiles(file);
             let gap = 6.0 * s;
             let n = defs.len() as f32;
-            let w = ((shot_w(file, link) - 24.0) * s - gap * (n - 1.0)) / n;
+            let w = ((shot_w(file) - 24.0) * s - gap * (n - 1.0)) / n;
             defs.iter()
                 .enumerate()
                 .map(|(i, &d)| {
@@ -380,6 +410,11 @@ pub(crate) fn toast_buttons(s: f32, kind: ToastKind) -> Vec<ToastButton> {
             v
         }
         ToastKind::File => row(s, 138.0 * s, 56.0 * s, 30.0 * s, &PLAIN_BUTTONS, None),
+        // Everything is sent: nothing is left to cancel.
+        ToastKind::Progress {
+            pct: Some(100),
+            clip: false,
+        } => Vec::new(),
         ToastKind::Progress { clip, .. } => {
             let w = text_w(&fonts().semibold, t(CANCEL.1), 12.0 * s) + 20.0 * s;
             let x = (VIDEO_W - 12.0) * s - w;
@@ -389,8 +424,15 @@ pub(crate) fn toast_buttons(s: f32, kind: ToastKind) -> Vec<ToastButton> {
         ToastKind::Countdown { total, video, .. } => {
             vec![button(count_cancel(s, total, video), CANCEL)]
         }
-        ToastKind::Error { .. } | ToastKind::Memory(_) => {
+        ToastKind::Error { .. }
+        | ToastKind::Memory(_)
+        | ToastKind::NotCopied
+        | ToastKind::Deleted
+        | ToastKind::Uploaded => {
             let defs: &[Def] = match kind {
+                ToastKind::NotCopied => &[COPY_AGAIN],
+                ToastKind::Deleted => &[RESTORE],
+                ToastKind::Uploaded => &[COPY_LINK],
                 ToastKind::Error { retry: true } => &[RETRY, LOG],
                 ToastKind::Memory(MemoryCard::Failed) => &[AGAIN, TASKS],
                 ToastKind::Memory(MemoryCard::Low) => &[TASKS],
@@ -654,7 +696,7 @@ pub fn draw_toast(pm: &mut PixmapMut<'_>, tt: &Toast<'_>) {
     let f = fonts();
     let (w, h) = (pm.width() as f32, pm.height() as f32);
     let (bg, line, rad) = match tt.kind {
-        ToastKind::Error { .. } | ToastKind::Memory(MemoryCard::Failed) => {
+        ToastKind::Error { .. } | ToastKind::Memory(MemoryCard::Failed) | ToastKind::NotCopied => {
             ([0x1E, 0x14, 0x16, 250], [0xEF, 0x68, 0x68, 89], 12.0 * s)
         }
         ToastKind::Memory(_) => (CARD, [0xF2, 0xB8, 0x4B, 89], 12.0 * s),
@@ -733,10 +775,16 @@ pub fn draw_toast(pm: &mut PixmapMut<'_>, tt: &Toast<'_>) {
                 keycap(pm, s, tt.sub, w - 16.0 * s - keycap_w(s, tt.sub), h / 2.0);
             }
         }
-        ToastKind::Error { .. } | ToastKind::Memory(_) => {
+        ToastKind::Error { .. }
+        | ToastKind::Memory(_)
+        | ToastKind::NotCopied
+        | ToastKind::Deleted
+        | ToastKind::Uploaded => {
             let mild = matches!(
                 tt.kind,
                 ToastKind::Memory(MemoryCard::Low | MemoryCard::ShortReplay)
+                    | ToastKind::Deleted
+                    | ToastKind::Uploaded
             );
             let paths = [CIRCLE, "M 12 7 V 13", "M 12 16.5 V 16.6"];
             let ink = if mild { AMBER } else { RED };

@@ -129,7 +129,7 @@ fn render_pill() {
     } else {
         t("Пауза")
     };
-    let buttons = [pause, t("Отменить")];
+    let buttons = [pause, t("Удалить")];
     let (head, time) = label();
     blit(hwnd, w, h, |pm| {
         draw_pill(pm, &head, time.as_deref(), &buttons, s)

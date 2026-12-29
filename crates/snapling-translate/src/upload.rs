@@ -37,12 +37,32 @@ fn link_in(reply: &str, path: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The body piece by piece: `watch` gets the percent handed over and stops it with `false`.
+struct Watched<'a> {
+    body: &'a [u8],
+    at: usize,
+    watch: &'a mut dyn FnMut(u8) -> bool,
+}
+
+impl std::io::Read for Watched<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = buf.len().min(16 * 1024).min(self.body.len() - self.at);
+        if !(self.watch)(((self.at + n) * 100 / self.body.len().max(1)) as u8) {
+            return Err(std::io::Error::other("cancelled"));
+        }
+        buf[..n].copy_from_slice(&self.body[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
 /// Sends `png` to the host. Errors never contain the secret, the proxy or the reply.
 pub fn upload(
     png: &[u8],
     cfg: &Upload,
     secret: Option<&str>,
     proxies: &[String],
+    watch: &mut dyn FnMut(u8) -> bool,
 ) -> Result<String, String> {
     let (url, field, path, auth) = match cfg.host {
         UploadHost::Off => return Err(t("Загрузка выключена").into()),
@@ -77,11 +97,17 @@ pub fn upload(
     let resp = through(proxies, false, |via| {
         let mut req = agent_for(via, Some(Duration::from_secs(30)))
             .post(url)
-            .content_type(format!("multipart/form-data; boundary={BOUNDARY}"));
+            .content_type(format!("multipart/form-data; boundary={BOUNDARY}"))
+            // Without it a reader goes chunked, which not every server takes.
+            .header("Content-Length", body.len().to_string());
         if let Some(a) = &auth {
             req = req.header("Authorization", a);
         }
-        req.send(&body[..])
+        req.send(ureq::SendBody::from_reader(&mut Watched {
+            body: &body,
+            at: 0,
+            watch: &mut *watch,
+        }))
     })?;
     let mut resp = match resp {
         Ok(r) => r,
@@ -113,6 +139,26 @@ mod tests {
             "name=\"file\"; filename=\"shot.png\"\r\nContent-Type: image/png\r\n\r\nPNG\r\n"
         ));
         assert!(s.ends_with(&format!("\r\n--{BOUNDARY}--\r\n")));
+    }
+
+    #[test]
+    fn a_cancelled_body_stops() {
+        use std::io::Read;
+        let body = [7u8; 40_000];
+        let mut seen = Vec::new();
+        let mut watch = |pct: u8| {
+            seen.push(pct);
+            pct < 80
+        };
+        let mut r = Watched {
+            body: &body,
+            at: 0,
+            watch: &mut watch,
+        };
+        let mut buf = [0u8; 16 * 1024];
+        assert_eq!(r.read(&mut buf).unwrap(), buf.len());
+        assert!(r.read(&mut buf).is_err());
+        assert_eq!(seen, [40, 81]);
     }
 
     #[test]

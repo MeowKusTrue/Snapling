@@ -18,7 +18,8 @@ use windows::Win32::Graphics::Gdi::{
     SRCCOPY, SelectObject,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoTaskMemFree, IBindCtx,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
@@ -39,8 +40,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog, IFileOpenDialog,
-    IFileSaveDialog, SIGDN_FILESYSPATH,
+    FOF_NO_UI, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
+    FileOpenDialog, FileOperation, FileSaveDialog, IFileOpenDialog, IFileOperation,
+    IFileOperationProgressSink, IFileOperationProgressSink_Impl, IFileSaveDialog, IShellItem,
+    SHCreateItemFromParsingName, SIGDN_FILESYSPATH, TSF_DELETE_RECYCLE_IF_POSSIBLE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetSystemMetrics, KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN,
@@ -48,7 +51,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_SYSKEYDOWN, WM_XBUTTONDOWN,
     WM_XBUTTONUP,
 };
-use windows::core::{HSTRING, PCWSTR, w};
+use windows::core::{HRESULT, HSTRING, PCWSTR, Ref, implement, w};
 
 pub mod audio;
 pub mod countdown;
@@ -1103,26 +1106,144 @@ pub fn snipping_owns_printscreen() -> bool {
     res.is_err() || value != 0
 }
 
-/// Moves files to the Recycle Bin, quietly: this runs by itself, not on a click.
-pub fn to_recycle_bin(paths: &[String]) -> Result<(), String> {
-    use windows::Win32::UI::Shell::{
-        FO_DELETE, FOF_ALLOWUNDO, FOF_NO_UI, SHFILEOPSTRUCTW, SHFileOperationW,
-    };
-    let mut from: Vec<u16> = Vec::new();
-    for p in paths {
-        from.extend(p.replace('/', "\\").encode_utf16());
-        from.push(0);
+/// Stops the shell before it erases what it cannot recycle: no bin on the drive, or too big for
+/// it. Without this it deletes for good, silently.
+#[implement(IFileOperationProgressSink)]
+struct OnlyRecycle(std::sync::Arc<AtomicBool>);
+
+#[allow(non_snake_case)]
+impl IFileOperationProgressSink_Impl for OnlyRecycle_Impl {
+    fn PreDeleteItem(&self, flags: u32, _: Ref<IShellItem>) -> windows::core::Result<()> {
+        if flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 != 0 {
+            return Ok(());
+        }
+        self.0.store(true, Ordering::Relaxed);
+        Err(windows::Win32::Foundation::E_ABORT.into())
     }
-    from.push(0);
-    let mut op = SHFILEOPSTRUCTW {
-        wFunc: FO_DELETE,
-        pFrom: windows::core::PCWSTR(from.as_ptr()),
-        fFlags: (FOF_ALLOWUNDO | FOF_NO_UI).0 as u16,
-        ..Default::default()
-    };
-    match unsafe { SHFileOperationW(&mut op) } {
-        0 => Ok(()),
-        e => Err(format!("SHFileOperationW: {e:#x}")),
+    fn StartOperations(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn FinishOperations(&self, _: HRESULT) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreRenameItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostRenameItem(
+        &self,
+        _: u32,
+        _: Ref<IShellItem>,
+        _: &PCWSTR,
+        _: HRESULT,
+        _: Ref<IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreMoveItem(
+        &self,
+        _: u32,
+        _: Ref<IShellItem>,
+        _: Ref<IShellItem>,
+        _: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostMoveItem(
+        &self,
+        _: u32,
+        _: Ref<IShellItem>,
+        _: Ref<IShellItem>,
+        _: &PCWSTR,
+        _: HRESULT,
+        _: Ref<IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreCopyItem(
+        &self,
+        _: u32,
+        _: Ref<IShellItem>,
+        _: Ref<IShellItem>,
+        _: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostCopyItem(
+        &self,
+        _: u32,
+        _: Ref<IShellItem>,
+        _: Ref<IShellItem>,
+        _: &PCWSTR,
+        _: HRESULT,
+        _: Ref<IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostDeleteItem(
+        &self,
+        _: u32,
+        _: Ref<IShellItem>,
+        _: HRESULT,
+        _: Ref<IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostNewItem(
+        &self,
+        _: u32,
+        _: Ref<IShellItem>,
+        _: &PCWSTR,
+        _: &PCWSTR,
+        _: u32,
+        _: HRESULT,
+        _: Ref<IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn UpdateProgress(&self, _: u32, _: u32) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn ResetTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PauseTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn ResumeTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+/// Moves files to the Recycle Bin, quietly: this runs by itself, not on a click. A file that
+/// cannot go there stays where it is.
+pub fn to_recycle_bin(paths: &[String]) -> Result<(), String> {
+    let refused = std::sync::Arc::new(AtomicBool::new(false));
+    let done = (|| -> windows::core::Result<_> {
+        unsafe {
+            // Fails only when the thread already has an apartment, which serves as well.
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
+            op.SetOperationFlags(FOF_NO_UI | FOFX_RECYCLEONDELETE | FOFX_EARLYFAILURE)?;
+            let sink: IFileOperationProgressSink = OnlyRecycle(refused.clone()).into();
+            for p in paths {
+                let path = HSTRING::from(p.replace('/', "\\"));
+                let item: IShellItem = SHCreateItemFromParsingName(&path, None::<&IBindCtx>)?;
+                op.DeleteItem(&item, &sink)?;
+            }
+            op.PerformOperations()?;
+            op.GetAnyOperationsAborted()
+        }
+    })();
+    match done {
+        _ if refused.load(Ordering::Relaxed) => {
+            Err(t("Корзина недоступна, файл остался на месте").into())
+        }
+        Ok(aborted) if !aborted.as_bool() => Ok(()),
+        Ok(_) => Err(t("Не всё удалось убрать в корзину").into()),
+        Err(e) => Err(format!("IFileOperation: {e}")),
     }
 }
 
@@ -1512,6 +1633,18 @@ fn put_clipboard(blocks: &[(u32, HGLOBAL)]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore] // puts a file into the real Recycle Bin
+    fn a_file_goes_to_the_recycle_bin() {
+        let dir = std::env::temp_dir().join(format!("snapling-bin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a b.txt");
+        std::fs::write(&file, "x").unwrap();
+        to_recycle_bin(&[file.to_string_lossy().into_owned()]).unwrap();
+        assert!(!file.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn the_logon_task_escapes_its_values() {

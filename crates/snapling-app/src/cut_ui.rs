@@ -1,5 +1,6 @@
 //! The video window: «Обрезка» cuts pieces out of a recording, joins and speeds it up; «Студия» adds
 //! the look, zoom, camera and subtitles of a studio recording. Saves a copy beside the video.
+use crate::blur_ui::{BlurUi, Change};
 use crate::studio_panel::{self, Panel, Tab, rail};
 use crate::studio_sound::{self, Shelf};
 use crate::studio_timeline::{self, Pick, Timeline, clock};
@@ -16,6 +17,7 @@ use snapling_core::look::{self, Bg, Format, Look, Word};
 use snapling_core::mix::Mix;
 use snapling_core::studio;
 use snapling_core::studio_comp::CamFrame;
+use snapling_core::track::{self, Area};
 use snapling_core::{captions, history, storage};
 use snapling_win::play::Player;
 use std::path::{Path, PathBuf};
@@ -47,6 +49,7 @@ struct Ask {
     width: u32,
     out: (u32, u32),
     scene: Option<Scene>,
+    blurs: Vec<Area>,
 }
 
 fn image(size: (u32, u32), px: &[u8]) -> egui::ColorImage {
@@ -82,6 +85,15 @@ fn preview_thread(
                     held = Some((ask.at, w, h, px));
                 }
                 let (_, w, h, px) = held.as_ref().ok_or("no frame")?;
+                let blurred;
+                let px = if ask.blurs.is_empty() {
+                    px
+                } else {
+                    let mut own = px.clone();
+                    track::apply(&mut own, *w, *h, &ask.blurs, ask.at);
+                    blurred = own;
+                    &blurred
+                };
                 let Some(scene) = &ask.scene else {
                     return Ok(image((*w, *h), px));
                 };
@@ -337,6 +349,25 @@ struct Cutter {
     saving: Option<(mpsc::Receiver<Saved>, Work)>,
     closing: bool,
     asking: bool,
+    /// The window may close without asking.
+    leave: bool,
+    /// The last write of the work failed.
+    lost: bool,
+    /// Bottom right corner of the close button, where the question grows from.
+    cross: Pos2,
+    /// Blurred areas of the recording.
+    blurs: Vec<Area>,
+    blur: BlurUi,
+    /// What the last asked picture was made with: the raw frame or not, and the areas.
+    drawn: (bool, Vec<Area>),
+    /// The question about lost pieces before saving is up.
+    warned: bool,
+    /// Areas whose edges were pulled out and are to be searched there.
+    stretched: Vec<u32>,
+    /// The work beside the video did not read; nothing is written or saved until told to go on.
+    unread: bool,
+    /// Bottom right corner of the save button, where that question grows from.
+    save_at: Pos2,
     done: Option<(PathBuf, String)>,
     error: String,
 }
@@ -345,6 +376,9 @@ impl Cutter {
     fn new(ctx: &egui::Context, src: PathBuf, info: (f64, u32), video: (u32, u32)) -> Self {
         let (seconds, fps) = info;
         let work = Work::load(&src, seconds);
+        let mut bad = studio::work_path(&src).into_os_string();
+        bad.push(".bad");
+        let unread = !studio::work_path(&src).is_file() && Path::new(&bad).is_file();
         let studio = StudioUi::load(&src, seconds, work.as_ref(), ctx);
         let cam = studio.as_ref().and_then(|s| s.cam.clone());
         let (ask, frames) = preview_thread(src.clone(), cam, ctx.clone());
@@ -362,12 +396,15 @@ impl Cutter {
             words: Vec::new(),
             look: Look::default(),
             mix: Mix::default(),
+            blurs: Vec::new(),
+            lost_ok: false,
         });
         if let Some(s) = &studio {
             (kept.segs, kept.look) = (s.segs.clone(), s.look.clone());
         }
         let (edit, join) = (kept.edit.clone(), kept.join.clone());
         let opening = listen(&src, studio.as_ref().map(|s| s.mix.clone()), ctx);
+        let blurs = kept.blurs.clone();
         let sound = ui::state_get(VOLUME_KEY);
         Self {
             panel: Panel::new(&src),
@@ -410,6 +447,16 @@ impl Cutter {
             saving: None,
             closing: false,
             asking: false,
+            leave: false,
+            lost: false,
+            cross: Pos2::ZERO,
+            blurs,
+            blur: BlurUi::default(),
+            drawn: (false, Vec::new()),
+            warned: false,
+            stretched: Vec::new(),
+            unread,
+            save_at: Pos2::ZERO,
             done: None,
             error: String::new(),
         }
@@ -472,6 +519,13 @@ impl Cutter {
         }
         self.mix(ctx);
         self.poll_save(ctx);
+        // What is found goes into the last undo step too: it is no change of its own.
+        if let Some(res) = self.blur.poll(&mut self.blurs, &mut self.kept.blurs) {
+            self.unwritten = Some(Instant::now());
+            if let Err(e) = res {
+                self.error = tf("Не удалось проследить за областью.\n{e}", &[("e", &e)]);
+            }
+        }
         if let Some(since) = self.unwritten {
             let left = WRITE_AFTER.saturating_sub(since.elapsed());
             if left.is_zero() {
@@ -550,7 +604,12 @@ impl Cutter {
             at: self.pos,
             width: self.shot.width,
             out: self.shot.out,
-            scene: self.studio.as_ref().map(StudioUi::scene),
+            scene: self
+                .studio
+                .as_ref()
+                .filter(|_| !self.blurring())
+                .map(StudioUi::scene),
+            blurs: self.blurs.clone(),
         };
         if self.ask.send(ask).is_ok() {
             self.busy = true;
@@ -568,10 +627,75 @@ impl Cutter {
             .map_or((w, h), |s| s.look.out_size(w, h))
     }
 
+    /// Areas are drawn and moved on the raw frame: the studio picture zooms and moves it.
+    fn blurring(&self) -> bool {
+        let picked = matches!(self.timeline.pick, Pick::Blur(i) if i < self.blurs.len());
+        self.blur.drawing || (picked && !self.playing)
+    }
+
+    /// A box drawn or moved on the frame: searched for from here.
+    fn placed(&mut self, ctx: &egui::Context, change: Change) {
+        self.pause();
+        self.commit();
+        let i = match change.id {
+            Some(id) => self.blurs.iter().position(|a| a.id == id),
+            None => {
+                let id = self.blurs.iter().map(|a| a.id + 1).max().unwrap_or(0);
+                self.blurs.push(Area {
+                    id,
+                    oval: self.blur.oval,
+                    cubes: self.blur.cubes,
+                    start: 0.0,
+                    end: self.edit.duration,
+                    keys: Vec::new(),
+                });
+                Some(self.blurs.len() - 1)
+            }
+        };
+        let Some(i) = i else {
+            return;
+        };
+        let at = self.pos.min(self.edit.duration - 0.05).max(0.0);
+        let area = &mut self.blurs[i];
+        self.blur
+            .follow(&self.src, area, (at, change.rect), self.fps, ctx);
+        self.blur.drawing = false;
+        self.timeline.pick = Pick::Blur(i);
+        self.commit();
+    }
+
+    /// Searches what area `id` never went over.
+    fn go_on(&mut self, ctx: &egui::Context, id: u32) {
+        let Some(area) = self.blurs.iter_mut().find(|a| a.id == id) else {
+            return;
+        };
+        self.blur.resume(&self.src, area, self.fps, ctx);
+        if let Some(kept) = self.kept.blurs.iter_mut().find(|a| a.id == id) {
+            kept.clone_from(area);
+        }
+        self.unwritten = Some(Instant::now());
+    }
+
+    /// The first area lost somewhere in what stays of the video, and that second.
+    fn lost_piece(&self) -> Option<(usize, f64)> {
+        let keep = self.edit.keep_ranges();
+        self.blurs.iter().enumerate().find_map(|(i, a)| {
+            let at = a.lost_runs().into_iter().find_map(|(from, to)| {
+                let seen = keep.iter().find(|r| from < r.1 && to > r.0)?;
+                Some(from.max(seen.0))
+            })?;
+            Some((i, at))
+        })
+    }
+
     /// The size of the picture in a stage of `room` points. The pixels behind it follow after
     /// the stage stops changing, at once for another format.
     fn follow(&mut self, ctx: &egui::Context, room: Vec2) -> Vec2 {
-        let (w, h) = self.out_size();
+        let (w, h) = if self.blurring() {
+            self.video
+        } else {
+            self.out_size()
+        };
         let (w, h) = (w.max(2) as f32, h.max(2) as f32);
         let ppp = ctx.pixels_per_point();
         let k = (room.x * ppp / w).min(room.y * ppp / h).clamp(0.01, 1.0);
@@ -607,6 +731,7 @@ impl Cutter {
     fn snap(&self) -> Work {
         let mut now = self.kept.clone();
         (now.edit, now.join) = (self.edit.clone(), self.join.clone());
+        now.blurs = self.blurs.clone();
         if let Some(s) = &self.studio {
             (now.segs, now.words) = (s.segs.clone(), s.words.clone());
             (now.look, now.mix) = (s.look.clone(), s.mix.clone());
@@ -617,7 +742,7 @@ impl Cutter {
     /// Whether the cut differs from the last undo step, and whether the look does.
     fn changed(&self) -> (bool, bool) {
         let k = &self.kept;
-        let cut = self.edit != k.edit || self.join != k.join;
+        let cut = self.edit != k.edit || self.join != k.join || self.blurs != k.blurs;
         self.studio.as_ref().map_or((cut, false), |s| {
             (
                 cut || s.segs != k.segs || s.words != k.words || s.mix != k.mix,
@@ -639,7 +764,15 @@ impl Cutter {
         if !cut && !look {
             return;
         }
-        let now = self.snap();
+        let mut now = self.snap();
+        for a in &now.blurs {
+            let old = self.kept.blurs.iter().find(|o| o.id == a.id);
+            if old.is_some_and(|o| a.start < o.start - 1e-6 || a.end > o.end + 1e-6) {
+                self.stretched.push(a.id);
+            }
+        }
+        // What was accepted as lost is not what there is now.
+        now.lost_ok &= now.blurs == self.kept.blurs;
         let again = now.edit != self.kept.edit;
         self.undo.push(std::mem::replace(&mut self.kept, now));
         if self.undo.len() > UNDO_MAX {
@@ -648,6 +781,7 @@ impl Cutter {
         self.redo.clear();
         self.done = None;
         self.asking = false;
+        self.warned = false;
         self.keep(cut, look);
         if again {
             self.sound();
@@ -659,15 +793,18 @@ impl Cutter {
         if look && let Some(s) = &self.studio {
             s.remember();
         }
-        if cut {
+        if cut || look {
             self.unwritten = Some(Instant::now());
         }
     }
 
     fn write(&mut self) {
-        if self.unwritten.take().is_some()
-            && let Err(e) = self.kept.save(&self.src)
-        {
+        if self.unwritten.take().is_none() || self.unread {
+            return;
+        }
+        let done = self.kept.save(&self.src);
+        self.lost = done.is_err();
+        if let Err(e) = done {
             self.error = tf("Не удалось сохранить правки.\n{e}", &[("e", &e)]);
         }
     }
@@ -691,6 +828,8 @@ impl Cutter {
     fn restore(&mut self, to: Work) {
         self.edit = to.edit.clone();
         self.join = to.join.clone();
+        self.blur.stop();
+        self.blurs = to.blurs.clone();
         if let Some(s) = &mut self.studio {
             (s.segs, s.words) = (to.segs.clone(), to.words.clone());
             (s.look, s.mix) = (to.look.clone(), to.mix.clone());
@@ -792,6 +931,10 @@ impl Cutter {
                 s.mix.music = None;
                 None
             }
+            (Pick::Blur(i), _) if i < self.blurs.len() => {
+                self.blurs.remove(i);
+                None
+            }
             (Pick::Zoom(i), Some(s)) if i < s.segs.len() => {
                 s.segs.remove(i);
                 None
@@ -831,10 +974,6 @@ impl Cutter {
             }
             return;
         }
-        // The window with the music takes Esc itself.
-        if self.shelf.open || self.panel.speech.typing() || ctx.text_edit_focused() {
-            return;
-        }
         // Other alphabets go by the place of the key, Latin layouts by its letter.
         let latin = |k: Key| matches!(k.name().as_bytes(), [c] if c.is_ascii_alphabetic());
         let chord = |k: Key, m: Modifiers| {
@@ -847,16 +986,27 @@ impl Cutter {
                 i.events.len() < before
             })
         };
+        if chord(Key::S, Modifiers::COMMAND) {
+            self.save(ctx);
+            return;
+        }
+        // The window with the music takes Esc itself.
+        if self.shelf.open || self.panel.speech.typing() || ctx.text_edit_focused() {
+            return;
+        }
         let hit = |k: Key| chord(k, Modifiers::NONE);
         if !egui::Popup::is_any_open(ctx) && hit(Key::Escape) {
-            self.commit();
-            if self.chosen && !self.asking {
+            if self.warned {
+                self.warned = false;
+            } else if self.asking {
+                self.asking = false;
+            } else if self.blur.drawing || matches!(self.timeline.pick, Pick::Blur(_)) {
+                self.blur.drawing = false;
+                self.timeline.pick = Pick::None;
+            } else if self.chosen {
                 self.chosen = false;
             } else {
-                if self.asking || self.kept == self.clean {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                self.asking = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
         if chord(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT) | chord(Key::Y, Modifiers::COMMAND)
@@ -980,12 +1130,24 @@ impl Cutter {
         self.pause();
         self.flush();
         self.commit();
+        if self.unread {
+            return;
+        }
         if self.studio.as_ref().is_some_and(StudioUi::music_lost) {
             self.error =
                 t("Файл музыки не читается. Замените музыку или уберите её во вкладке «Звук».")
                     .into();
             return;
         }
+        if self.blur.busy() {
+            self.error = t("Подожди, я ещё веду область.").into();
+            return;
+        }
+        if !self.kept.lost_ok && self.lost_piece().is_some() {
+            self.warned = true;
+            return;
+        }
+        self.warned = false;
         let stem = self
             .src
             .file_stem()
@@ -1033,11 +1195,14 @@ impl Cutter {
                         ranges: &ranges,
                         speed,
                         mix: &work.mix,
+                        blurs: &work.blurs,
                     },
                     &dst,
                     report,
                 ),
-                None => snapling_win::export::cut(&src, &dst, &ranges, speed, join, report),
+                None => {
+                    snapling_win::export::cut(&src, &dst, &ranges, speed, join, &work.blurs, report)
+                }
             };
             if let Ok((out, _)) = &done {
                 for old in [
@@ -1059,6 +1224,10 @@ impl Cutter {
         self.done = None;
         self.asking = false;
         self.error.clear();
+        if self.studio.is_some() {
+            // The exported look stays with the video even when nothing else was changed.
+            self.unwritten = Some(Instant::now());
+        }
     }
 
     /// The subtitles beside the video, with the times of the saved one.
@@ -1084,10 +1253,12 @@ impl Cutter {
         let (mut undo, mut redo, mut save) = (false, false, false);
         ui::drag_area(ui, ui.max_rect());
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.scope(ui::caption_buttons);
+            self.cross = ui.scope(ui::caption_buttons).response.rect.right_bottom();
             ui.add_space(4.0);
             ui.add_enabled_ui(idle, |ui| {
-                save = ui::primary(ui, t("Сохранить видео"), None, ui::BTN_S).clicked();
+                let button = ui::primary(ui, t("Сохранить видео"), None, ui::BTN_S);
+                self.save_at = button.rect.right_bottom();
+                save = button.clicked();
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.add_space(8.0);
                 let (back, forth) = (icon::ARROW_COUNTER_CLOCKWISE, icon::ARROW_CLOCKWISE);
@@ -1110,7 +1281,7 @@ impl Cutter {
                 let title = if self.studio.is_some() {
                     t("Студия")
                 } else {
-                    t("Обрезка")
+                    t("Обрезка видео")
                 };
                 ui.label(RichText::new(title).font(ui::semi(ui::TEXT_S)));
                 let name = self
@@ -1246,6 +1417,7 @@ impl Cutter {
             list.push((icon::SUBTITLES, t("Субтитры по речи"), ""));
             list.push((icon::MUSIC_NOTES, t("Добавить музыку"), "M"));
         }
+        list.push((icon::EYE_SLASH, t("Размыть область"), ""));
         list.push((join_icon, join_text, ""));
         let need: f32 = list.iter().map(|b| tool_width(ui, b.1, b.2) + 8.0).sum();
         let small = ctx.content_rect().width() < 1000.0 || need + 170.0 > ui.available_width();
@@ -1273,6 +1445,11 @@ impl Cutter {
             });
         });
         match hit {
+            Some(i) if i + 2 == list.len() => {
+                self.pause();
+                self.timeline.pick = Pick::None;
+                self.blur.drawing = true;
+            }
             Some(0) => self.split(),
             Some(1) => self.delete(),
             Some(2) if studio => self.add_zoom(),
@@ -1299,6 +1476,7 @@ impl Cutter {
             &mut self.edit,
             self.studio.as_mut(),
             &self.marks,
+            &mut self.blurs,
             self.pos,
             self.playing,
         );
@@ -1440,7 +1618,13 @@ impl Cutter {
             None if self.error.is_empty() => ui::skeleton(ui, pic, 6.0),
             None => {}
         }
-        let (seen, taken) = self.subtitles(ui, &r, pic);
+        let blurring = self.blurring();
+        let (seen, taken) = if blurring {
+            self.grip = None;
+            (false, true)
+        } else {
+            self.subtitles(ui, &r, pic)
+        };
         if r.clicked() && self.saving.is_none() && !taken {
             if seen && self.chosen {
                 self.chosen = false;
@@ -1449,6 +1633,25 @@ impl Cutter {
             }
         }
         let idle = self.saving.is_none();
+        if blurring {
+            if idle {
+                let area = match self.timeline.pick {
+                    Pick::Blur(i) => self.blurs.get_mut(i),
+                    _ => None,
+                };
+                let (change, outside) = self.blur.stage(ui, &r, pic, area, self.pos);
+                if outside {
+                    self.timeline.pick = Pick::None;
+                }
+                if let Some(change) = change {
+                    self.placed(&ctx, change);
+                }
+                if let Some(id) = self.blur.more.take() {
+                    self.go_on(&ctx, id);
+                }
+            }
+            return;
+        }
         let Some(s) = &mut self.studio else {
             return;
         };
@@ -1492,10 +1695,10 @@ impl Cutter {
         }
     }
 
-    /// The card over the stage: saving, the question before closing, an error or the result.
+    /// The card over the stage: saving, an error or the result.
     fn message(&mut self, ctx: &egui::Context, stage: Rect) {
         let saving = self.saving.is_some();
-        if !saving && !self.asking && self.error.is_empty() && self.done.is_none() {
+        if !saving && !self.unread && self.error.is_empty() && self.done.is_none() {
             return;
         }
         let p = ui::pal(ctx);
@@ -1514,8 +1717,8 @@ impl Cutter {
                         ui.set_width(wide - 32.0);
                         if saving {
                             self.saving_card(ui);
-                        } else if self.asking {
-                            self.asking_card(ui);
+                        } else if self.unread {
+                            self.unread_card(ui);
                         } else if !self.error.is_empty() {
                             self.error_card(ui);
                         } else {
@@ -1545,17 +1748,74 @@ impl Cutter {
         ui::wrapped(ui, RichText::new(hint).size(ui::TEXT_XS).color(p.muted));
     }
 
-    fn asking_card(&mut self, ui: &mut egui::Ui) {
-        line(ui, |ui| {
-            if ui::tone(ui, t("Закрыть"), None, ui::BTN_S).clicked() {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-            if ui::tone(ui, t("Остаться"), None, ui::BTN_S).clicked() {
-                self.asking = false;
-            }
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui::short(ui, RichText::new(t("Закрыть без сохранения?")));
+    /// The question under the close button when the video was not saved since the last change.
+    fn question(&mut self, ctx: &egui::Context) {
+        let text = if self.blur.busy() {
+            t("Я ещё веду область. Недоведённое останется красным")
+        } else if self.lost || self.unread {
+            t("Правки не записались и пропадут")
+        } else {
+            t("Видео ещё не сохранено, правки останутся")
+        };
+        let (mut save, mut close) = (false, false);
+        let corner = self.cross + vec2(-4.0, 4.0);
+        let area = bubble(ctx, "cut-ask", corner, self.asking, |ui| {
+            ui::wrapped(ui, RichText::new(text));
+            ui.add_space(8.0);
+            line(ui, |ui| {
+                close = ui::tone(ui, t("Закрыть"), None, ui::BTN_S).clicked();
+                save = ui::primary(ui, t("Сохранить видео"), None, ui::BTN_S).clicked();
             });
+        });
+        if close {
+            self.leave = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if save {
+            self.save(ctx);
+        } else if area.is_some_and(|a| a.clicked_elsewhere()) {
+            self.asking = false;
+        }
+    }
+
+    /// The question under the save button when an area was lost somewhere.
+    fn warning(&mut self, ctx: &egui::Context) {
+        let (mut show, mut save) = (false, false);
+        let corner = self.save_at + vec2(0.0, 4.0);
+        let area = bubble(ctx, "cut-lost", corner, self.warned, |ui| {
+            ui::wrapped(ui, RichText::new(t("Есть куски, где область потерялась")));
+            ui.add_space(8.0);
+            line(ui, |ui| {
+                save = ui::tone(ui, t("Сохранить так"), None, ui::BTN_S).clicked();
+                show = ui::primary(ui, t("Показать"), None, ui::BTN_S).clicked();
+            });
+        });
+        if show && let Some((i, at)) = self.lost_piece() {
+            self.warned = false;
+            self.pause();
+            self.pos = at;
+            self.timeline.pick = Pick::Blur(i);
+        } else if save {
+            self.kept.lost_ok = true;
+            self.unwritten = Some(Instant::now());
+            self.save(ctx);
+        } else if area.is_some_and(|a| a.clicked_elsewhere()) {
+            self.warned = false;
+        }
+    }
+
+    fn unread_card(&mut self, ui: &mut egui::Ui) {
+        let p = ui::pal(ui.ctx());
+        let text = t("Правки не прочитались. Размытия в них могло не стать");
+        ui::wrapped(ui, RichText::new(text).color(p.warn));
+        ui.add_space(8.0);
+        line(ui, |ui| {
+            if ui::tone(ui, t("Продолжить без них"), None, ui::BTN_S).clicked() {
+                // A whole file beside the video: the one put aside is out of the way.
+                self.unread = false;
+                self.unwritten = Some(Instant::now());
+                self.write();
+            }
         });
     }
 
@@ -1595,6 +1855,45 @@ impl Cutter {
             });
         });
     }
+}
+
+/// A small card that grows from the button above its right edge; `None` while closed.
+fn bubble(
+    ctx: &egui::Context,
+    id: &str,
+    corner: Pos2,
+    open: bool,
+    body: impl FnOnce(&mut egui::Ui),
+) -> Option<Response> {
+    let k = ease(ctx, Id::new(id), open);
+    let seen = Id::new((id, "seen"));
+    let was = ctx.data_mut(|d| std::mem::replace(d.get_temp_mut_or(seen, false), open));
+    if !open {
+        return None;
+    }
+    let p = ui::pal(ctx);
+    let area = egui::Area::new(Id::new((id, "area")))
+        .order(egui::Order::Foreground)
+        .pivot(Align2::RIGHT_TOP)
+        .fixed_pos(corner)
+        .show(ctx, |ui| {
+            ui.set_opacity(k);
+            Frame::new()
+                .fill(p.card)
+                .stroke(Stroke::new(1.0, p.line))
+                .corner_radius(12)
+                .inner_margin(12)
+                .show(ui, |ui| {
+                    ui.set_width(260.0);
+                    body(ui);
+                });
+        })
+        .response;
+    let scale = 0.85 + 0.15 * k;
+    let from = corner.to_vec2() * (1.0 - scale);
+    ctx.set_transform_layer(area.layer_id, egui::emath::TSTransform::new(from, scale));
+    // The click that opened it is still "elsewhere" in this pass.
+    was.then_some(area)
 }
 
 /// A row of a card, filled from the right.
@@ -1776,16 +2075,30 @@ impl eframe::App for Cutter {
         ui::preview(&ctx);
         ui::remember_window(&ctx, "cut");
         ui::frame_edges(&ctx);
-        if self.saving.is_some() && ctx.input(|i| i.viewport().close_requested()) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.cancel_save();
-            self.closing = true;
+        if !self.leave && ctx.input(|i| i.viewport().close_requested()) {
+            if self.saving.is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.cancel_save();
+                self.closing = true;
+            } else {
+                self.flush();
+                self.commit();
+                if self.lost {
+                    self.unwritten = Some(Instant::now());
+                }
+                self.write();
+                if self.lost || self.blur.busy() || self.kept != self.clean {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    self.asking = true;
+                }
+            }
         }
         self.keys(&ctx);
         self.dropped(&ctx);
         self.poll(&ctx);
         ui::set_busy(self.saving.is_some() || self.unwritten.is_some());
         if self.closing && self.saving.is_none() {
+            self.leave = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         let p = ui::pal(&ctx);
@@ -1797,7 +2110,7 @@ impl eframe::App for Cutter {
         let idle = self.saving.is_none();
         let tall = 10.0 + 40.0 + 8.0 + 12.0 + 32.0 + 14.0;
         egui::Panel::bottom("cut-controls")
-            .exact_size(tall + studio_timeline::height(self.studio.as_ref()))
+            .exact_size(tall + studio_timeline::height(self.studio.as_ref(), self.blurs.len()))
             .frame(bare)
             .show(ui, |ui| {
                 let inner = ui.max_rect().shrink2(vec2(20.0, 0.0));
@@ -1852,6 +2165,8 @@ impl eframe::App for Cutter {
             })
             .inner;
         self.message(&ctx, stage);
+        self.question(&ctx);
+        self.warning(&ctx);
         if let Some(s) = self.studio.as_mut() {
             self.shelf.show(&ctx, s);
             if std::mem::take(&mut s.sounds.want) {
@@ -1863,8 +2178,16 @@ impl eframe::App for Cutter {
         if !nudging && !ctx.input(|i| i.pointer.any_down()) {
             self.commit();
         }
+        for id in std::mem::take(&mut self.stretched) {
+            self.go_on(&ctx, id);
+        }
         if let Some(s) = self.studio.as_mut() {
             self.dirty |= s.sync(&self.edit.keep_ranges());
+        }
+        let raw = self.blurring();
+        if self.drawn.0 != raw || self.drawn.1 != self.blurs {
+            self.drawn = (raw, self.blurs.clone());
+            self.dirty = true;
         }
         self.request(&ctx);
     }

@@ -11,7 +11,7 @@ use snapling_core::selection::{Point, Rect};
 use snapling_core::sound::{self, Sound};
 use snapling_core::table;
 use snapling_core::{annotate, history, mem, storage};
-use snapling_scene::{MemoryCard, MenuIcon, MenuRow, MenuThumb, ToastAction, ToastKind};
+use snapling_scene::{LastKind, MemoryCard, MenuIcon, MenuRow, MenuThumb, ToastAction, ToastKind};
 use snapling_win::overlay::Outcome;
 use snapling_win::rec_ui::Ask;
 use snapling_win::record::Recording;
@@ -113,8 +113,8 @@ fn is_mp4(p: &Path) -> bool {
 type ExportFailed = (String, PathBuf, bool, bool);
 static EXPORTS: Mutex<Vec<Result<Exported, ExportFailed>>> = Mutex::new(Vec::new());
 static EXPORT_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Link of the last upload, from its thread.
-static UPLOADED: Mutex<Option<Result<String, String>>> = Mutex::new(None);
+/// Link of the last upload, from its thread; `true`: it was cancelled too late.
+static UPLOADED: Mutex<Option<(Result<String, String>, bool)>> = Mutex::new(None);
 
 thread_local! {
     /// Last confirmed region in screen coordinates, for "repeat region".
@@ -222,8 +222,8 @@ thread_local! {
     static REPLAY_FIT: Cell<Option<Fit>> = const { Cell::new(None) };
     /// What «Try again» of a failed shot repeats.
     static LAST_ACTION: Cell<Option<Action>> = const { Cell::new(None) };
-    /// A card asked for the settings window.
-    static ASK_SETTINGS: Cell<bool> = const { Cell::new(false) };
+    /// A card asked for the settings window, on this tab.
+    static ASK_SETTINGS: Cell<Option<&'static str>> = const { Cell::new(None) };
     /// The replay runs because a game is in front, not because `[replay] enabled`.
     static GAME_ON: Cell<bool> = const { Cell::new(false) };
     /// When the game left the front; the replay stops 10 s later.
@@ -241,8 +241,6 @@ thread_local! {
     static DELAY: Cell<u32> = const { Cell::new(3) };
     /// `[ocr] panel`.
     static OCR_PANEL: Cell<bool> = const { Cell::new(true) };
-    /// `[upload] host` is not off.
-    static UPLOAD_ON: Cell<bool> = const { Cell::new(false) };
     static SHOT_CURSOR: Cell<bool> = const { Cell::new(false) };
     /// What the last warning listed: the same problems are not shown again on every reload.
     static REPORTED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
@@ -417,17 +415,16 @@ pub(crate) fn is_recording() -> bool {
     RECORDING.with(|r| r.borrow().is_some())
 }
 
-/// The newest entry of the history whose picture file is still there.
-fn last_shot() -> Option<history::Entry> {
-    history::load(&history_file()).into_iter().rev().find(|e| {
-        let p = Path::new(&e.path);
-        let picture = p.extension().is_some_and(|x| {
-            ["png", "jpg", "jpeg", "webp"]
-                .iter()
-                .any(|k| x.eq_ignore_ascii_case(k))
-        });
-        picture && p.is_file()
-    })
+/// The newest shot or recording of the history whose file is still there.
+fn last_made() -> Option<(history::Entry, LastKind)> {
+    history::load(&history_file())
+        .into_iter()
+        .rev()
+        .find_map(|e| {
+            let p = Path::new(&e.path);
+            let kind = LastKind::of(p).filter(|_| p.is_file())?;
+            Some((e, kind))
+        })
 }
 
 fn age(time: &str) -> String {
@@ -479,7 +476,15 @@ fn menu_thumb(path: &Path) -> Option<std::sync::Arc<MenuThumb>> {
 
 /// The middle of the picture at 128x80.
 fn small_shot(path: &Path) -> Option<MenuThumb> {
-    let (rgba, w, h) = storage::thumbnail(path, 320).ok()?;
+    let (rgba, w, h) = if is_mp4(path) {
+        let (w, h, mut px, _) = frame_of_width(path, 320)?;
+        for p in px.as_chunks_mut::<4>().0 {
+            p.swap(0, 2);
+        }
+        (px, w, h)
+    } else {
+        storage::thumbnail(path, 320).ok()?
+    };
     let (cw, ch) = (w.min(h * 8 / 5).max(1), h.min(w * 5 / 8).max(1));
     let (left, top) = ((w - cw) / 2, (h - ch) / 2);
     let mut cut = Vec::with_capacity((cw * ch * 4) as usize);
@@ -502,18 +507,43 @@ fn small_shot(path: &Path) -> Option<MenuThumb> {
     })
 }
 
-/// A click on the last shot of the menu.
-fn last_shot_action(what: MenuIcon) {
-    let Some(e) = last_shot() else {
+/// A click on the last shot or recording of the menu.
+fn last_action(what: MenuIcon) {
+    let Some((e, kind)) = last_made() else {
         return play(Sound::Error);
     };
     let path = Path::new(&e.path);
     let hooks = history_hooks();
     let done = match what {
-        MenuIcon::LastCopy => (hooks.copy_image)(path).map(|()| play(Sound::Copy)),
+        MenuIcon::LastPlay => {
+            open_path(path);
+            Ok(())
+        }
+        MenuIcon::LastCut => {
+            cut_video(Some(path.to_path_buf()));
+            Ok(())
+        }
+        MenuIcon::LastFolder => {
+            select_in_explorer(path);
+            Ok(())
+        }
+        MenuIcon::LastCopy if kind == LastKind::Shot => {
+            (hooks.copy_image)(path).map(|()| play(Sound::Copy))
+        }
+        // Areas set in the studio are not in the file until it is saved there.
+        MenuIcon::LastCopy
+            if kind == LastKind::Video
+                && !snapling_core::track::load(path).is_ok_and(|a| a.is_empty()) =>
+        {
+            play(Sound::Error);
+            notify_warn(t("Размытие ещё не в файле. Сохрани видео в студии"), "");
+            cut_video(Some(path.to_path_buf()));
+            Ok(())
+        }
+        MenuIcon::LastCopy => snapling_win::copy_file(path).map(|()| play(Sound::Copy)),
         MenuIcon::LastEdit => (hooks.edit)(path, &e.app),
         MenuIcon::LastPin => (hooks.pin)(path),
-        _ => load_image(path).map(translate),
+        _ => load_image(path).map(|img| translate(&img)),
     };
     if let Err(err) = done {
         error!("last shot: {err}");
@@ -597,13 +627,7 @@ fn menu_rows(cfg: &Config, recording: bool, open: bool) -> Vec<MenuRow> {
             let size = if bytes == 0 {
                 String::new()
             } else {
-                let mb = bytes as f64 / 1e6;
-                let mb = if mb < 10.0 {
-                    format!("{mb:.1}")
-                } else {
-                    format!("{mb:.0}")
-                };
-                tf("{0} МБ", &[("0", &mb)])
+                file_size(bytes)
             };
             let pause = if m.paused_at.is_some() {
                 t("Продолжить")
@@ -617,11 +641,12 @@ fn menu_rows(cfg: &Config, recording: bool, open: bool) -> Vec<MenuRow> {
         if let Some((text, button)) = crate::update_win::menu_line() {
             rows.push(MenuRow::Update(text, button));
         }
-        if let Some(e) = last_shot() {
+        if let Some((e, kind)) = last_made() {
             rows.push(MenuRow::Last(
                 t("Последний").to_string(),
                 age(&e.time),
                 menu_thumb(Path::new(&e.path)),
+                kind,
             ));
         }
     }
@@ -700,6 +725,22 @@ fn menu_rows(cfg: &Config, recording: bool, open: bool) -> Vec<MenuRow> {
         ]),
     ]);
     rows
+}
+
+fn file_size(bytes: u64) -> String {
+    let mb = bytes as f64 / 1e6;
+    let mb = if mb < 10.0 {
+        format!("{mb:.1}")
+    } else {
+        format!("{mb:.0}")
+    };
+    tf("{0} МБ", &[("0", &mb)])
+}
+
+/// «0:42 · 4.2 МБ».
+fn clip_facts(file: &Path, secs: u32) -> String {
+    let bytes = std::fs::metadata(file).map_or(0, |m| m.len());
+    format!("{}:{:02} · {}", secs / 60, secs % 60, file_size(bytes))
 }
 
 /// Writes one option of the tray's recording group; `cfg` follows at once.
@@ -877,18 +918,21 @@ fn deliver(
     force_copy: bool,
 ) {
     play(Sound::Capture);
-    let copied = (force_copy || COPY_ON_CAPTURE.get()) && copy(&img, t0);
+    let wanted = force_copy || COPY_ON_CAPTURE.get();
+    let copied = wanted && copy(&img, t0);
     let auto_save = SAVE.with(|s| s.borrow().as_ref().is_some_and(|(_, c)| c.auto_save));
     let saved = Saved::default();
     if TOAST.get() && !EDITOR_ON_CAPTURE.get() && !snapling_win::fullscreen_game() {
-        notify(
-            &img,
-            &app,
-            copied,
-            auto_save.then(|| saved.clone()),
-            "",
-            None,
-        );
+        let saved = auto_save.then(|| saved.clone());
+        if wanted && !copied {
+            let shot = snapling_win::Image {
+                bgra: img.bgra.clone(),
+                ..img
+            };
+            not_copied(shot, app.clone(), saved);
+        } else {
+            notify(&img, &app, copied, saved, None, None);
+        }
     }
     match (auto_save, EDITOR_ON_CAPTURE.get()) {
         (true, true) => {
@@ -905,22 +949,45 @@ fn deliver(
     }
 }
 
+/// The clipboard was busy: the card keeps the shot until it gets there or is closed.
+fn not_copied(img: snapling_win::Image, app: String, saved: Option<Saved>) {
+    snapling_win::toast::show(
+        Some(img),
+        ToastKind::NotCopied,
+        t("Не скопировалось").to_string(),
+        t("Буфер занят другой программой").to_string(),
+        Box::new(move |action, img| {
+            let Some(img) = img.filter(|_| action == ToastAction::Retry) else {
+                return;
+            };
+            if copy(&img, Instant::now()) {
+                play(Sound::Copy);
+                notify(&img, &app, true, saved, None, None);
+            } else {
+                not_copied(img, app, saved);
+            }
+        }),
+    );
+}
+
 /// Notification with the shot; its buttons get the image, so nothing stays behind after it.
-/// `saved`: the file the shot is being written to; `video`: seconds of a recorded MP4.
+/// `saved`: the file the shot is being written to; `note`: title and line of what went wrong with
+/// a recording; `video`: seconds of a recorded MP4.
 fn notify(
     img: &snapling_win::Image,
     app: &str,
     copied: bool,
     saved: Option<Saved>,
-    note: &str,
+    note: Option<(&str, String)>,
     video: Option<u32>,
 ) {
     let shot = snapling_win::Image {
         bgra: img.bgra.clone(),
         ..*img
     };
-    let title = if !note.is_empty() {
-        t("Проблема со звуком записи")
+    let noted = note.is_some();
+    let title = if let Some((title, _)) = &note {
+        *title
     } else if video.is_some() && copied {
         t("Клип в буфере")
     } else if video.is_some() {
@@ -930,12 +997,10 @@ fn notify(
     } else {
         t("Снимок готов")
     };
-    let sub = if !note.is_empty() {
-        note.to_string()
-    } else if app.is_empty() {
-        format!("{} × {}", img.width, img.height)
-    } else {
-        format!("{app} · {} × {}", img.width, img.height)
+    let sub = match &note {
+        Some((_, sub)) => sub.clone(),
+        None if app.is_empty() => format!("{} × {}", img.width, img.height),
+        None => format!("{app} · {} × {}", img.width, img.height),
     };
     let app = app.to_string();
     let file = saved.is_some();
@@ -943,13 +1008,10 @@ fn notify(
     let source = path.clone();
     let (kind, sub) = match (video, path()) {
         (Some(secs), Some(p)) => {
-            let kind = video_kind(&p, copied && note.is_empty(), Some(secs));
-            (kind, if note.is_empty() { file_name(&p) } else { sub })
+            let kind = video_kind(&p, copied && !noted, Some(secs));
+            (kind, if noted { sub } else { file_name(&p) })
         }
-        _ => {
-            let link = UPLOAD_ON.get();
-            (ToastKind::Shot { file, link }, sub)
-        }
+        _ => (ToastKind::Shot { file }, sub),
     };
     snapling_win::toast::show(
         Some(shot),
@@ -968,6 +1030,11 @@ fn notify(
             ToastAction::Text => {
                 if let Some(img) = img {
                     recognize(img);
+                }
+            }
+            ToastAction::Translate => {
+                if let Some(img) = img {
+                    translate(&img);
                 }
             }
             ToastAction::Pin => {
@@ -1027,47 +1094,105 @@ fn upload_host(up: &snapling_core::config::Upload) -> String {
     host.rsplit('@').next().unwrap_or("").to_string()
 }
 
+/// The first upload asks; `false`: the user said no.
+fn upload_allowed(up: &snapling_core::config::Upload) -> bool {
+    if up.asked {
+        return true;
+    }
+    if !snapling_win::ask(&tf(
+        "Загрузить снимок в интернет? Файл уйдёт на {h}. Ссылку сможет открыть любой, у кого она есть.",
+        &[("h", &upload_host(up))],
+    )) {
+        return false;
+    }
+    if let Err(e) = Config::update(&crate::ui::config_path(), "upload", "asked", true) {
+        warn!("config: {e}");
+    }
+    true
+}
+
+/// Encodes and uploads; `watch` gets the percent sent and stops it with `false`. Blocks.
+fn send_shot(
+    img: &snapling_win::Image,
+    up: &snapling_core::config::Upload,
+    watch: &mut dyn FnMut(u8) -> bool,
+) -> Result<String, String> {
+    let host = upload_host(up);
+    let secret = snapling_win::secret::get(up.host.secret());
+    let res = storage::encode_png(&img.bgra, img.width, img.height).and_then(|png| {
+        snapling_translate::upload::upload(&png, up, secret.as_deref(), &proxies(), watch)
+    });
+    match &res {
+        Ok(_) => info!("upload {host}: ok"),
+        Err(e) => warn!("upload {host}: {e}"),
+    }
+    res
+}
+
 /// «Ссылка»: asks once, uploads on a worker thread; `poll_upload` shows the result.
 fn share_link(img: snapling_win::Image) {
-    let path = crate::ui::config_path();
-    let Ok(up) = Config::load_or_create(&path).map(|c| c.upload) else {
+    let Ok(up) = Config::load_or_create(&crate::ui::config_path()).map(|c| c.upload) else {
         return play(Sound::Error);
     };
     if up.host == UploadHost::Off {
+        return ASK_SETTINGS.set(Some("Privacy"));
+    }
+    if !upload_allowed(&up) {
         return;
     }
-    let host = upload_host(&up);
-    if !up.asked {
-        if !snapling_win::ask(&tf(
-            "Загрузить снимок в интернет? Файл уйдёт на {h}. Ссылку сможет открыть любой, у кого она есть.",
-            &[("h", &host)],
-        )) {
-            return;
-        }
-        if let Err(e) = Config::update(&path, "upload", "asked", true) {
-            warn!("config: {e}");
-        }
-    }
-    snapling_win::toast::progress(None, t("Загружаю…").to_string(), host.clone());
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let cancelled = cancel.clone();
+    snapling_win::toast::progress_with(
+        None,
+        t("Загружаю…").to_string(),
+        upload_host(&up),
+        Box::new(move |action, _| {
+            if action == ToastAction::Cancel {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }),
+    );
     let thread = snapling_win::record::this_thread();
     std::thread::spawn(move || {
-        let secret = snapling_win::secret::get(up.host.secret());
-        let res = storage::encode_png(&img.bgra, img.width, img.height).and_then(|png| {
-            snapling_translate::upload::upload(&png, &up, secret.as_deref(), &proxies())
+        let res = send_shot(&img, &up, &mut |pct| {
+            // The percent is shared with the video export, whose card then is the one shown.
+            if !EXPORT_BUSY.load(Ordering::Relaxed) {
+                snapling_win::export::PROGRESS.store(pct, Ordering::Relaxed);
+            }
+            !cancelled.load(Ordering::Relaxed)
         });
-        match &res {
-            Ok(_) => info!("upload {host}: ok"),
-            Err(e) => warn!("upload {host}: {e}"),
+        let late = cancelled.load(Ordering::Relaxed);
+        if late && res.is_err() {
+            return info!("upload cancelled");
         }
-        *UPLOADED.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+        *UPLOADED.lock().unwrap_or_else(|e| e.into_inner()) = Some((res, late));
         snapling_win::record::wake(thread);
     });
 }
 
 fn poll_upload() {
-    let Some(res) = UPLOADED.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+    let Some((res, late)) = UPLOADED.lock().unwrap_or_else(|e| e.into_inner()).take() else {
         return;
     };
+    // The shot is public although «Cancel» was pressed: say so, copy only on a press.
+    if late && let Ok(url) = &res {
+        play(Sound::Error);
+        let url = url.clone();
+        return snapling_win::toast::show(
+            None,
+            ToastKind::Uploaded,
+            t("Уже загружено").to_string(),
+            url.clone(),
+            Box::new(move |action, _| {
+                if action == ToastAction::Retry {
+                    match snapling_win::copy_text(&url) {
+                        Ok(()) => snapling_win::toast::pill(t("Ссылка скопирована").to_string()),
+                        Err(e) => snapling_win::warn(&e),
+                    }
+                }
+            }),
+        );
+    }
     match res.and_then(|url| snapling_win::copy_text(&url)) {
         Ok(()) => {
             play(Sound::Copy);
@@ -1195,32 +1320,12 @@ fn read_words(
     engine::recognize(&models, &img.bgra, img.width, img.height)
 }
 
-/// OCR here, then the translation window process: it loads the model and frees it on close,
-/// and offers the download when a model is missing.
-fn translate(img: snapling_win::Image) {
-    let lang = OCR_LANG.with(|l| l.borrow().clone());
-    let paddle = OCR_PADDLE.get();
-    std::thread::spawn(move || {
-        let text = match read_text(&img, &lang, paddle) {
-            Ok(t) if t.trim().is_empty() => {
-                info!("translate: no text");
-                NO_TEXT.store(true, Ordering::Relaxed);
-                return play(Sound::Error);
-            }
-            Ok(t) => t,
-            Err(e) => {
-                error!("ocr: {e}");
-                play(Sound::Error);
-                return snapling_win::warn(&tf(
-                    "Не удалось распознать текст.
-{e}",
-                    &[("e", &e)],
-                ));
-            }
-        };
-        remember_text(&img, &text);
-        text_window(&text, "--translate", None);
-    });
+/// The shot in a window of its own with the translation on it.
+fn translate(img: &snapling_win::Image) {
+    if let Err(e) = crate::photo_ui::spawn(&img.bgra, img.width, img.height) {
+        error!("translate window: {e}");
+        snapling_win::warn(&tf("Не удалось открыть окно перевода.\n{e}", &[("e", &e)]));
+    }
 }
 
 /// The text window process; it deletes the files after reading. `table`: the same text as cells.
@@ -1265,12 +1370,22 @@ pub fn text_hooks() -> crate::translate_ui::Hooks {
 
 /// Hands the shot to a separate editor process through a raw file it deletes after reading.
 fn open_editor(img: snapling_win::Image, app: String) {
+    open_editor_with(img, app, Vec::new(), false);
+}
+
+fn open_editor_with(
+    img: snapling_win::Image,
+    app: String,
+    elements: Vec<annotate::Element>,
+    unsaved: bool,
+) {
     std::thread::spawn(move || {
         let nanos = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let path = edit_dir().join(format!("{nanos}.raw"));
         let started = std::fs::create_dir_all(edit_dir())
+            .and_then(|()| annotate::write_elements(&path, &elements))
             .and_then(|()| annotate::write_raw(&path, &img.bgra, img.width, img.height, &app))
             .and_then(|()| std::env::current_exe())
             .and_then(|exe| {
@@ -1279,15 +1394,18 @@ fn open_editor(img: snapling_win::Image, app: String) {
                         windows::Win32::UI::WindowsAndMessaging::ASFW_ANY,
                     );
                 }
-                std::process::Command::new(exe)
-                    .arg("--edit")
-                    .arg(&path)
-                    .spawn()
+                let mut editor = std::process::Command::new(exe);
+                editor.arg("--edit").arg(&path);
+                if unsaved {
+                    editor.env(crate::editor::UNSAVED_ENV, "1");
+                }
+                editor.spawn()
             });
         match started {
             Ok(_) => info!("editor: {}x{}", img.width, img.height),
             Err(e) => {
                 let _ = std::fs::remove_file(&path);
+                let _ = std::fs::remove_file(annotate::doc_path(&path));
                 error!("editor: {e}");
                 play(Sound::Error);
                 snapling_win::warn(&tf("Не удалось открыть редактор.\n{e}", &[("e", &e)]));
@@ -1352,7 +1470,7 @@ pub fn editor_hooks() -> crate::editor::Hooks {
                 // The editor is its own process: nothing applied the config here.
                 OCR_PADDLE.set(cfg.ocr.engine == Engine::Paddle);
             }
-            translate(snapling_win::Image {
+            translate(&snapling_win::Image {
                 x: 0,
                 y: 0,
                 width,
@@ -1500,11 +1618,7 @@ pub fn history_hooks() -> crate::history_ui::Hooks {
             open_editor(load_image(path)?, app.to_string());
             Ok(())
         },
-        reveal: |path| {
-            let _ = std::process::Command::new("explorer")
-                .arg(format!("/select,{}", path.display()))
-                .spawn();
-        },
+        reveal: select_in_explorer,
         pin: |path| {
             let started = std::env::current_exe().and_then(|exe| {
                 std::process::Command::new(exe)
@@ -1519,6 +1633,31 @@ pub fn history_hooks() -> crate::history_ui::Hooks {
             let paddle = cfg.ocr.engine == Engine::Paddle;
             read_text(&load_image(path)?, cfg.ocr.language.trim(), paddle)
         },
+        link: Some(|path| {
+            let up = Config::load_or_create(&crate::ui::config_path())?.upload;
+            if up.host == UploadHost::Off {
+                return Err(t("Загрузка выключена").into());
+            }
+            if !upload_allowed(&up) {
+                return Ok(None);
+            }
+            send_shot(&load_image(path)?, &up, &mut |_| true).map(Some)
+        }),
+        link_on: || {
+            Config::load_or_create(&crate::ui::config_path())
+                .is_ok_and(|c| c.upload.host != UploadHost::Off)
+        },
+        export: Some(|src, gif| {
+            let mb = share_mb();
+            if !gif && small_enough(src, mb) {
+                return Err(tf("Файл уже меньше {n} МБ", &[("n", &mb)]));
+            }
+            let _busy = snapling_win::Busy::mark();
+            snapling_win::export::CANCEL.store(false, Ordering::Relaxed);
+            export_file(src, &export_dst(src, gif, mb), gif, mb).map(|done| done.0)
+        }),
+        share_mb,
+        trash: snapling_win::to_recycle_bin,
         open_folder: || {
             let cfg = Config::load_or_create(&crate::ui::config_path());
             match cfg.and_then(|c| storage::prepare_dir(&save_dir(&c.save)?)) {
@@ -1527,6 +1666,12 @@ pub fn history_hooks() -> crate::history_ui::Hooks {
             }
         },
     }
+}
+
+/// `[record] share_mb` as the file has it now.
+fn share_mb() -> u32 {
+    let cfg = Config::load_or_create(&crate::ui::config_path()).unwrap_or_default();
+    cfg.record.share_mb.max(1)
 }
 
 fn capture_failed(e: String) {
@@ -1606,7 +1751,7 @@ fn capture_in_game(auto: Option<Outcome>) {
             };
             match img.crop(local) {
                 Some(part) if o == Outcome::Text => recognize(part),
-                Some(part) => translate(part),
+                Some(part) => translate(&part),
                 None => play(Sound::Error),
             }
         }
@@ -1621,6 +1766,7 @@ fn capture_in_game(auto: Option<Outcome>) {
 /// Selection overlay; `auto` runs that action as soon as something is selected.
 fn capture_region(auto: Option<Outcome>) {
     if snapling_win::overlay::is_open() {
+        snapling_win::overlay::refocus();
         return;
     }
     if snapling_win::fullscreen_game() {
@@ -1675,6 +1821,7 @@ fn capture_region(auto: Option<Outcome>) {
             Outcome::Edit => {
                 play(Sound::Capture);
                 // The editor counts the shot as saved then and closes without a question.
+                let unsaved = SAVE.with(|s| s.borrow().is_none());
                 if SAVE.with(|s| s.borrow().as_ref().is_some_and(|(_, c)| c.auto_save)) {
                     let copy = snapling_win::Image {
                         bgra: img.bgra.clone(),
@@ -1682,7 +1829,11 @@ fn capture_region(auto: Option<Outcome>) {
                     };
                     save_async(copy, app.clone(), "region", Saved::default());
                 }
-                open_editor(img, app);
+                let (bgra, elements) = match snapling_win::overlay::take_layers() {
+                    Some(layers) => layers,
+                    None => (img.bgra.clone(), Vec::new()),
+                };
+                open_editor_with(snapling_win::Image { bgra, ..img }, app, elements, unsaved);
             }
             Outcome::Qr => {
                 std::thread::spawn(move || {
@@ -1692,7 +1843,7 @@ fn capture_region(auto: Option<Outcome>) {
                 });
             }
             Outcome::Text => recognize(img),
-            Outcome::Translate => translate(img),
+            Outcome::Translate => translate(&img),
             Outcome::Pin => {
                 play(Sound::Capture);
                 if let Err(e) = snapling_win::pin::show(img) {
@@ -1898,7 +2049,7 @@ fn notify_memory(card: MemoryCard, title: &str, sub: &str, again: impl Fn() + 's
                 let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
                 open_path(&Path::new(&root).join("System32").join("Taskmgr.exe"));
             }
-            ToastAction::Settings => ASK_SETTINGS.set(true),
+            ToastAction::Settings => ASK_SETTINGS.set(Some("Replay")),
             _ => {}
         }),
     );
@@ -1979,37 +2130,52 @@ fn file_name(p: &Path) -> String {
 type Frame = (u32, u32, Vec<u8>, Option<f64>);
 
 fn frame_of(file: &Path) -> Option<Frame> {
-    snapling_win::export::first_frame(file, 256)
+    frame_of_width(file, 256)
+}
+
+fn frame_of_width(file: &Path, width: u32) -> Option<Frame> {
+    snapling_win::export::first_frame(file, width)
         .inspect_err(|e| warn!("first frame: {e}"))
         .ok()
 }
 
 /// A finished video with its first frame, or a GIF, with its buttons. `clip`: it is on the
-/// clipboard; `secs`: its length when known.
-fn notify_video(title: &str, file: PathBuf, clip: bool, secs: Option<u32>, frame: Option<Frame>) {
+/// clipboard; `secs`: its length when known; `note`: what went wrong, instead of the file name.
+fn notify_video(
+    title: &str,
+    file: PathBuf,
+    clip: bool,
+    secs: Option<u32>,
+    frame: Option<Frame>,
+    note: Option<String>,
+) {
     if snapling_win::fullscreen_game() || is_recording() {
         snapling_win::toast::close();
         return;
     }
-    let (img, kind) = if is_mp4(&file) {
-        let secs = secs.or_else(|| frame.as_ref()?.3.map(|s| s.round() as u32));
-        let img = frame.map(|(width, height, bgra, _)| snapling_win::Image {
-            x: 0,
-            y: 0,
-            width,
-            height,
-            bgra,
-        });
-        (img, video_kind(&file, clip, secs))
+    let secs = secs.or_else(|| frame.as_ref()?.3.map(|s| s.round() as u32));
+    let img = frame.map(|(width, height, bgra, _)| snapling_win::Image {
+        x: 0,
+        y: 0,
+        width,
+        height,
+        bgra,
+    });
+    let kind = if is_mp4(&file) {
+        video_kind(&file, clip && note.is_none(), secs)
     } else {
-        (None, ToastKind::File)
+        ToastKind::File
     };
+    let sub = note.unwrap_or_else(|| match secs {
+        Some(s) if !is_mp4(&file) => clip_facts(&file, s),
+        _ => file_name(&file),
+    });
     let source = file.clone();
     snapling_win::toast::show(
         img,
         kind,
         title.to_string(),
-        file_name(&file),
+        sub,
         Box::new(move |action, img| match action {
             ToastAction::Compress => export_video(Some(file.clone()), false, false, img),
             ToastAction::Gif => export_video(Some(file.clone()), true, false, img),
@@ -2159,11 +2325,7 @@ fn cut_video(src: Option<PathBuf>) {
         return snapling_win::warn(t("Файл ещё не сохранён."));
     };
     if is_recording() {
-        play(Sound::Error);
-        return notify_warn(
-            t("Сначала остановите запись"),
-            &REC_KEY.with_borrow(String::clone),
-        );
+        return stop_first();
     }
     let started = std::env::current_exe().and_then(|exe| {
         std::process::Command::new(exe)
@@ -2182,15 +2344,62 @@ fn cut_video(src: Option<PathBuf>) {
     }
 }
 
+/// «Not now» of the video buttons, visible while the recording goes on.
+fn stop_first() {
+    play(Sound::Error);
+    if !snapling_win::fullscreen_game() {
+        let key = REC_KEY.with_borrow(String::clone);
+        snapling_win::toast::warn_recording(t("Сначала останови запись").to_string(), key);
+    }
+}
+
+fn export_dst(src: &Path, gif: bool, mb: u32) -> PathBuf {
+    if gif {
+        return storage::unique(src.with_extension("gif"));
+    }
+    let stem = src.file_stem().map(|s| s.to_string_lossy().to_string());
+    let name = format!("{} ({mb} {}).mp4", stem.unwrap_or_default(), t("МБ"));
+    storage::unique(src.with_file_name(name))
+}
+
+/// The GIF or the smaller copy of `src` in `dst`: its path, size and the second a GIF was cut at.
+/// Blocks.
+fn export_file(
+    src: &Path,
+    dst: &Path,
+    gif: bool,
+    mb: u32,
+) -> Result<(PathBuf, u64, Option<u32>), String> {
+    if gif {
+        return snapling_win::export::to_gif(src, dst, mb);
+    }
+    let (path, bytes) = snapling_win::export::compress(src, dst, mb)?;
+    let _ = std::fs::copy(
+        snapling_core::studio::marks_path(src),
+        snapling_core::studio::marks_path(&path),
+    );
+    Ok((path, bytes, None))
+}
+
+/// The file as it is will do: small enough, and no blurred area has to go into it.
+fn small_enough(src: &Path, mb: u32) -> bool {
+    snapling_core::track::load(src).is_ok_and(|a| a.is_empty())
+        && std::fs::metadata(src).is_ok_and(|m| snapling_core::export::fits(m.len(), mb))
+}
+
 /// «Compress» and «GIF» of a toast: a new file next to `src`, made on a thread of its own.
 /// `frame`: the picture of the card it came from, which then shows the progress.
 fn export_video(src: Option<PathBuf>, gif: bool, share: bool, frame: Option<snapling_win::Image>) {
     let Some(src) = src else {
         return snapling_win::warn(t("Файл ещё не сохранён."));
     };
+    // A clip on its way to the clipboard may not need the encoder.
+    if !share && is_recording() {
+        return stop_first();
+    }
     let mb = RECORD.get().share_mb.max(1);
     let sub = src.to_string_lossy().to_string();
-    if !gif && std::fs::metadata(&src).is_ok_and(|m| snapling_core::export::fits(m.len(), mb)) {
+    if !gif && small_enough(&src, mb) {
         if share {
             clip_ready(src.clone());
             let thread = snapling_win::record::this_thread();
@@ -2201,23 +2410,13 @@ fn export_video(src: Option<PathBuf>, gif: bool, share: bool, frame: Option<snap
         return notify_message(&title, &sub, false);
     }
     if is_recording() {
-        play(Sound::Error);
-        return notify_warn(
-            t("Сначала остановите запись"),
-            &REC_KEY.with_borrow(String::clone),
-        );
+        return stop_first();
     }
     if EXPORT_BUSY.swap(true, std::sync::atomic::Ordering::Relaxed) {
         play(Sound::Error);
         return notify_warn(t("Уже идёт обработка видео"), "");
     }
-    let dst = if gif {
-        storage::unique(src.with_extension("gif"))
-    } else {
-        let stem = src.file_stem().map(|s| s.to_string_lossy().to_string());
-        let name = format!("{} ({mb} {}).mp4", stem.unwrap_or_default(), t("МБ"));
-        storage::unique(src.with_file_name(name))
-    };
+    let dst = export_dst(&src, gif, mb);
     let title = if gif {
         t("Делаю GIF…").to_string()
     } else {
@@ -2230,30 +2429,18 @@ fn export_video(src: Option<PathBuf>, gif: bool, share: bool, frame: Option<snap
     let thread = snapling_win::record::this_thread();
     std::thread::spawn(move || {
         let _busy = snapling_win::Busy::mark();
-        let done = if gif {
-            snapling_win::export::to_gif(&src, &dst, mb)
-        } else {
-            snapling_win::export::compress(&src, &dst, mb).map(|(path, bytes)| (path, bytes, None))
-        };
+        let done = export_file(&src, &dst, gif, mb);
         let out = done.as_ref().ok().map(|d| d.0.clone());
         EXPORTS.lock().unwrap_or_else(|e| e.into_inner()).push(
-            done.map(|(path, bytes, cut)| {
-                if !gif {
-                    let _ = std::fs::copy(
-                        snapling_core::studio::marks_path(&src),
-                        snapling_core::studio::marks_path(&path),
-                    );
-                }
-                Exported {
-                    frame: is_mp4(&path).then(|| frame_of(&path)).flatten(),
-                    path,
-                    bytes,
-                    gif,
-                    cut,
-                    mb,
-                    share,
-                    private: 0,
-                }
+            done.map(|(path, bytes, cut)| Exported {
+                frame: is_mp4(&path).then(|| frame_of(&path)).flatten(),
+                path,
+                bytes,
+                gif,
+                cut,
+                mb,
+                share,
+                private: 0,
             })
             .map_err(|e| (e, src.clone(), gif, share)),
         );
@@ -2291,7 +2478,7 @@ fn clip_ready(path: PathBuf) {
         Ok(()) => {
             play(Sound::Copy);
             let frame = frame_of(&path);
-            notify_video(t("Клип в буфере"), path, true, None, frame);
+            notify_video(t("Клип в буфере"), path, true, None, frame, None);
         }
         Err(e) => {
             error!("clipboard: {e}");
@@ -2357,7 +2544,7 @@ fn poll_exports() {
                     ),
                     _ => tf("Сжато: {n} МБ", &[("n", &size)]),
                 };
-                notify_video(&title, x.path, false, None, x.frame);
+                notify_video(&title, x.path, false, None, x.frame, None);
             }
             Err((e, ..)) if e == snapling_win::export::TOO_LONG => {
                 play(Sound::Error);
@@ -2414,7 +2601,8 @@ fn poll_replay() {
                 play(Sound::Copy);
                 let title = tf("Повтор сохранён: {n} с", &[("n", &s.seconds)]);
                 let frame = frame_of(&s.path);
-                notify_video(&title, s.path.clone(), false, Some(s.seconds), frame);
+                let path = s.path.clone();
+                notify_video(&title, path, false, Some(s.seconds), frame, None);
             }
             Err(e) => {
                 SHARE_PATHS.with_borrow_mut(Vec::clear);
@@ -2527,13 +2715,6 @@ fn finish_jobs() {
         let discard = run.discarded();
         let marks = MARKS_REC.take().at;
         match run.join() {
-            Ok(done) if discard => {
-                info!("recording cancelled");
-                let _ = std::fs::remove_file(snapling_core::studio::sidecar(&done.path));
-                let _ = std::fs::remove_file(done.path.with_extension("webcam.mp4"));
-                let _ = std::fs::remove_file(&done.path);
-                play(Sound::Error);
-            }
             Ok(done) => {
                 info!("recorded {} s: {}", done.seconds, done.path.display());
                 if !marks.is_empty() {
@@ -2562,33 +2743,12 @@ fn finish_jobs() {
                     "record",
                     "",
                 );
-                if let Err(e) = history::append(&history_file(), &entry) {
-                    warn!("history: {e}");
-                }
-                if snapling_core::studio::sidecar(&done.path).is_file() {
-                    play(Sound::Copy);
-                    if !done.sound_errors.is_empty() {
-                        notify_message(t("Запись"), &done.sound_errors.join("; "), true);
-                    }
-                    cut_video(Some(done.path.clone()));
+                if discard {
+                    info!("recording deleted");
+                    play(Sound::Error);
+                    offer_restore(done.path, done.seconds, entry);
                 } else {
-                    let copied = COPY_ON_CAPTURE.get()
-                        && snapling_win::copy_file(&done.path)
-                            .inspect_err(|e| error!("clipboard: {e}"))
-                            .is_ok();
-                    play(Sound::Copy);
-                    let note = done.sound_errors.join("; ");
-                    if TOAST.get() || !note.is_empty() {
-                        let saved = Saved::new(std::sync::Mutex::new(Some(done.path.clone())));
-                        notify(
-                            &done.last,
-                            &app,
-                            copied,
-                            Some(saved),
-                            &note,
-                            is_mp4(&done.path).then_some(done.seconds),
-                        );
-                    }
+                    keep_recording(done, &app, &entry);
                 }
             }
             Err(_) if discard => {
@@ -2614,6 +2774,123 @@ fn finish_jobs() {
             Err(e) => capture_failed(e),
         }
     }
+}
+
+/// A recording the user did not delete: history, clipboard, card.
+fn keep_recording(done: snapling_win::record::Finished, app: &str, entry: &history::Entry) {
+    if let Err(e) = history::append(&history_file(), entry) {
+        warn!("history: {e}");
+    }
+    let note = match &done.stopped {
+        Some(why) => Some((t("Запись остановилась раньше"), stop_reason(why))),
+        None if done.sound_errors.is_empty() => None,
+        None => Some((t("Проблема со звуком записи"), done.sound_errors.join("; "))),
+    };
+    if snapling_core::studio::sidecar(&done.path).is_file() {
+        play(Sound::Copy);
+        if let Some((title, sub)) = note {
+            notify_message(title, &sub, true);
+        }
+        return cut_video(Some(done.path));
+    }
+    let copied = COPY_ON_CAPTURE.get()
+        && snapling_win::copy_file(&done.path)
+            .inspect_err(|e| error!("clipboard: {e}"))
+            .is_ok();
+    play(Sound::Copy);
+    if !TOAST.get() && note.is_none() {
+        return;
+    }
+    if is_mp4(&done.path) {
+        let saved = Saved::new(std::sync::Mutex::new(Some(done.path)));
+        let secs = Some(done.seconds);
+        return notify(&done.last, app, copied, Some(saved), note, secs);
+    }
+    let frame = thumb(done.last);
+    let frame = Some((frame.width, frame.height, frame.bgra, None));
+    let (title, sub) = match note {
+        Some((title, sub)) => (title, Some(sub)),
+        None if copied => (t("GIF в буфере"), None),
+        None => (t("Запись сохранена"), None),
+    };
+    notify_video(title, done.path, copied, Some(done.seconds), frame, sub);
+}
+
+/// Why a recording ended on its own, in plain words; the raw text stays in the log.
+fn stop_reason(why: &str) -> String {
+    let low = why.to_lowercase();
+    let known = [
+        t("изменилось разрешение экрана"),
+        t("режим HDR монитора изменился"),
+        t("захват экрана закрыт"),
+    ];
+    if known.contains(&why) {
+        why.to_string()
+    } else if low.starts_with("no frames") {
+        t("Экран перестал отдавать кадры").to_string()
+    } else if low.starts_with("encoder took no frames") {
+        t("Кодировщик перестал принимать кадры").to_string()
+    } else if ["d3d", "dxgi", "device_removed", "device_reset", "887a00"]
+        .iter()
+        .any(|k| low.contains(k))
+    {
+        t("Видеокарта сбросилась").to_string()
+    } else {
+        t("Ошибка захвата или записи файла").to_string()
+    }
+}
+
+/// Recycle bin work of deleted recordings, waited for on exit.
+static BINNING: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// A deleted recording: still in its place while its card can bring it back, to the recycle bin
+/// once the card is gone, however it goes.
+struct Doomed(Option<PathBuf>);
+
+impl Drop for Doomed {
+    fn drop(&mut self) {
+        let Some(path) = self.0.take() else { return };
+        // On a thread: the shell pumps messages, and a card is dropped while it is borrowed.
+        let bin = std::thread::spawn(move || {
+            let files: Vec<String> = std::iter::once(path.clone())
+                .chain(snapling_core::studio::side_files(&path))
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            if let Err(e) = snapling_win::to_recycle_bin(&files) {
+                warn!("delete recording: {e}");
+                snapling_win::warn(&e);
+            }
+        });
+        BINNING.lock().unwrap_or_else(|e| e.into_inner()).push(bin);
+    }
+}
+
+fn offer_restore(path: PathBuf, secs: u32, entry: history::Entry) {
+    let sub = clip_facts(&path, secs);
+    let doomed = Doomed(Some(path));
+    if snapling_win::fullscreen_game() {
+        return;
+    }
+    snapling_win::toast::show(
+        None,
+        ToastKind::Deleted,
+        t("Запись удалена").to_string(),
+        sub,
+        Box::new(move |action, _| {
+            let mut doomed = doomed;
+            if action != ToastAction::Retry {
+                return;
+            }
+            let Some(path) = doomed.0.take() else { return };
+            if let Err(e) = history::append(&history_file(), &entry) {
+                warn!("history: {e}");
+            }
+            play(Sound::Copy);
+            let frame = is_mp4(&path).then(|| frame_of(&path)).flatten();
+            let title = t("Запись возвращена");
+            notify_video(title, path, false, Some(secs), frame, None);
+        }),
+    );
 }
 
 fn run_action(a: Action) {
@@ -2740,7 +3017,6 @@ fn apply_config(cfg: &Config) {
     apply_ocr(&cfg.ocr.language);
     OCR_PADDLE.set(cfg.ocr.engine == Engine::Paddle);
     OCR_PANEL.set(cfg.ocr.panel);
-    UPLOAD_ON.set(cfg.upload.host != UploadHost::Off);
     SHOT_CURSOR.set(cfg.capture.cursor);
     let hide = cfg.privacy.hide_from_capture;
     match snapling_win::overlay::set_hidden_from_capture(hide) {
@@ -3315,8 +3591,8 @@ fn tray() {
             crate::update_win::tick(&cfg);
         }
         window.retry();
-        if ASK_SETTINGS.take() {
-            window.show(false, Some("Replay"));
+        if let Some(tab) = ASK_SETTINGS.take() {
+            window.show(false, Some(tab));
         }
         match snapling_win::replay_ui::asked() {
             Some(BadgeAsk::Save) => {
@@ -3439,8 +3715,11 @@ fn tray() {
                 what @ (MenuIcon::LastCopy
                 | MenuIcon::LastEdit
                 | MenuIcon::LastTranslate
-                | MenuIcon::LastPin),
-            ) => last_shot_action(what),
+                | MenuIcon::LastPin
+                | MenuIcon::LastPlay
+                | MenuIcon::LastCut
+                | MenuIcon::LastFolder),
+            ) => last_action(what),
             Some(MenuIcon::Folder) => open_shots_folder(),
             Some(MenuIcon::Settings) => window.show(false, None),
             Some(MenuIcon::Quit) => unsafe { PostQuitMessage(0) },
@@ -3461,6 +3740,11 @@ fn tray() {
     }
     if let Some(run) = REPLAY.with(|r| r.borrow_mut().take()) {
         run.stop();
+    }
+    // Drops the card of a deleted recording, which sends it to the recycle bin.
+    snapling_win::toast::close();
+    for bin in std::mem::take(&mut *BINNING.lock().unwrap_or_else(|e| e.into_inner())) {
+        let _ = bin.join();
     }
     crate::update_win::on_exit();
     info!("exit");

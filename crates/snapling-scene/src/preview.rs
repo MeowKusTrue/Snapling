@@ -351,10 +351,7 @@ fn render_toasts() {
     let cases = [
         (
             "toast_shot",
-            ToastKind::Shot {
-                file: false,
-                link: false,
-            },
+            ToastKind::Shot { file: false },
             "Снимок скопирован",
             "1920 × 1080",
             None,
@@ -362,10 +359,7 @@ fn render_toasts() {
         ),
         (
             "toast_shot_file",
-            ToastKind::Shot {
-                file: true,
-                link: true,
-            },
+            ToastKind::Shot { file: true },
             "Снимок сохранён",
             "Firefox · 1920 × 1080",
             Some(ToastAction::Text),

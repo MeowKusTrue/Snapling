@@ -225,6 +225,10 @@ fn visuals(theme: Theme, p: Pal) -> Visuals {
 /// Fonts, tokens, saved theme, native corners. Called once per window.
 pub fn init(cc: &eframe::CreationContext<'_>) {
     let ctx = &cc.egui_ctx;
+    #[cfg(debug_assertions)]
+    if let Some(hand) = Hand::from_env() {
+        ctx.add_plugin(hand);
+    }
     let mut fonts = FontDefinitions::default();
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
     for (name, bytes) in [
@@ -353,6 +357,85 @@ pub fn set_busy(on: bool) {
     }
     #[cfg(not(windows))]
     let _ = on;
+}
+
+/// Debug builds: `SNAP_CLICKS="1:200,80 1.5:r300,200 2:m40,40 2.5:kEscape"` clicks, right-clicks,
+/// moves and presses keys inside the window at those seconds; the real mouse is left alone.
+/// `d` and `u` press and let go, for a drag.
+#[cfg(debug_assertions)]
+struct Hand(std::collections::VecDeque<(f64, char, String)>);
+
+#[cfg(debug_assertions)]
+impl Hand {
+    fn from_env() -> Option<Self> {
+        let all = std::env::var("SNAP_CLICKS").ok()?;
+        let one = |s: &str| {
+            let (at, what) = s.split_once(':')?;
+            let kind = what.chars().next().filter(|c| c.is_alphabetic());
+            let rest = what.trim_start_matches(|c| Some(c) == kind);
+            Some((at.parse().ok()?, kind.unwrap_or('l'), rest.to_string()))
+        };
+        Some(Self(all.split_whitespace().filter_map(one).collect()))
+    }
+}
+
+#[cfg(debug_assertions)]
+impl egui::Plugin for Hand {
+    fn debug_name(&self) -> &'static str {
+        "hand"
+    }
+
+    fn input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        use egui::{Event, PointerButton as Button};
+        input
+            .events
+            .retain(|e| !matches!(e, Event::PointerMoved(_) | Event::PointerGone));
+        ctx.request_repaint();
+        let now = ctx.input(|i| i.time);
+        if self.0.front().is_none_or(|s| s.0 > now) {
+            return;
+        }
+        let Some((at, kind, rest)) = self.0.pop_front() else {
+            return;
+        };
+        let modifiers = egui::Modifiers::NONE;
+        if kind == 'k' {
+            let key = egui::Key::from_name(&rest).expect("SNAP_CLICKS key");
+            for pressed in [true, false] {
+                input.events.push(Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                });
+            }
+            return;
+        }
+        let (x, y) = rest.split_once(',').expect("SNAP_CLICKS x,y");
+        let pos = Pos2::new(x.parse().expect("x"), y.parse().expect("y"));
+        input.events.push(Event::PointerMoved(pos));
+        let mut press = |button, pressed| {
+            input.events.push(Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers,
+            });
+        };
+        match kind {
+            'l' | 'd' => press(Button::Primary, true),
+            'u' => press(Button::Primary, false),
+            'r' => press(Button::Secondary, true),
+            'R' => press(Button::Secondary, false),
+            _ => {}
+        }
+        // Let go in a pass of its own, like a hand does.
+        if matches!(kind, 'l' | 'r') {
+            let up = if kind == 'l' { 'u' } else { 'R' };
+            self.0.push_front((at, up, rest));
+        }
+    }
 }
 
 /// Debug builds: `SNAP_PREVIEW=<dir>/<name>` saves the window to `<name>.png` after two seconds
@@ -767,6 +850,36 @@ pub fn frame_edges(ctx: &egui::Context) {
     resize_edges(ctx);
 }
 
+/// Line of a menu: the glyph from the icon font, then the name.
+pub fn menu_row(ui: &mut Ui, glyph: &str, name: &str) -> Response {
+    ui.spacing_mut().item_spacing.y = 2.0;
+    let p = pal(ui.ctx());
+    let color = if ui.is_enabled() {
+        p.text
+    } else {
+        p.muted.gamma_multiply(0.6)
+    };
+    let label = ui
+        .painter()
+        .layout_no_wrap(name.to_string(), FontId::proportional(TEXT_S), color);
+    let wide = (label.size().x + 46.0).max(ui.min_rect().width());
+    let (rect, r) = ui.allocate_exact_size(vec2(wide, 30.0), Sense::click());
+    if ui.is_enabled() && (r.hovered() || r.has_focus()) {
+        ui.painter().rect_filled(rect, 7.0, p.ghost);
+    }
+    ui.painter().text(
+        Pos2::new(rect.left() + 18.0, rect.center().y),
+        egui::Align2::CENTER_CENTER,
+        glyph,
+        icon_font(TEXT_M),
+        color,
+    );
+    let at = Pos2::new(rect.left() + 36.0, rect.center().y - label.size().y / 2.0);
+    ui.painter().galley(at, label, color);
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name));
+    r
+}
+
 /// Accent button.
 pub fn primary(ui: &mut Ui, text: &str, width: Option<f32>, height: f32) -> Response {
     filled(ui, text, width, height, true)
@@ -1044,6 +1157,12 @@ pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 pub fn row(ui: &mut Ui, title: &str, hint: &str, add: impl FnOnce(&mut Ui)) {
     let p = pal(ui.ctx());
     let id = ui.id().with(("row-control", title));
+    // Lists and sliders sit in a line `interact_size` high: a shorter line than the control
+    // drops it below the label.
+    let add = |ui: &mut Ui| {
+        ui.spacing_mut().interact_size.y = BTN_S;
+        add(ui)
+    };
     Frame::new()
         .inner_margin(Margin::symmetric(16, 9))
         .show(ui, |ui| {

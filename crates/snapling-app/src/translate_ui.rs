@@ -182,9 +182,11 @@ struct Window {
     next_id: u64,
     copied_once: bool,
     status: String,
-    /// Where the shown translation came from.
-    via_online: bool,
-    pending_online: bool,
+    /// Where the shown translation came from; `Off` = this device.
+    via: Online,
+    pending_via: Online,
+    /// Replies past the worker, which a model download keeps busy.
+    reply: Sender<Reply>,
     /// The way picked in the window; `Off` = on this device.
     mode: Online,
     /// Key being typed (`Some` = the key row is open).
@@ -318,6 +320,7 @@ impl Window {
         let (tx, wrx) = channel();
         let (wtx, rx) = channel();
         let (models, proxy) = (hooks.models.clone(), hooks.get_proxy);
+        let reply = wtx.clone();
         std::thread::spawn(move || worker(models, proxy, wrx, wtx, ctx));
         let from = detect(&original);
         let mode = hooks.online;
@@ -351,8 +354,9 @@ impl Window {
             next_id: 0,
             copied_once: false,
             status: String::new(),
-            via_online: false,
-            pending_online: false,
+            via: Online::Off,
+            pending_via: Online::Off,
+            reply,
             mode,
             key_input: None,
             confirm: false,
@@ -397,7 +401,7 @@ impl Window {
         }
         self.next_id += 1;
         self.pending = Some(self.next_id);
-        self.pending_online = key.is_some();
+        self.pending_via = key.as_ref().map_or(Online::Off, |k| k.0);
         self.status = match &key {
             Some((service, _)) => tf("Отправляю в {0}…", &[("0", &service.name())]),
             None => t("Перевожу офлайн…").into(),
@@ -410,6 +414,25 @@ impl Window {
         };
         let job = Job::Text(self.next_id, self.from, self.to, text, key);
         let _ = self.tx.send(job);
+    }
+
+    /// This one text through MyMemory while the model is on the way; the setting stays.
+    fn via_mymemory(&mut self, ctx: &egui::Context) {
+        self.need.clear();
+        self.translation.clear();
+        self.next_id += 1;
+        let id = self.next_id;
+        self.pending = Some(id);
+        self.pending_via = Online::Mymemory;
+        self.status = tf("Отправляю в {0}…", &[("0", &Online::Mymemory.name())]);
+        let text = segments(&self.original).join("\n");
+        let (from, to, proxy) = (self.from, self.to, self.hooks.get_proxy);
+        let (tx, ctx) = (self.reply.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let got = snapling_translate::online(Online::Mymemory, "", &text, from, to, &proxy());
+            let _ = tx.send((id, got));
+            ctx.request_repaint();
+        });
     }
 
     fn fetch(&mut self) {
@@ -574,7 +597,14 @@ impl Window {
             if Some(id) == self.fetch_id {
                 self.fetch_id = None;
                 match res {
-                    Ok(_) if self.mode == Online::Off => self.request(None),
+                    // Unless MyMemory has translated this text or still may.
+                    Ok(_)
+                        if self.mode == Online::Off
+                            && self.pending.is_none()
+                            && (!self.need.is_empty() || self.translation.is_empty()) =>
+                    {
+                        self.request(None)
+                    }
                     Ok(_) => {
                         self.need.clear();
                         if self.pending.is_none() {
@@ -592,13 +622,24 @@ impl Window {
             match res {
                 Ok(t) => {
                     self.translation = t;
-                    self.via_online = self.pending_online;
+                    self.via = self.pending_via;
                     self.status.clear();
                     // A debug preview must not touch the real clipboard.
                     if !self.copied_once && std::env::var_os("SNAP_PREVIEW").is_none() {
                         self.copied_once = true;
                         self.copy();
                     }
+                }
+                // MyMemory failed after the download had finished: the model can do it.
+                Err(_)
+                    if self.mode == Online::Off
+                        && self.pending_via == Online::Mymemory
+                        && self.fetch_id.is_none()
+                        && route(self.from, self.to)
+                            .iter()
+                            .all(|d| d.installed(&self.hooks.models)) =>
+                {
+                    self.request(None)
                 }
                 Err(e) => self.status = tf("Ошибка перевода: {e}", &[("e", &e)]),
             }
@@ -871,15 +912,18 @@ impl eframe::App for Window {
                     return;
                 }
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().interact_size.y = ui::BTN_S;
                     ui::heading(ui, t("Перевод"), ui::TEXT_M);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         self.mode_combo(ui);
                     });
                 });
-                let row = egui::vec2(width, 36.0);
+                let row = egui::vec2(width, ui::BTN_L);
                 let center = egui::Layout::left_to_right(egui::Align::Center);
                 ui.allocate_ui_with_layout(row, center, |ui| {
-                    let w = (width - 36.0 - 16.0) / 2.0;
+                    // The lists as high as the button between them, or they sit lower.
+                    ui.spacing_mut().interact_size.y = ui::BTN_L;
+                    let w = (width - ui::BTN_L - ui.spacing().item_spacing.x * 2.0) / 2.0;
                     let a = Self::lang_combo(ui, "from", &mut self.from, w);
                     let b = ui::ghost_icon(ui, icon::ARROWS_LEFT_RIGHT, 36.0, t("Поменять языки"));
                     let c = Self::lang_combo(ui, "to", &mut self.to, w);
@@ -920,6 +964,22 @@ impl eframe::App for Window {
                                 });
                                 ui.add_space(8.0);
                                 ui::centered_download(ui, &self.fetched, 320.0);
+                                ui.add_space(8.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui::tone(ui, t("Отмена"), None, ui::BTN_S).clicked() {
+                                        self.fetched.cancel();
+                                        self.fetch_id = None;
+                                        self.status = t("Загрузка отменена").into();
+                                    }
+                                    if ui::tone(ui, t("Через MyMemory"), None, ui::BTN_S).clicked()
+                                    {
+                                        self.via_mymemory(&ctx);
+                                    }
+                                });
+                                let note = t("Текст уйдёт на сервер MyMemory");
+                                ui.label(
+                                    egui::RichText::new(note).size(ui::TEXT_XS).color(p.muted),
+                                );
                                 return;
                             }
                             if !self.need.is_empty() {
@@ -956,8 +1016,8 @@ impl eframe::App for Window {
                 ui.horizontal(|ui| {
                     let via = if !self.status.is_empty() {
                         self.status.clone()
-                    } else if self.via_online {
-                        tf("{0} · онлайн", &[("0", &self.hooks.online.name())])
+                    } else if self.via != Online::Off {
+                        tf("{0} · онлайн", &[("0", &self.via.name())])
                     } else {
                         t("OPUS-MT · без интернета").into()
                     };

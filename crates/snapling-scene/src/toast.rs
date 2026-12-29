@@ -14,6 +14,8 @@ pub enum ToastAction {
     Link,
     /// The folder, or the file selected in it when there is one.
     Folder,
+    /// A recording: the gallery on this file.
+    Open,
     CopyPath,
     /// Video only: a copy that fits the size of `[record] share_mb`.
     Compress,
@@ -54,16 +56,18 @@ pub enum ToastKind {
     /// A shot with its thumbnail; `file`: it has a saved file.
     Shot { file: bool },
     /// A saved video with its frame. `clip`: it is on the clipboard; `secs`: its length;
-    /// `share_mb`: offers a copy of that size; `more`: the folder and path rows are open.
+    /// `share_mb`: offers a copy of that size; `more`: the folder and path rows are open;
+    /// `warn`: it is there, but something went wrong.
     Video {
         clip: bool,
         bytes: u64,
         secs: Option<u32>,
         share_mb: Option<u32>,
         more: bool,
+        warn: bool,
     },
-    /// Any other finished file (a GIF): only its folder and path.
-    File,
+    /// Any other finished file (a GIF): opens in the gallery, its folder and path.
+    File { warn: bool },
     /// The shot did not reach the clipboard; stays until closed.
     NotCopied,
     /// A deleted recording that can still be taken back.
@@ -218,7 +222,14 @@ const CLOSE: Def = (
     &["M 7 7 L 17 17", "M 17 7 L 7 17"],
 );
 
-const PLAIN_BUTTONS: [Def; 2] = [FOLDER_SHOW, FILE_PATH];
+const OPEN: Def = (
+    ToastAction::Open,
+    n("Открыть"),
+    n("Посмотреть в галерее Snapling"),
+    &["M 8 5 L 19 12 L 8 19 Z"],
+);
+
+const PLAIN_BUTTONS: [Def; 3] = [OPEN, FOLDER_SHOW, FILE_PATH];
 
 pub(crate) const TOAST_THUMB: (f32, f32) = (116.0, 76.0);
 const CARD_W: f32 = 490.0;
@@ -330,7 +341,7 @@ pub fn toast_size(s: f32, kind: ToastKind, title: &str, sub: &str) -> (u32, u32)
             let rows = if more { 2.0 * ROW_H + 8.0 } else { 0.0 };
             (VIDEO_W * s, (VIDEO_H + rows) * s)
         }
-        ToastKind::File => {
+        ToastKind::File { .. } => {
             let end = toast_buttons(s, kind)
                 .last()
                 .map_or(0.0, |b| b.rect.right() as f32)
@@ -409,7 +420,7 @@ pub(crate) fn toast_buttons(s: f32, kind: ToastKind) -> Vec<ToastButton> {
             }
             v
         }
-        ToastKind::File => row(s, 138.0 * s, 56.0 * s, 30.0 * s, &PLAIN_BUTTONS, None),
+        ToastKind::File { .. } => row(s, 138.0 * s, 56.0 * s, 30.0 * s, &PLAIN_BUTTONS, None),
         // Everything is sent: nothing is left to cancel.
         ToastKind::Progress {
             pct: Some(100),
@@ -453,17 +464,22 @@ pub fn toast_thumb(s: f32, kind: ToastKind) -> Option<Rect> {
     let (gap, size) = match kind {
         ToastKind::Shot { .. } => (12.0, SHOT_THUMB),
         ToastKind::Video { .. } => (10.0, VIDEO_THUMB),
-        ToastKind::File => (10.0, TOAST_THUMB),
+        ToastKind::File { .. } => (10.0, TOAST_THUMB),
         _ => return None,
     };
     Some(r(gap * s, gap * s, size.0 * s, size.1 * s))
 }
 
-/// The button under a point of the notification; the thumbnail of a shot opens the editor.
+/// The button under a point of the notification; the thumbnail of a shot opens the editor, of a
+/// recording the gallery.
 pub fn toast_at(s: f32, kind: ToastKind, p: Point) -> Option<ToastAction> {
     let thumb = toast_thumb(s, kind).is_some_and(|r| r.contains(p));
-    if matches!(kind, ToastKind::Shot { .. }) && thumb {
-        return Some(ToastAction::Editor);
+    match kind {
+        ToastKind::Shot { .. } if thumb => return Some(ToastAction::Editor),
+        ToastKind::Video { .. } | ToastKind::File { .. } if thumb => {
+            return Some(ToastAction::Open);
+        }
+        _ => {}
     }
     toast_buttons(s, kind)
         .into_iter()
@@ -578,7 +594,14 @@ fn mb_text(bytes: u64) -> String {
 fn heading(pm: &mut PixmapMut<'_>, tt: &Toast<'_>, x: f32, right: f32, ys: (f32, f32)) {
     let s = tt.scale;
     let f = fonts();
-    icon(pm, CHECK, x + 8.0 * s, ys.0, 16.0 * s, OK);
+    if matches!(
+        tt.kind,
+        ToastKind::Video { warn: true, .. } | ToastKind::File { warn: true }
+    ) {
+        icon(pm, &WARN_ICON, x + 8.0 * s, ys.0, 16.0 * s, AMBER);
+    } else {
+        icon(pm, CHECK, x + 8.0 * s, ys.0, 16.0 * s, OK);
+    }
     let title = fit_text(&f.semibold, tt.title, 14.0 * s, right - x - 22.0 * s);
     text(pm, &f.semibold, &title, x + 22.0 * s, ys.0, 14.0 * s, FG);
     let hint = tt.hover.and_then(|a| {
@@ -881,7 +904,7 @@ pub fn draw_toast(pm: &mut PixmapMut<'_>, tt: &Toast<'_>) {
             heading(pm, tt, x, right, (22.0 * s, 42.0 * s));
             draw_buttons(pm, tt);
         }
-        ToastKind::File => {
+        ToastKind::File { .. } => {
             let (tw, th) = (TOAST_THUMB.0 * s, TOAST_THUMB.1 * s);
             thumb(pm, tt.shot, (10.0 * s, 10.0 * s, tw, th), s);
             heading(pm, tt, 138.0 * s, w - 12.0 * s, (22.0 * s, 42.0 * s));

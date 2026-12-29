@@ -399,6 +399,12 @@ struct Editor {
     typing: Option<(Pt, String, Option<Vec2>)>,
     /// Index the label being re-typed came from; it goes back there.
     retyping: Option<usize>,
+    /// The text box had the focus last frame: egui drops it on Esc before anything is drawn.
+    box_focus: bool,
+    /// Esc of this frame is for the text box.
+    box_esc: bool,
+    /// The label being typed as last painted.
+    live: Option<(Element, egui::TextureHandle)>,
     /// The picked label's frame is being dragged wider or narrower.
     resizing: bool,
     /// Element under the «Выбор» tool.
@@ -421,8 +427,10 @@ struct Editor {
     /// Picked element and time of the last wheel resize: one undo step per gesture.
     wheel_at: Option<(usize, f64)>,
     status: String,
-    /// Since when the text window has been on its way; it opens on its own.
-    reading: Option<std::time::Instant>,
+    /// Set together with `status` when it reports a failure: it stays longer.
+    failed: bool,
+    /// The status on screen: its text, since when, the doc then, whether a failure.
+    seen_status: (String, std::time::Instant, annotate::Doc, bool),
     /// A save running on its thread; the second value is what went wrong with the project.
     saving: Option<std::thread::JoinHandle<Saved>>,
     /// «Скрыть личное»: OCR running on its thread.
@@ -499,6 +507,9 @@ impl Editor {
             drag: None,
             typing: None,
             retyping: None,
+            box_focus: false,
+            box_esc: false,
+            live: None,
             resizing: false,
             picked: None,
             stretching: None,
@@ -512,7 +523,13 @@ impl Editor {
             wheel: 0.0,
             wheel_at: None,
             status: String::new(),
-            reading: None,
+            failed: false,
+            seen_status: (
+                String::new(),
+                std::time::Instant::now(),
+                Default::default(),
+                false,
+            ),
             saving: None,
             hiding: None,
             placing: None,
@@ -583,8 +600,12 @@ impl Editor {
     }
 
     fn undo(&mut self) {
-        if self.typing.is_some() {
-            return self.cancel_text();
+        if let Some((_, text, _)) = &self.typing {
+            if self.retyping.is_some() || text.trim().is_empty() {
+                return self.cancel_text();
+            }
+            // A new label goes away as a step, so «redo» brings it back.
+            self.commit_text();
         }
         self.picked = None;
         self.wheel_at = None;
@@ -669,6 +690,7 @@ impl Editor {
                 true
             }
             Err(e) => {
+                self.failed = true;
                 self.status = tf("Не удалось скопировать: {e}", &[("e", &e)]);
                 false
             }
@@ -784,7 +806,8 @@ impl Editor {
     }
 
     fn poll_place(&mut self, ctx: &egui::Context) {
-        if !self.placing.as_ref().is_some_and(|h| h.is_finished()) {
+        // Not under a label being typed: it goes back to its place in the list.
+        if self.typing.is_some() || !self.placing.as_ref().is_some_and(|h| h.is_finished()) {
             if self.placing.is_some() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
             }
@@ -808,13 +831,19 @@ impl Editor {
                     tf("Переведено строк: {n}", &[("n", &count)])
                 }
             }
-            Some(Ok(Err(e))) => e,
-            _ => t("Не удалось перевести").into(),
+            Some(Ok(Err(e))) => {
+                self.failed = true;
+                e
+            }
+            _ => {
+                self.failed = true;
+                t("Не удалось перевести").into()
+            }
         };
     }
 
     fn poll_hide(&mut self, ctx: &egui::Context) {
-        if !self.hiding.as_ref().is_some_and(|h| h.is_finished()) {
+        if self.typing.is_some() || !self.hiding.as_ref().is_some_and(|h| h.is_finished()) {
             if self.hiding.is_some() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
             }
@@ -851,8 +880,14 @@ impl Editor {
                 tf("Скрыто: {n}", &[("n", &count)])
             }
             Some(Ok(Ok(_))) => t("Личное не найдено").into(),
-            Some(Ok(Err(e))) => tf("Не удалось распознать: {e}", &[("e", &e)]),
-            _ => t("Не удалось распознать").into(),
+            Some(Ok(Err(e))) => {
+                self.failed = true;
+                tf("Не удалось распознать: {e}", &[("e", &e)])
+            }
+            _ => {
+                self.failed = true;
+                t("Не удалось распознать").into()
+            }
         };
     }
 
@@ -905,6 +940,7 @@ impl Editor {
         let done = self.saving.take().map(std::thread::JoinHandle::join);
         if matches!(done, Some(Ok(Err(_)) | Err(_))) {
             self.saved = None;
+            self.failed = true;
         }
         match done {
             Some(Ok(Ok((p, note)))) => {
@@ -912,6 +948,7 @@ impl Editor {
                 if let Some(note) = note {
                     // Closing now would hide it.
                     self.close_after_save = false;
+                    self.failed = true;
                     said = format!("{said}. {note}");
                 }
                 if self.image.as_os_str().is_empty() {
@@ -933,10 +970,14 @@ impl Editor {
                 let note = self.keep_project()(&p).err();
                 self.image = p.clone();
                 let said = tf("Сохранено: {0}", &[("0", &p.display())]);
+                self.failed = note.is_some();
                 note.map_or(said.clone(), |note| format!("{said}. {note}"))
             }
             Ok(None) => String::new(),
-            Err(e) => tf("Не удалось сохранить: {e}", &[("e", &e)]),
+            Err(e) => {
+                self.failed = true;
+                tf("Не удалось сохранить: {e}", &[("e", &e)])
+            }
         };
     }
 
@@ -995,7 +1036,7 @@ impl Editor {
         match self.draw_cfg.store(&ui::config_path(), self.style) {
             // Not what the file holds: the overlay may have changed the rest of it.
             Ok(()) => self.draw_cfg = self.style.into(),
-            Err(e) => self.status = e,
+            Err(e) => (self.status, self.failed) = (e, true),
         }
     }
 
@@ -1005,6 +1046,7 @@ impl Editor {
 
     fn set_tool(&mut self, tool: Tool) {
         self.commit_text();
+        self.styling = false;
         self.picture_tab = false;
         self.tool = tool;
         self.picked = None;
@@ -1051,8 +1093,17 @@ impl Editor {
         let cmd = |k| KeyboardShortcut::new(Modifiers::COMMAND, k);
         let cmd_shift = |k| KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, k);
         // A focused button or slider keeps the arrows only.
-        let typing = ctx.text_edit_focused();
+        let typing = ctx.text_edit_focused() || self.typing.is_some();
         let held = ctx.memory(|m| m.focused().is_some());
+        // An open menu or question takes Esc for itself.
+        let asked = self.confirm_close.is_some()
+            || self.ask_reader.is_some()
+            || egui::Popup::is_any_open(ctx);
+        let esc = |i: &mut egui::InputState| i.consume_key(Modifiers::NONE, Key::Escape);
+        if self.typing.is_some() && self.eyedrop && !asked && ctx.input_mut(esc) {
+            self.eyedrop = false;
+        }
+        self.box_esc = std::mem::take(&mut self.box_focus) && !asked;
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F11)) && !typing {
             let max = ctx.input(|i| i.viewport().maximized == Some(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
@@ -1111,8 +1162,13 @@ impl Editor {
             if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::D))) {
                 self.duplicate_picked();
             }
-            if self.eyedrop && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-                self.eyedrop = false;
+            if !asked && ctx.input_mut(esc) {
+                let dropped = std::mem::take(&mut self.eyedrop)
+                    || self.drag.take().is_some()
+                    || self.picked.take().is_some();
+                if !dropped {
+                    self.styling = false;
+                }
             }
             if let Some(i) = self.picked.filter(|_| !held) {
                 for (key, x, y) in [
@@ -1287,7 +1343,10 @@ impl Editor {
             self.status = match (self.hooks.save_as)(&bgra, w, h, &self.app) {
                 Ok(Some(p)) => tf("Сохранено: {0}", &[("0", &p.display())]),
                 Ok(None) => String::new(),
-                Err(e) => tf("Не удалось сохранить: {e}", &[("e", &e)]),
+                Err(e) => {
+                    self.failed = true;
+                    tf("Не удалось сохранить: {e}", &[("e", &e)])
+                }
             };
         }
         if hide {
@@ -1309,7 +1368,6 @@ impl Editor {
             let (bgra, w, h) = annotate::export(&self.base, &doc);
             (self.hooks.text)(&bgra, w, h);
             self.status = t("Распознаю текст…").into();
-            self.reading = Some(std::time::Instant::now());
         }
     }
 
@@ -1344,12 +1402,14 @@ impl Editor {
                     });
             });
         if let Some(tool) = pick {
-            self.styling = false;
             self.set_tool(tool);
         }
     }
 
     fn inspector_title(&self) -> &'static str {
+        if self.typing.is_some() {
+            return t("Текст");
+        }
         if let Some(e) = self.picked.and_then(|i| self.history.doc.elements.get(i)) {
             return match e.kind {
                 Kind::Arrow(..) | Kind::Curve(..) => t("Стрелка"),
@@ -1382,7 +1442,9 @@ impl Editor {
         let step = picked.map_or(self.tool == Tool::Step, |e| {
             matches!(e.kind, Kind::Step(..))
         });
-        let text = picked.map_or(self.tool == Tool::Text, |e| {
+        // A label being typed (also one taken back by «Выбор») keeps its panel.
+        let typing = self.typing.is_some();
+        let text = picked.map_or(typing || self.tool == Tool::Text, |e| {
             matches!(e.kind, Kind::Text(..))
         });
         let blur = picked.map_or(self.tool == Tool::Pixelate, |e| {
@@ -1397,7 +1459,7 @@ impl Editor {
         let selected = picked.is_some();
         let custom = self.custom;
         let eyedrop = self.eyedrop;
-        let bare = picked.is_none() && matches!(self.tool, Tool::Select | Tool::Crop);
+        let bare = !typing && picked.is_none() && matches!(self.tool, Tool::Select | Tool::Crop);
         let color = picked.map_or(self.color, |e| e.color);
         let mut size = picked.map_or(self.size, |e| e.size);
         let mut style = self.style;
@@ -1703,7 +1765,7 @@ impl Editor {
             let saved = Config::update(&path, "blur", "gauss", b.gauss)
                 .and_then(|()| Config::update(&path, "blur", "strength", i64::from(b.strength)));
             if let Err(e) = saved {
-                self.status = e;
+                (self.status, self.failed) = (e, true);
             }
             if let Some(i) = self.picked {
                 self.history.change(|d| {
@@ -1774,6 +1836,27 @@ impl Editor {
         }
     }
 
+    /// A success goes after a few seconds or with the next change, a failure stays longer.
+    fn age_status(&mut self, ctx: &egui::Context) {
+        if self.status != self.seen_status.0 || self.failed {
+            let failed = std::mem::take(&mut self.failed);
+            let doc = self.history.doc.clone();
+            self.seen_status = (self.status.clone(), std::time::Instant::now(), doc, failed);
+        }
+        let working = self.saving.is_some() || self.hiding.is_some() || self.placing.is_some();
+        if self.status.is_empty() || working {
+            return;
+        }
+        let (_, since, doc, failed) = &self.seen_status;
+        let life = std::time::Duration::from_secs(if *failed { 10 } else { 4 });
+        let left = life.saturating_sub(since.elapsed());
+        if left.is_zero() || !failed && *doc != self.history.doc {
+            self.status.clear();
+        } else {
+            ctx.request_repaint_after(left);
+        }
+    }
+
     fn status_pill(&self, ctx: &egui::Context) {
         if self.status.is_empty() {
             return;
@@ -1813,6 +1896,7 @@ impl Editor {
                 });
             });
         if off {
+            self.commit_text();
             self.history.change(|d| d.style = None);
             ctx.request_repaint();
         }
@@ -2004,6 +2088,10 @@ impl Editor {
     }
 
     fn canvas(&mut self, ui: &mut egui::Ui) -> f32 {
+        let turned = self.picture_tab && self.straighten != 0.0;
+        if turned {
+            self.commit_text();
+        }
         let (w, h) = self.size_px();
         let (iw, ih) = (w as f32, h as f32);
         let dragging = self.moving.is_some() || self.resizing || self.stretching.is_some();
@@ -2087,6 +2175,10 @@ impl Editor {
             spread: 0,
             color: Color32::from_black_alpha(115),
         };
+        if turned {
+            self.straighten_view(ui, all, rect);
+            return k;
+        }
         ui.painter().add(shadow.as_shape(rect, 6));
         let resp = ui.interact(rect, ui.id().with("shot"), Sense::click_and_drag());
         let to_img = |p: Pos2| Pt {
@@ -2333,6 +2425,50 @@ impl Editor {
         k
     }
 
+    /// What «Применить» will make, shown by turning the texture: no pixels are touched.
+    fn straighten_view(&self, ui: &egui::Ui, all: Rect, rect: Rect) {
+        let Some(tex) = &self.tex else {
+            return;
+        };
+        let (w, h) = self.size_px();
+        let size = vec2(w as f32, h as f32);
+        let full = Rect::from_min_size(Pos2::ZERO, size);
+        let crop = self
+            .history
+            .doc
+            .crop
+            .map(|(a, b)| {
+                Rect::from_two_pos(Pos2::new(a.x, a.y), Pos2::new(b.x, b.y)).intersect(full)
+            })
+            .filter(|c| c.width() >= 1.0 && c.height() >= 1.0)
+            .unwrap_or(full);
+        let uv = Rect::from_min_max(
+            (crop.min.to_vec2() / size).to_pos2(),
+            (crop.max.to_vec2() / size).to_pos2(),
+        );
+        let turn = egui::emath::Rot2::from_angle(self.straighten.to_radians());
+        let (sin, cos) = self.straighten.to_radians().sin_cos();
+        let outer = vec2(
+            crop.width() * cos.abs() + crop.height() * sin.abs(),
+            crop.width() * sin.abs() + crop.height() * cos.abs(),
+        );
+        let s = (rect.width() / outer.x).min(rect.height() / outer.y);
+        let frame = Rect::from_center_size(rect.center(), outer * s);
+        let painter = ui.painter_at(all);
+        painter.rect_filled(frame, 0.0, Color32::WHITE);
+        let mut mesh = egui::Mesh::with_texture(tex.id());
+        let inner = Rect::from_center_size(frame.center(), crop.size() * s);
+        mesh.add_rect_with_uv(inner, uv, Color32::WHITE);
+        mesh.rotate(turn, frame.center());
+        painter.add(mesh);
+        let line = Stroke::new(1.0, Color32::from_rgba_unmultiplied(128, 128, 128, 110));
+        for i in 1..12 {
+            let f = i as f32 / 12.0;
+            painter.vline(frame.left() + frame.width() * f, frame.y_range(), line);
+            painter.hline(frame.x_range(), frame.top() + frame.height() * f, line);
+        }
+    }
+
     /// Lower right corner of the picked label: dragging it sizes the frame.
     fn text_handle(&self) -> Option<Pt> {
         let e = self.history.doc.elements.get(self.picked?)?;
@@ -2371,13 +2507,38 @@ impl Editor {
     }
 
     fn text_box(&mut self, ui: &mut egui::Ui, k: f32, to_scr: impl Fn(Pt) -> Pos2) {
-        let Some((at, text, frame)) = &mut self.typing else {
+        let Some((at, text, frame)) = &self.typing else {
             return;
         };
-        let px = annotate::text_px(self.size) * k;
+        // The label as the export will paint it; the box above has see-through letters.
+        let live = self.el(Kind::Text(
+            *at,
+            text.clone(),
+            self.style.font,
+            frame.map(|f| (f.x, f.y)),
+            self.style.text,
+        ));
         let color = rgb(self.color);
         let family = self.style.font;
         let face = ui::shot_family(ui.ctx(), family);
+        // The rasterizer sizes a font by its line, egui by its em: match the lines.
+        let line = annotate::text_size_family(family, "", 100.0).1;
+        let row = ui
+            .ctx()
+            .fonts_mut(|f| f.row_height(&egui::FontId::new(100.0, face.clone())));
+        let px = annotate::text_px(self.size) * k * line / row;
+        let halign = match self.style.text.align {
+            annotate::Align::Left => egui::Align::LEFT,
+            annotate::Align::Center => egui::Align::Center,
+            annotate::Align::Right => egui::Align::RIGHT,
+        };
+        self.paint_live(ui.ctx(), live);
+        let picture = self.live.as_ref();
+        let (box_focus, box_esc) = (&mut self.box_focus, self.box_esc);
+        let Some((at, text, frame)) = &mut self.typing else {
+            return;
+        };
+        let id = egui::Id::new("typing-text");
         let mut done = false;
         let mut cancel = false;
         egui::Area::new(egui::Id::new("typing"))
@@ -2388,15 +2549,17 @@ impl Editor {
                 let font = egui::FontId::new(px, face);
                 let wrap = frame.map_or(f32::INFINITY, |f| f.x * k);
                 let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _: f32| {
-                    let job = egui::text::LayoutJob::simple(
+                    let mut job = egui::text::LayoutJob::simple(
                         buf.as_str().to_owned(),
                         font.clone(),
-                        color,
+                        Color32::TRANSPARENT,
                         wrap,
                     );
+                    job.halign = halign;
                     ui.fonts_mut(|f| f.layout_job(job))
                 };
                 let edit = egui::TextEdit::multiline(text)
+                    .id(id)
                     .font(font.clone())
                     .text_color(color)
                     .frame(egui::Frame::NONE)
@@ -2404,12 +2567,18 @@ impl Editor {
                     .desired_rows(1)
                     .desired_width(frame.map_or(px, |f| f.x * k))
                     .min_size(frame.map_or(Vec2::ZERO, |f| f * k))
+                    .horizontal_align(halign)
                     .layouter(&mut layouter)
                     .hint_text(t("Текст"));
                 // Enter finishes, Shift+Enter breaks the line: taken before the box sees it.
-                done = ui.input_mut(|i| {
-                    !i.modifiers.shift && i.consume_key(Modifiers::NONE, Key::Enter)
-                });
+                // Not the Enter typed into a field of the panel.
+                done = ui.memory(|m| m.has_focus(id))
+                    && ui.input_mut(|i| {
+                        !i.modifiers.shift && i.consume_key(Modifiers::NONE, Key::Enter)
+                    });
+                if let Some((el, tex)) = picture {
+                    live_label(ui.painter(), el, tex, &to_scr);
+                }
                 // Text sits where it will be drawn; the thin outline is the frame as dragged.
                 let r = ui.add(edit);
                 ui.painter().rect_stroke(
@@ -2418,24 +2587,59 @@ impl Editor {
                     Stroke::new(1.0, ACCENT),
                     StrokeKind::Outside,
                 );
-                if !r.has_focus() && !r.lost_focus() {
+                // A click in the panel takes the focus away: take it back, but never from
+                // a field being typed into.
+                if ui.memory(|m| m.focused().is_none()) {
                     r.request_focus();
                 }
-                ui.input_mut(|i| {
-                    if i.consume_key(Modifiers::NONE, Key::Escape) {
-                        cancel = true;
-                    }
-                });
-                if r.lost_focus() {
-                    done = true;
-                }
+                *box_focus = ui.memory(|m| m.has_focus(id));
+                cancel = box_esc && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
             });
         if cancel {
             self.cancel_text();
         } else if done {
             self.commit_text();
         }
+        if self.typing.is_none() {
+            self.live = None;
+        }
     }
+
+    /// Paints the label being typed again only when it changed.
+    fn paint_live(&mut self, ctx: &egui::Context, el: Element) {
+        if self.live.as_ref().is_some_and(|l| l.0 == el) {
+            return;
+        }
+        let (a, b) = annotate::bounds(&el);
+        let (w, h) = ((b.x - a.x).ceil() + 2.0, (b.y - a.y).ceil() + 2.0);
+        let Some(mut pm) = Pixmap::new(w.min(8192.0) as u32, h.min(8192.0) as u32) else {
+            self.live = None;
+            return;
+        };
+        let mut moved = el.clone();
+        annotate::translate(&mut moved.kind, 1.0 - a.x, 1.0 - a.y);
+        annotate::draw(&mut pm.as_mut(), &moved);
+        let size = [pm.width() as usize, pm.height() as usize];
+        let picture = ColorImage::from_rgba_premultiplied(size, pm.data());
+        let tex = ctx.load_texture("live label", picture, TextureOptions::LINEAR);
+        self.live = Some((el, tex));
+    }
+}
+
+/// A label as the export paints it, laid over the canvas.
+fn live_label(
+    painter: &egui::Painter,
+    el: &Element,
+    tex: &egui::TextureHandle,
+    to_scr: &impl Fn(Pt) -> Pos2,
+) {
+    let (a, _) = annotate::bounds(el);
+    let min = Pos2::new(a.x - 1.0, a.y - 1.0);
+    let max = min + tex.size_vec2();
+    let corner = |p: Pos2| to_scr(Pt { x: p.x, y: p.y });
+    let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    let rect = Rect::from_two_pos(corner(min), corner(max));
+    painter.image(tex.id(), rect, uv, Color32::WHITE);
 }
 
 fn key_name(tool: Tool) -> char {
@@ -2653,17 +2857,6 @@ impl eframe::App for Editor {
         }
         ui::preview(ui.ctx());
         self.poll_save();
-        if let Some(since) = self.reading {
-            let left = std::time::Duration::from_secs(4).saturating_sub(since.elapsed());
-            if left.is_zero() {
-                self.reading = None;
-                if self.status == t("Распознаю текст…") {
-                    self.status.clear();
-                }
-            } else {
-                ui.ctx().request_repaint_after(left);
-            }
-        }
         self.poll_hide(ui.ctx());
         self.poll_place(ui.ctx());
         self.shortcuts(ui.ctx());
@@ -2689,6 +2882,7 @@ impl eframe::App for Editor {
                 .show(ui, |ui| k = self.canvas(ui));
             self.zoom_pill(&ctx, k);
         }
+        self.age_status(&ctx);
         self.status_pill(&ctx);
         self.style_mark(&ctx);
         self.close_modal(&ctx);

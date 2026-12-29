@@ -424,6 +424,7 @@ fn video(share_mb: Option<u32>, more: bool) -> ToastKind {
         secs: Some(30),
         share_mb,
         more,
+        warn: false,
     }
 }
 
@@ -472,6 +473,9 @@ fn toast_draws_a_shot_and_finds_its_tiles() {
     assert_eq!(toast_at(1.0, kind, Point { x: 5, y: 5 }), None);
     let thumb = Point { x: 48, y: 36 };
     assert_eq!(toast_at(1.0, kind, thumb), Some(ToastAction::Editor));
+    for kind in [ToastKind::File { warn: true }, video(None, false)] {
+        assert_eq!(toast_at(1.0, kind, thumb), Some(ToastAction::Open));
+    }
     let cut = fit_text(&fonts().regular, &long, 12.0, 200.0);
     assert!(cut.ends_with('…') && text_w(&fonts().regular, &cut, 12.0) <= 200.0);
 }
@@ -488,7 +492,7 @@ fn toast_buttons_fit_the_toast() {
             (video(Some(10), false), 4),
             (video(None, false), 3),
             (video(Some(10), true), 6),
-            (ToastKind::File, 2),
+            (ToastKind::File { warn: false }, 3),
             (
                 ToastKind::Progress {
                     pct: Some(40),
@@ -523,9 +527,12 @@ fn toast_buttons_fit_the_toast() {
                 x: (40.0 * s) as i32,
                 y: (30.0 * s) as i32,
             };
-            assert_eq!(toast_at(s, kind, thumb), {
-                matches!(kind, ToastKind::Shot { .. }).then_some(ToastAction::Editor)
-            });
+            let opens = match kind {
+                ToastKind::Shot { .. } => Some(ToastAction::Editor),
+                ToastKind::Video { .. } | ToastKind::File { .. } => Some(ToastAction::Open),
+                _ => None,
+            };
+            assert_eq!(toast_at(s, kind, thumb), opens);
         }
         for file in [false, true] {
             let kind = ToastKind::Shot { file };
@@ -601,7 +608,13 @@ fn every_kind_draws() {
             frame,
         );
         draw_kind(video(None, false), s, "Повтор сохранён", "replay.mp4", None);
-        draw_kind(ToastKind::File, s, "GIF готов", "replay.gif", None);
+        draw_kind(
+            ToastKind::File { warn: true },
+            s,
+            "GIF готов",
+            "replay.gif",
+            None,
+        );
         let progress = ToastKind::Progress {
             pct: Some(64),
             clip: true,

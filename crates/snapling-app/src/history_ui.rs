@@ -84,6 +84,60 @@ fn settle(hooks: &Hooks, done: Done) -> Result<String, String> {
     }
 }
 
+/// A GIF playing in the big view: a thread decodes, two frames ahead at most.
+struct Playing {
+    path: String,
+    rx: Receiver<(egui::ColorImage, Duration)>,
+    tex: Option<TextureHandle>,
+    due: Instant,
+}
+
+impl Playing {
+    fn start(path: &str) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        let file = PathBuf::from(path);
+        std::thread::spawn(move || {
+            let _ = storage::play_gif(&file, |w, h, px, wait| {
+                let size = [w as usize, h as usize];
+                let img = egui::ColorImage::from_rgba_unmultiplied(size, &px);
+                tx.send((img, wait)).is_ok()
+            });
+        });
+        Self {
+            path: path.to_string(),
+            rx,
+            tex: None,
+            due: Instant::now(),
+        }
+    }
+
+    /// The frame for now; `None` until the first one is ready.
+    fn frame(&mut self, ctx: &egui::Context) -> Option<TextureHandle> {
+        let now = Instant::now();
+        if now >= self.due {
+            match self.rx.try_recv() {
+                Ok((img, wait)) => {
+                    // A long pause does not make it run after the lost time.
+                    self.due = self.due.max(now - Duration::from_millis(100)) + wait;
+                    match &mut self.tex {
+                        Some(t) => t.set(img, TextureOptions::LINEAR),
+                        None => {
+                            self.tex = Some(ctx.load_texture("gif", img, TextureOptions::LINEAR))
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(10));
+                    return self.tex.clone();
+                }
+                Err(_) => return self.tex.clone(),
+            }
+        }
+        ctx.request_repaint_after(self.due.saturating_duration_since(now));
+        self.tex.clone()
+    }
+}
+
 /// A job that was running when the window closed.
 static LEFT: Mutex<Option<(Hooks, Receiver<Done>)>> = Mutex::new(None);
 
@@ -553,6 +607,8 @@ pub struct History {
     new_tag: String,
     now: String,
     status: String,
+    /// The status last drawn and since when: a finished one goes by itself.
+    said: (String, Instant),
     tex: HashMap<String, Option<TextureHandle>>,
     /// Files that gave no picture: they get a mark, not a skeleton.
     broken: HashSet<String>,
@@ -573,9 +629,12 @@ pub struct History {
     full: Option<(String, Option<TextureHandle>)>,
     ask_full: Sender<String>,
     got_full: Receiver<Picture>,
+    playing: Option<Playing>,
     /// Scroll offset and height of the grid, for keeping the selection in view.
     scroll: (f32, f32),
     scroll_to: Option<f32>,
+    /// Scroll to the selected one, once the number of columns is known.
+    show_selected: bool,
     columns: usize,
     wish: Option<Wish>,
     /// A file being dragged out: handed over after the frame is drawn.
@@ -655,6 +714,7 @@ impl History {
             tag: None,
             new_tag: String::new(),
             status: String::new(),
+            said: (String::new(), Instant::now()),
             tex: HashMap::new(),
             broken: HashSet::new(),
             secs: HashMap::new(),
@@ -672,8 +732,10 @@ impl History {
             full: None,
             ask_full,
             got_full,
+            playing: None,
             scroll: (0.0, 0.0),
             scroll_to: None,
+            show_selected: false,
             columns: 1,
             wish: None,
             drag: None,
@@ -751,6 +813,21 @@ impl History {
                 self.full = None;
             }
         }
+    }
+
+    /// Selects the entry of `path`, whatever the filters were; a picture or a GIF opens big. A
+    /// file the history does not know opens in its own program.
+    pub fn open_file(&mut self, path: &str) {
+        self.reload();
+        let Some(i) = self.entries.iter().position(|e| e.path == path) else {
+            return (self.open)(Path::new(path));
+        };
+        self.query.clear();
+        (self.period, self.kind, self.tag) = (0, 0, None);
+        (self.studio_only, self.fav_only) = (false, false);
+        self.selected = Some(i);
+        self.big = Self::is_picture(&self.entries[i]);
+        self.show_selected = true;
     }
 
     /// Entries passing every filter.
@@ -902,6 +979,8 @@ impl History {
     }
 
     fn apply(&mut self, act: Act) {
+        // The same words said again stay for their full time.
+        self.said.0.clear();
         let res = match act {
             Act::Select(i) => {
                 self.selected = Some(i);
@@ -910,8 +989,8 @@ impl History {
             Act::Big(i) => {
                 self.selected = Some(i);
                 let e = &self.entries[i];
-                self.big = !e.path.is_empty() && !Self::is_recording(e);
-                if !e.path.is_empty() && Self::is_recording(e) {
+                self.big = Self::is_picture(e);
+                if !e.path.is_empty() && !self.big {
                     let path = Path::new(&e.path);
                     self.status = if path.exists() {
                         (self.open)(path);
@@ -1057,6 +1136,20 @@ impl History {
     }
 
     fn forget(&mut self, i: usize) -> Result<(), String> {
+        // The neighbour among what is shown takes the place of the removed one.
+        let shown: Vec<usize> = self
+            .visible()
+            .into_iter()
+            .map(|v| v.0)
+            .filter(|&v| !self.big || Self::is_picture(&self.entries[v]))
+            .collect();
+        let at = shown.iter().position(|&v| v == i);
+        let near = at.and_then(|a| shown.get(a + 1).or_else(|| shown.get(a.checked_sub(1)?)));
+        let next = if self.selected == Some(i) {
+            near.copied()
+        } else {
+            self.selected
+        };
         history::remove(&self.hooks.file, &self.entries[i])?;
         let path = Path::new(&self.entries[i].path);
         if let Some(f) = storage::thumb_cache_file(&thumbs_dir(), path) {
@@ -1064,12 +1157,8 @@ impl History {
             let _ = std::fs::remove_file(f);
         }
         self.entries.remove(i);
-        // The next one takes the place of the removed; the others stay chosen.
-        if let Some(s) = self.selected {
-            let s = if i < s { s - 1 } else { s };
-            self.selected = self.entries.len().checked_sub(1).map(|last| s.min(last));
-        }
-        self.big = false;
+        self.selected = next.map(|s| if i < s { s - 1 } else { s });
+        self.big &= self.selected.is_some();
         Ok(())
     }
 
@@ -1097,7 +1186,7 @@ impl History {
 
     /// Has a picture for the big view.
     fn is_picture(e: &Entry) -> bool {
-        !e.path.is_empty() && !Self::is_recording(e)
+        !e.path.is_empty() && kind_of(e) != Kind::Video
     }
 
     fn title(e: &Entry) -> String {
@@ -1669,7 +1758,15 @@ impl History {
         let ctx = ui.ctx().clone();
         let p = ui::pal(&ctx);
         let e = self.entries[index].clone();
-        let tex = self.full_picture(&e.path);
+        let mut tex = self.full_picture(&e.path);
+        let gif = kind_of(&e) == Kind::Gif;
+        if gif {
+            if self.playing.as_ref().is_none_or(|g| g.path != e.path) {
+                self.playing = Some(Playing::start(&e.path));
+            }
+            let now = self.playing.as_mut().and_then(|g| g.frame(&ctx));
+            tex = now.or(tex);
+        }
         egui::Panel::top("big-head")
             .show_separator_line(false)
             .frame(Frame::new().fill(p.well).inner_margin(12))
@@ -1704,7 +1801,7 @@ impl History {
                         });
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui::tone(ui, t("Редактор"), None, 38.0).clicked() {
+                        if !gif && ui::tone(ui, t("Редактор"), None, 38.0).clicked() {
                             *act = Some(Act::Edit(index));
                         }
                         if ui::primary(ui, t("Копировать"), None, 38.0).clicked() {
@@ -1736,15 +1833,18 @@ impl History {
                 .show(ui, |ui| photo.bar(ui));
         }
         if !self.status.is_empty() {
-            egui::Panel::bottom("big-foot")
-                .show_separator_line(false)
-                .frame(
+            // Over the picture, so it does not jump.
+            egui::Area::new("big-said".into())
+                .anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -20.0))
+                .interactable(false)
+                .show(&ctx, |ui| {
                     Frame::new()
-                        .fill(p.well)
-                        .inner_margin(Margin::symmetric(20, 6)),
-                )
-                .show(ui, |ui| {
-                    ui.label(RichText::new(&self.status).size(ui::TEXT_XS).color(p.muted));
+                        .fill(p.main)
+                        .corner_radius(9)
+                        .inner_margin(Margin::symmetric(14, 8))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(&self.status).size(ui::TEXT_S))
+                        });
                 });
         }
         egui::CentralPanel::default()
@@ -1879,6 +1979,11 @@ impl History {
         let ctx = ui.ctx().clone();
         self.refresh(&ctx);
         self.poll(&ctx);
+        if self.said.0 != self.status {
+            self.said = (self.status.clone(), Instant::now());
+        } else if self.job.is_none() && self.said.1.elapsed() > Duration::from_secs(6) {
+            self.status.clear();
+        }
         if active
             && self.big
             && ctx.input(|i| i.key_pressed(Key::Escape))
@@ -1891,6 +1996,13 @@ impl History {
         let shown = shown.and_then(|i| self.entries.get(i)).map(|e| &e.path);
         if self.photo.as_ref().is_some_and(|p| Some(&p.0) != shown) {
             self.photo = None;
+        }
+        if self
+            .playing
+            .as_ref()
+            .is_some_and(|g| Some(&g.path) != shown)
+        {
+            self.playing = None;
         }
         let p = ui::pal(&ctx);
         let mut visible = self.found();
@@ -2076,6 +2188,11 @@ impl History {
                 self.columns = columns;
                 let width = (ui.available_width() - GAP * (columns - 1) as f32) / columns as f32;
                 let (lines, total) = self.layout(&visible);
+                if std::mem::take(&mut self.show_selected) {
+                    let cell = visible.iter().position(|v| Some(v.0) == self.selected);
+                    let row = cell.and_then(|c| line_of(&lines, c));
+                    self.scroll_to = row.map(|l| (lines[l].y - HEAD_H).max(0.0));
+                }
                 let mut area = egui::ScrollArea::vertical().auto_shrink(false);
                 if let Some(y) = self.scroll_to.take() {
                     area = area.vertical_scroll_offset(y);

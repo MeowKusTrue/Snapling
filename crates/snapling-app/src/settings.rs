@@ -208,13 +208,17 @@ fn device_row(
     ui: &mut egui::Ui,
     store: &mut Store,
     (title, hint, salt, key): (&str, &str, &str, &str),
-    list: &[(String, String)],
+    list: Option<&[(String, String)]>,
     now: &mut String,
 ) {
+    let known = list.is_some();
+    let list = list.unwrap_or_default();
     row(ui, title, hint, |ui| {
         let shown = list.iter().find(|d| d.1 == *now).map_or(
             if now.is_empty() {
                 t("По умолчанию")
+            } else if !known {
+                t("Ищу…")
             } else {
                 t("Не найдено")
             },
@@ -561,6 +565,8 @@ struct Settings {
     next_host: Option<(UploadHost, &'static str)>,
     /// A widget had keyboard focus last frame: Esc only drops it.
     had_focus: bool,
+    /// The window was in front last frame.
+    in_front: bool,
     /// Settings were just imported: the old ones can be brought back.
     imported: bool,
     /// The settings panel is out over the gallery.
@@ -607,6 +613,15 @@ struct Meter {
     ids: (String, String),
     level: [f32; 2],
     err: [Option<String>; 2],
+    /// Time of the last reading, and the numbers with the time they were written at.
+    read: f64,
+    said: ([f32; 2], f64),
+}
+
+/// A level that jumps up at once and falls 26 dB a second, however often it is read.
+#[cfg(windows)]
+fn fall(level: f32, peak: f32, secs: f32) -> f32 {
+    peak.max(level * 10f32.powf(-1.3 * secs))
 }
 
 #[cfg(windows)]
@@ -621,13 +636,17 @@ fn levels_card(ui: &mut egui::Ui, meter: &mut Option<Meter>, output: &str, input
             ids: (output.to_string(), input.to_string()),
             level: [0.0; 2],
             err: [None, None],
+            read: 0.0,
+            said: ([0.0; 2], 0.0),
         });
     }
     let Some(m) = meter.as_mut() else { return };
+    let now = ui.input(|i| i.time);
+    let secs = (now - std::mem::replace(&mut m.read, now)).clamp(0.0, 1.0) as f32;
     for (i, peak) in m.inner.peaks().into_iter().enumerate() {
         match peak {
             Ok(v) => {
-                m.level[i] = v.max(m.level[i] * 0.7);
+                m.level[i] = fall(m.level[i], v, secs);
                 m.err[i] = None;
             }
             Err(e) => {
@@ -636,8 +655,12 @@ fn levels_card(ui: &mut egui::Ui, meter: &mut Option<Meter>, output: &str, input
             }
         }
     }
+    // The numbers are read by eye: a new one four times a second.
+    if now - m.said.1 >= 0.25 {
+        m.said = (m.level, now);
+    }
     ui.ctx()
-        .request_repaint_after(std::time::Duration::from_millis(50));
+        .request_repaint_after(std::time::Duration::from_millis(33));
     let off = if ui.visuals().dark_mode {
         egui::Color32::from_rgb(0x2A, 0x2A, 0x2F)
     } else {
@@ -664,8 +687,8 @@ fn levels_card(ui: &mut egui::Ui, meter: &mut Option<Meter>, output: &str, input
                     ui.label(RichText::new(e).size(ui::TEXT_XS).color(p.warn));
                     return;
                 }
-                let db = (m.level[i] > 0.001).then(|| 20.0 * m.level[i].log10());
-                let text = db.map_or("—".to_string(), |d| {
+                let db = |v: f32| (v > 0.001).then(|| 20.0 * v.log10());
+                let text = db(m.said.0[i]).map_or("—".to_string(), |d| {
                     format!(
                         "{} {}",
                         (d.round() as i32).to_string().replace('-', "−"),
@@ -680,7 +703,7 @@ fn levels_card(ui: &mut egui::Ui, meter: &mut Option<Meter>, output: &str, input
                     ui::mono(ui::TEXT_XS),
                     p.muted,
                 );
-                let on = db.map_or(0, |d| {
+                let on = db(m.level[i]).map_or(0, |d| {
                     ((d + 60.0) / 60.0 * 40.0).round().clamp(0.0, 40.0) as usize
                 });
                 let (r, _) = ui.allocate_exact_size(egui::vec2(277.0, 16.0), egui::Sense::hover());
@@ -725,6 +748,7 @@ impl Settings {
             next_online: None,
             next_host: None,
             had_focus: false,
+            in_front: true,
             imported: false,
             #[cfg(windows)]
             meter: None,
@@ -833,12 +857,35 @@ impl Settings {
             }
         });
         if ui::state_get_str("ask_page").as_deref() == Some("gallery") {
+            self.asked_file();
             return self.close_panel();
         }
         self.panel_open = true;
         let tab = first_tab();
         if tab != self.tab {
             self.next_tab = Some(tab);
+        }
+    }
+
+    /// The file a card asked to show, once.
+    fn asked_file(&mut self) {
+        let file = ui::state_get_str("ask_file").filter(|f| !f.is_empty());
+        if let (Some(file), Some(gallery)) = (file, &mut self.gallery) {
+            ui::state_set_str("ask_file", "");
+            gallery.open_file(&file);
+        }
+    }
+
+    /// The tray and the cards change the settings too: they are read again when the window comes
+    /// to the front and nothing is being typed.
+    fn reread(&mut self, ctx: &egui::Context) {
+        let focused = ctx.input(|i| i.viewport().focused != Some(false));
+        let gained = focused && !std::mem::replace(&mut self.in_front, focused);
+        if !gained || self.recording.is_some() || ctx.memory(|m| m.focused().is_some()) {
+            return;
+        }
+        if let Ok(cfg) = Config::load_or_create(&self.store.path) {
+            self.cfg = cfg;
         }
     }
 
@@ -1316,8 +1363,14 @@ impl Settings {
                         });
                 },
             );
+            // A dropped card stays where it was dropped, on whichever monitor that is.
+            let free = self.cfg.capture.toast_corner == Corner::Free;
             divider(ui);
             row(ui, t("Монитор уведомления"), "", |ui| {
+                if free {
+                    ui.weak(t("Там, куда перетащено"));
+                    return;
+                }
                 let mut all = vec![
                     (-1, t("Где курсор").to_string()),
                     (0, t("Основной").to_string()),
@@ -2073,7 +2126,7 @@ impl Settings {
             let (outs, ins) = devs
                 .value
                 .as_ref()
-                .map_or((&[][..], &[][..]), |d| (&d.0.0[..], &d.0.1[..]));
+                .map_or((None, None), |d| (Some(&d.0.0[..]), Some(&d.0.1[..])));
             caption(ui, t("Устройства"));
             card(ui, |ui| {
                 let hint = t("Не влияет на звук отдельной программы: он берётся напрямую у неё.");
@@ -2526,7 +2579,7 @@ impl Settings {
                         store,
                         t("Значок поверх экрана"),
                         t(
-                            "Точка, пока пишется повтор. Наведи — появится «Сохранить». Тащи мышью куда удобно. В запись и скриншоты не попадает.",
+                            "Точка, пока пишется повтор. Наведи — появится «Сохранить». Тащи мышью куда удобно. В играх на весь экран скрыт. В запись и скриншоты не попадает.",
                         ),
                         &mut rep.badge,
                         ("replay", "badge"),
@@ -2584,7 +2637,7 @@ impl Settings {
                         divider(ui);
                         row(
                             ui,
-                            t("Лимит памяти"),
+                            t("Лимит памяти, МБ"),
                             t("Больше этого повтор не займёт."),
                             |ui| {
                                 let all = [256, 512, 1024, 2048, 4096];
@@ -2622,7 +2675,7 @@ impl Settings {
             ui.label(
                 RichText::new(t(
                     "Звук пишется только в MP4. Рамка, время и окна Snapling в файл не попадают. \
-                 Пауза и отмена — кнопки рядом со временем; при отмене файл не сохранится.",
+                 Пауза и удаление — кнопки рядом со временем; удалённую запись можно вернуть с карточки.",
                 ))
                 .size(ui::TEXT_S)
                 .color(ui::pal(ui.ctx()).muted),
@@ -2699,7 +2752,7 @@ impl Settings {
         let (_, problems) = hotkey::check(&self.cfg.hotkeys, self.hooks.reserved);
         let mut click = None;
         let mut set = None;
-        let replay_off = !self.cfg.replay.enabled;
+        let replay_off = !self.cfg.replay.enabled && !self.cfg.replay.auto_games;
         let mut enable = false;
         card(ui, |ui| {
             for (i, a) in Action::ALL.into_iter().enumerate() {
@@ -3623,6 +3676,7 @@ impl eframe::App for Settings {
         if !self.welcome {
             ui::remember_window(&ctx, "settings");
         }
+        self.reread(&ctx);
         #[cfg(windows)]
         self.asked_page(&ctx);
         self.poll_recording(&ctx);
@@ -3672,6 +3726,10 @@ impl eframe::App for Settings {
         let (hooks, open, ctx2) = (self.hooks.gallery, self.hooks.open, self.ctx.clone());
         let active = !self.panel_open;
         let left = self.cfg.ui.panel_side == PanelSide::Left;
+        if self.gallery.is_none() {
+            self.gallery = Some(History::new(hooks(), open, ctx2.clone()));
+            self.asked_file();
+        }
         let gallery = self
             .gallery
             .get_or_insert_with(|| History::new(hooks(), open, ctx2));
@@ -3712,6 +3770,15 @@ mod tests {
             repeat: false,
             modifiers,
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_level_falls_the_same_at_any_frame_rate() {
+        let run = |fps: u32| (0..fps).fold(0.5, |v, _| super::fall(v, 0.0, 1.0 / fps as f32));
+        assert!((run(20) - run(1000)).abs() < 1e-3);
+        assert!(run(60) < 0.03, "gone in about a second");
+        assert_eq!(super::fall(0.1, 0.4, 0.01), 0.4, "up at once");
     }
 
     #[test]

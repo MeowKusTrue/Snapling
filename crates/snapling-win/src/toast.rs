@@ -54,11 +54,24 @@ struct State {
     file: Option<FileOf>,
     /// The pointer is on a picture that can be dragged out.
     hint: bool,
+    /// Top of the window before the rows of «⋯» pushed it up.
+    top: Option<i32>,
+    /// Whose progress a progress card shows.
+    work: Work,
+}
+
+/// Works that show their progress and may go on at the same time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Work {
+    Export,
+    Upload,
 }
 
 thread_local! {
     static HWND_TOAST: Cell<HWND> = Cell::new(HWND::default());
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+    /// Cards of work still going on, covered by another one for now.
+    static PARKED: RefCell<Vec<State>> = const { RefCell::new(Vec::new()) };
     /// Cursor and window corner at the press, and whether it became a drag.
     static DRAG: Cell<Option<(POINT, POINT, bool)>> = const { Cell::new(None) };
     static MOVED: Cell<Option<[i32; 2]>> = const { Cell::new(None) };
@@ -201,11 +214,30 @@ pub(crate) fn corner_pos(r: RECT, corner: Corner, w: u32, h: u32, scale: f32) ->
 /// A card with a thumbnail or play tile and buttons (`kind` says which), or a plain message.
 /// An error stays until closed, work in progress until replaced, a pill for 1.5 s.
 pub fn show(img: Option<Image>, kind: ToastKind, title: String, sub: String, on_click: OnClick) {
+    show_work(img, kind, title, sub, on_click, Work::Export);
+}
+
+fn show_work(
+    img: Option<Image>,
+    kind: ToastKind,
+    title: String,
+    sub: String,
+    on_click: OnClick,
+    work: Work,
+) {
     let hwnd = HWND_TOAST.get();
     if hwnd.is_invalid() {
         return;
     }
     let sub: String = sub.chars().take(200).collect();
+    let working = |k: ToastKind| matches!(k, ToastKind::Progress { .. });
+    let old = STATE.take().filter(|s| working(s.kind));
+    PARKED.with_borrow_mut(|p| {
+        p.extend(old);
+        if working(kind) {
+            p.retain(|s| s.work != work);
+        }
+    });
     // Undoes `warn_recording`.
     set_hidden_from_capture(HIDDEN.load(Ordering::Relaxed));
     let scale = move_to(hwnd, kind, &title, &sub);
@@ -220,8 +252,14 @@ pub fn show(img: Option<Image>, kind: ToastKind, title: String, sub: String, on_
             on_click,
             file: None,
             hint: false,
+            top: None,
+            work,
         })
     });
+    present(hwnd, kind);
+}
+
+fn present(hwnd: HWND, kind: ToastKind) {
     render(hwnd);
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -229,6 +267,33 @@ pub fn show(img: Option<Image>, kind: ToastKind, title: String, sub: String, on_
         let _ = KillTimer(Some(hwnd), 2);
     }
     arm(hwnd, kind);
+}
+
+/// Brings the covered card of running work back once nothing is over it.
+fn resume(hwnd: HWND) {
+    if is_open() {
+        return;
+    }
+    let Some(mut s) = PARKED.with_borrow_mut(Vec::pop) else {
+        return;
+    };
+    s.scale = move_to(hwnd, s.kind, &s.title, &s.sub);
+    let kind = s.kind;
+    STATE.set(Some(s));
+    present(hwnd, kind);
+}
+
+/// The work is over: its card goes, shown or covered.
+pub fn progress_done(work: Work) {
+    PARKED.with_borrow_mut(|p| p.retain(|s| s.work != work));
+    let shown = STATE.with_borrow(|s| {
+        s.as_ref()
+            .is_some_and(|s| s.work == work && matches!(s.kind, ToastKind::Progress { .. }))
+    });
+    if shown {
+        hide(HWND_TOAST.get());
+        resume(HWND_TOAST.get());
+    }
 }
 
 /// The picture of the card just shown can be dragged into a chat or a folder as a file.
@@ -265,6 +330,7 @@ fn drag_out(hwnd: HWND) {
         message(title.into(), e, true);
     } else if dropped == Ok(true) {
         hide(hwnd);
+        resume(hwnd);
     } else if let Some(kind) = STATE.with(|s| s.borrow().as_ref().map(|s| s.kind)) {
         arm(hwnd, kind);
     }
@@ -366,17 +432,24 @@ pub fn progress(img: Option<Image>, title: String, sub: String) {
                 crate::export::CANCEL.store(true, Ordering::Relaxed);
             }
         }),
+        Work::Export,
     );
 }
 
 /// The same card for other work, which cancels in its own way.
-pub fn progress_with(img: Option<Image>, title: String, sub: String, on_click: OnClick) {
+pub fn progress_with(
+    img: Option<Image>,
+    title: String,
+    sub: String,
+    on_click: OnClick,
+    work: Work,
+) {
     crate::export::PROGRESS.store(0, Ordering::Relaxed);
     let kind = ToastKind::Progress {
         pct: None,
         clip: img.is_some(),
     };
-    show(img, kind, title, sub, on_click);
+    show_work(img, kind, title, sub, on_click, work);
 }
 
 pub fn is_open() -> bool {
@@ -385,6 +458,7 @@ pub fn is_open() -> bool {
 
 /// Takes the notification away: nothing of Snapling goes into a recording.
 pub fn close() {
+    PARKED.take();
     hide(HWND_TOAST.get());
 }
 
@@ -415,7 +489,18 @@ fn toggle_more(hwnd: HWND) {
             y: r.top,
         });
         let (w, h) = toast_size(scale, kind, &title, &sub);
-        let y = r.top.min(work.bottom - h as i32).max(work.top);
+        let open = matches!(kind, ToastKind::Video { more: true, .. });
+        let base = STATE.with_borrow_mut(|s| {
+            let s = s.as_mut()?;
+            if open {
+                s.top = Some(r.top);
+            }
+            s.top
+        });
+        let y = base
+            .unwrap_or(r.top)
+            .min(work.bottom - h as i32)
+            .max(work.top);
         unsafe {
             let _ = SetWindowPos(
                 hwnd,
@@ -630,7 +715,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         }
         WM_TIMER if wp.0 == 2 => poll_progress(hwnd),
         // Stays while the pointer is on it, so a button is never pulled away.
-        WM_TIMER if !cursor_inside(hwnd) => hide(hwnd),
+        WM_TIMER if !cursor_inside(hwnd) => {
+            hide(hwnd);
+            resume(hwnd);
+        }
         WM_TIMER => {}
         WM_LBUTTONUP => {
             let _ = unsafe { ReleaseCapture() };
@@ -642,14 +730,30 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 if let Ok(mut p) = PLACE.lock() {
                     *p = (Corner::Free, p.1, Some(at));
                 }
+                STATE.with_borrow_mut(|s| {
+                    if let Some(s) = s {
+                        s.top = None;
+                    }
+                });
                 return LRESULT(0);
             }
             let action = action_at(lp);
-            let progress = STATE.with(|s| {
+            // A slip past the buttons does not close what has a cross or a cancel button.
+            let waits = STATE.with(|s| {
                 let s = s.borrow();
-                matches!(s.as_ref().map(|s| s.kind), Some(ToastKind::Progress { .. }))
+                matches!(
+                    s.as_ref().map(|s| s.kind),
+                    Some(
+                        ToastKind::Progress { .. }
+                            | ToastKind::NotCopied
+                            | ToastKind::Deleted
+                            | ToastKind::Uploaded
+                            | ToastKind::Error { .. }
+                            | ToastKind::Memory(_)
+                    )
+                )
             });
-            if progress && action.is_none() {
+            if waits && action.is_none() {
                 return LRESULT(0);
             }
             if action == Some(ToastAction::More) {
@@ -665,6 +769,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             if let (Some(a), Some(s)) = (action, taken) {
                 (s.on_click)(a, s.img);
             }
+            resume(hwnd);
         }
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }

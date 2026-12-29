@@ -410,6 +410,9 @@ impl egui::Plugin for Hand {
                     modifiers,
                 });
             }
+            if rest.len() == 1 {
+                input.events.push(Event::Text(rest.to_lowercase()));
+            }
             return;
         }
         let (x, y) = rest.split_once(',').expect("SNAP_CLICKS x,y");

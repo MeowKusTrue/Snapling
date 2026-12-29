@@ -10,8 +10,9 @@ use std::collections::HashMap;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BITMAPINFO, BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC,
-    DeleteObject, EndPaint, GdiFlush, HALFTONE, InvalidateRect, PAINTSTRUCT, SRCCOPY,
-    ScreenToClient, SelectObject, SetStretchBltMode, StretchDIBits,
+    DeleteObject, EndPaint, GdiFlush, GetMonitorInfoW, HALFTONE, InvalidateRect,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint, PAINTSTRUCT,
+    SRCCOPY, ScreenToClient, SelectObject, SetStretchBltMode, StretchDIBits,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -21,13 +22,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetClientRect, GetCursorPos, GetMessageW, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HWND_TOPMOST,
-    IDC_ARROW, IDC_SIZEALL, LWA_ALPHA, LoadCursorW, MSG, PostQuitMessage, RegisterClassW, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetCursor, SetLayeredWindowAttributes, SetWindowPos,
-    ShowWindow, TranslateMessage, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
-    WM_NCRBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_SIZING, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
+    FindWindowExW, GetClientRect, GetCursorPos, GetMessageW, GetWindowRect, HTBOTTOMRIGHT,
+    HTCAPTION, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_SIZEALL, KillTimer, LWA_ALPHA, LoadCursorW,
+    MSG, PostQuitMessage, RegisterClassW, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SetCursor, SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
+    WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
+    WM_NCLBUTTONDBLCLK, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCRBUTTONDOWN, WM_PAINT, WM_SETCURSOR,
+    WM_SIZING, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WindowFromPoint,
 };
 use windows::core::w;
 
@@ -42,6 +44,8 @@ struct Pin {
     scale: f32,
     opacity: u8,
     hover: bool,
+    /// Just copied, or failed to: a badge says which for a moment.
+    copied: Option<bool>,
 }
 
 thread_local! {
@@ -54,7 +58,8 @@ thread_local! {
 /// Scale after one wheel step.
 fn scaled(scale: f32, up: bool) -> f32 {
     let k = if up { WHEEL_STEP } else { 1.0 / WHEEL_STEP };
-    (scale * k).clamp(MIN_SCALE, MAX_SCALE)
+    // A long shot fitted to the screen may start below the limit.
+    (scale * k).clamp(MIN_SCALE.min(scale), MAX_SCALE)
 }
 
 fn dpi(hwnd: HWND) -> f32 {
@@ -74,6 +79,67 @@ fn client(hwnd: HWND) -> RECT {
 /// A pinned picture is on the screen, of this process or another one.
 pub fn any() -> bool {
     unsafe { windows::Win32::UI::WindowsAndMessaging::FindWindowW(w!("SnaplingPin"), None) }.is_ok()
+}
+
+/// Scale at which `w` × `h` fits into `aw` × `ah`, never above one.
+fn fitted(w: i32, h: i32, aw: i32, ah: i32) -> f32 {
+    (aw as f32 / w as f32).min(ah as f32 / h as f32).min(1.0)
+}
+
+/// Another pin, of any process, has its top-left corner right there.
+fn taken(own: HWND, left: i32, top: i32) -> bool {
+    let mut after = None;
+    while let Ok(other) = unsafe { FindWindowExW(None, after, w!("SnaplingPin"), None) } {
+        let mut r = RECT::default();
+        if other != own
+            && unsafe { GetWindowRect(other, &mut r) }.is_ok()
+            && (r.left, r.top) == (left, top)
+        {
+            return true;
+        }
+        after = Some(other);
+    }
+    false
+}
+
+/// Where the picture goes and at what scale: its own place if all of it is on the screen there,
+/// else fitted into the work area; never exactly over another pin.
+fn place(hwnd: HWND, mut x: i32, mut y: i32, w: i32, h: i32) -> (i32, i32, f32) {
+    let e = edge(hwnd);
+    let on_screen = [
+        (x, y),
+        (x + w - 1, y),
+        (x, y + h - 1),
+        (x + w - 1, y + h - 1),
+    ]
+    .into_iter()
+    .all(|(x, y)| !unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL) }.is_invalid());
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+    let mut scale = 1.0;
+    if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        let a = info.rcWork;
+        let (aw, ah) = (a.right - a.left - 2 * e, a.bottom - a.top - 2 * e);
+        let too_big = w > info.rcMonitor.right - info.rcMonitor.left
+            || h > info.rcMonitor.bottom - info.rcMonitor.top;
+        if too_big || !on_screen {
+            scale = fitted(w, h, aw, ah);
+            let (sw, sh) = ((w as f32 * scale) as i32, (h as f32 * scale) as i32);
+            x = x.min(a.right - e - sw).max(a.left + e);
+            y = y.min(a.bottom - e - sh).max(a.top + e);
+        }
+    }
+    let step = (24.0 * dpi(hwnd)) as i32;
+    for _ in 0..20 {
+        if !taken(hwnd, x - e, y - e) {
+            break;
+        }
+        (x, y) = (x + step, y + step);
+    }
+    (x, y, scale)
 }
 
 pub fn show(mut img: Image) -> Result<(), String> {
@@ -115,14 +181,17 @@ pub fn show(mut img: Image) -> Result<(), String> {
             None,
         )
         .map_err(|e| format!("CreateWindowExW: {e}"))?;
+        let (x, y, scale) = place(hwnd, x, y, w, h);
+        let (w, h) = ((w as f32 * scale) as i32, (h as f32 * scale) as i32);
         PINS.with(|p| {
             p.borrow_mut().insert(
                 hwnd.0 as isize,
                 Pin {
                     img,
-                    scale: 1.0,
+                    scale,
                     opacity: 255,
                     hover: false,
+                    copied: None,
                 },
             )
         });
@@ -205,6 +274,9 @@ fn paint(hwnd: HWND) {
                 if let Some(mut pm) = tiny_skia::PixmapMut::from_bytes(buf, w as u32, h as u32) {
                     let pct = pin.hover.then(|| opacity_pct(pin.opacity));
                     draw_pin_chrome(&mut pm, pct, s);
+                    if let Some(ok) = pin.copied {
+                        badge(&mut pm, ok, s);
+                    }
                 }
             }
             let _ = BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
@@ -213,6 +285,45 @@ fn paint(hwnd: HWND) {
             let _ = DeleteObject(bmp.into());
         });
         let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+/// A check or a cross in the middle. The bits are BGRA, so red and blue are swapped.
+fn badge(pm: &mut tiny_skia::PixmapMut<'_>, ok: bool, s: f32) {
+    let (cx, cy) = (pm.width() as f32 / 2.0, pm.height() as f32 / 2.0);
+    let id = tiny_skia::Transform::identity();
+    let mut paint = tiny_skia::Paint::default();
+    if ok {
+        paint.set_color_rgba8(74, 163, 22, 255);
+    } else {
+        paint.set_color_rgba8(38, 38, 220, 255);
+    }
+    if let Some(p) = tiny_skia::PathBuilder::from_circle(cx, cy, 18.0 * s) {
+        pm.fill_path(&p, &paint, tiny_skia::FillRule::Winding, id, None);
+    }
+    let lines: &[&[(f32, f32)]] = if ok {
+        &[&[(-8.0, 0.0), (-2.0, 6.0), (8.0, -5.0)]]
+    } else {
+        &[&[(-6.0, -6.0), (6.0, 6.0)], &[(6.0, -6.0), (-6.0, 6.0)]]
+    };
+    let mut pb = tiny_skia::PathBuilder::new();
+    for line in lines {
+        for (i, &(x, y)) in line.iter().enumerate() {
+            let (x, y) = (cx + x * s, cy + y * s);
+            if i == 0 {
+                pb.move_to(x, y);
+            } else {
+                pb.line_to(x, y);
+            }
+        }
+    }
+    paint.set_color_rgba8(255, 255, 255, 255);
+    let stroke = tiny_skia::Stroke {
+        width: 3.0 * s,
+        ..Default::default()
+    };
+    if let Some(p) = pb.finish() {
+        pm.stroke_path(&p, &paint, &stroke, id, None);
     }
 }
 
@@ -229,10 +340,19 @@ fn set_opacity(hwnd: HWND, next: impl FnOnce(u8) -> u8) {
 
 fn copy(hwnd: HWND) {
     PINS.with(|p| {
-        if let Some(pin) = p.borrow().get(&(hwnd.0 as isize)) {
-            let _ = copy_image(&pin.img);
+        // The clipboard may send messages back here: only a shared borrow while it works.
+        let done = p
+            .borrow()
+            .get(&(hwnd.0 as isize))
+            .map(|pin| copy_image(&pin.img));
+        if let Some(pin) = p.borrow_mut().get_mut(&(hwnd.0 as isize)) {
+            pin.copied = done.map(|d| d.is_ok());
         }
     });
+    unsafe {
+        SetTimer(Some(hwnd), 1, 1200, None);
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
 }
 
 fn set_hover(hwnd: HWND, on: bool) {
@@ -271,7 +391,7 @@ fn sizing(hwnd: HWND, r: &mut RECT) {
             let (iw, ih) = (pin.img.width as f32, pin.img.height as f32);
             let kx = (r.right - r.left - 2 * e) as f32 / iw;
             let ky = (r.bottom - r.top - 2 * e) as f32 / ih;
-            pin.scale = kx.max(ky).clamp(MIN_SCALE, MAX_SCALE);
+            pin.scale = kx.max(ky).clamp(MIN_SCALE.min(pin.scale), MAX_SCALE);
             r.right = r.left + (iw * pin.scale) as i32 + 2 * e;
             r.bottom = r.top + (ih * pin.scale) as i32 + 2 * e;
         }
@@ -342,6 +462,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
                 None => {}
             }
+        }
+        WM_TIMER => {
+            let _ = unsafe { KillTimer(Some(hwnd), 1) };
+            PINS.with(|p| {
+                if let Some(pin) = p.borrow_mut().get_mut(&(hwnd.0 as isize)) {
+                    pin.copied = None;
+                }
+            });
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
         }
         WM_PAINT => paint(hwnd),
         WM_MOUSEWHEEL => wheel(hwnd, ((wp.0 >> 16) & 0xFFFF) as u16 as i16 > 0),

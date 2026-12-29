@@ -17,6 +17,7 @@ use snapling_win::rec_ui::Ask;
 use snapling_win::record::Recording;
 use snapling_win::replay::{Replay, Results};
 use snapling_win::replay_ui::BadgeAsk;
+use snapling_win::toast::Work;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -63,6 +64,8 @@ static LONG_SHOT: Mutex<Option<LongDone>> = Mutex::new(None);
 /// What «Compress» or «GIF» made: the file, its size, whether it is a GIF, the second a GIF was
 /// cut at, the size asked for.
 struct Exported {
+    /// What it was made of.
+    src: PathBuf,
     path: PathBuf,
     bytes: u64,
     gif: bool,
@@ -224,6 +227,8 @@ thread_local! {
     static LAST_ACTION: Cell<Option<Action>> = const { Cell::new(None) };
     /// A card asked for the settings window, on this tab.
     static ASK_SETTINGS: Cell<Option<&'static str>> = const { Cell::new(None) };
+    /// A card asked for the gallery on this file.
+    static ASK_FILE: Cell<Option<PathBuf>> = const { Cell::new(None) };
     /// The replay runs because a game is in front, not because `[replay] enabled`.
     static GAME_ON: Cell<bool> = const { Cell::new(false) };
     /// When the game left the front; the replay stops 10 s later.
@@ -591,7 +596,12 @@ fn menu_rows(cfg: &Config, recording: bool, open: bool) -> Vec<MenuRow> {
             opt(1, "MP4", r.format == RecordFormat::Mp4),
             opt(2, "15 fps", r.fps == 15),
             opt(3, "30 fps", r.fps == 30),
-            opt(4, "60 fps", r.fps == 60),
+        ]);
+        // A GIF has at most 30.
+        if r.format == RecordFormat::Mp4 {
+            rows.push(opt(4, "60 fps", r.fps == 60));
+        }
+        rows.extend([
             opt(5, &format!("{}: {quality}", t("Качество")), false),
             opt(8, t("Системный звук"), r.system_audio),
             opt(9, t("Микрофон"), r.mic),
@@ -1008,7 +1018,7 @@ fn notify(
     let source = path.clone();
     let (kind, sub) = match (video, path()) {
         (Some(secs), Some(p)) => {
-            let kind = video_kind(&p, copied && !noted, Some(secs));
+            let kind = video_kind(&p, copied && !noted, Some(secs), noted);
             (kind, if noted { sub } else { file_name(&p) })
         }
         _ => (ToastKind::Shot { file }, sub),
@@ -1022,6 +1032,7 @@ fn notify(
             ToastAction::Compress => export_video(path(), false, false, img.map(thumb)),
             ToastAction::Gif => export_video(path(), true, false, img.map(thumb)),
             ToastAction::Cut => cut_video(path()),
+            ToastAction::Open => ASK_FILE.set(path()),
             ToastAction::Editor => {
                 if let Some(img) = img {
                     open_editor(img, app);
@@ -1135,6 +1146,7 @@ fn share_link(img: snapling_win::Image) {
         return play(Sound::Error);
     };
     if up.host == UploadHost::Off {
+        notify_warn(t("Сначала выбери, куда загружать"), "");
         return ASK_SETTINGS.set(Some("Privacy"));
     }
     if !upload_allowed(&up) {
@@ -1151,6 +1163,7 @@ fn share_link(img: snapling_win::Image) {
                 cancel.store(true, Ordering::Relaxed);
             }
         }),
+        Work::Upload,
     );
     let thread = snapling_win::record::this_thread();
     std::thread::spawn(move || {
@@ -1174,6 +1187,7 @@ fn poll_upload() {
     let Some((res, late)) = UPLOADED.lock().unwrap_or_else(|e| e.into_inner()).take() else {
         return;
     };
+    snapling_win::toast::progress_done(Work::Upload);
     // The shot is public although «Cancel» was pressed: say so, copy only on a press.
     if late && let Ok(url) = &res {
         play(Sound::Error);
@@ -1242,7 +1256,7 @@ fn thumb(img: snapling_win::Image) -> snapling_win::Image {
 }
 
 /// Card of a saved MP4: its size, length, and «compress» when it is above `[record] share_mb`.
-fn video_kind(file: &Path, clip: bool, secs: Option<u32>) -> ToastKind {
+fn video_kind(file: &Path, clip: bool, secs: Option<u32>, warn: bool) -> ToastKind {
     let bytes = std::fs::metadata(file).map_or(0, |m| m.len());
     let mb = RECORD.get().share_mb.max(1);
     ToastKind::Video {
@@ -1251,6 +1265,7 @@ fn video_kind(file: &Path, clip: bool, secs: Option<u32>) -> ToastKind {
         secs,
         share_mb: (!snapling_core::export::fits(bytes, mb)).then_some(mb),
         more: false,
+        warn,
     }
 }
 
@@ -2011,10 +2026,12 @@ fn save_replay() -> Option<PathBuf> {
     match started {
         Some(Some(_)) => {
             play(Sound::ReplaySave);
-            snapling_win::replay_ui::saved();
         }
         Some(None) => {}
-        None => play(Sound::Error),
+        None => {
+            play(Sound::Error);
+            notify_warn(t("Повтор выключен"), "");
+        }
     }
     started.flatten()
 }
@@ -2106,19 +2123,24 @@ fn notify_error(title: &str, raw: &str, retry: bool) {
         return;
     }
     let low = raw.to_lowercase();
-    let sub = if ["d3d", "dxgi", "device_removed", "device_reset", "887a00"]
-        .iter()
-        .any(|k| low.contains(k))
-    {
-        t("Видеокарта сбросилась. Обычно помогает перезапуск повтора.")
+    let any = |keys: &[&str]| keys.iter().any(|k| low.contains(k));
+    let sub = if any(&["d3d", "dxgi", "device_removed", "device_reset", "887a00"]) {
+        t("Видеокарта сбросилась. Обычно помогает перезапуск повтора.").to_string()
+    } else if any(&["os error 112)", "os error 39)", "80070070", "80070027"]) {
+        t("На диске кончилось место").to_string()
+    } else if any(&["os error 5)", "80070005"]) {
+        t("Нет доступа к файлу или папке").to_string()
+    } else if any(&["os error 2)", "os error 3)", "80070002", "80070003"]) {
+        t("Файл не найден").to_string()
     } else {
-        t("Что-то пошло не так")
+        let first = raw.lines().next().unwrap_or_default();
+        tf("Что-то пошло не так: {e}", &[("e", &first)])
     };
     snapling_win::toast::show(
         None,
         ToastKind::Error { retry },
         title.to_string(),
-        sub.to_string(),
+        sub,
         Box::new(|action, _| match action {
             ToastAction::Retry => replay_again(),
             ToastAction::Log => open_path(&app_dir("LOCALAPPDATA").join("snapling.log")),
@@ -2136,6 +2158,15 @@ fn file_name(p: &Path) -> String {
 type Frame = (u32, u32, Vec<u8>, Option<f64>);
 
 fn frame_of(file: &Path) -> Option<Frame> {
+    if !is_mp4(file) {
+        let (px, w, h) = snapling_core::storage::thumbnail(file, 256).ok()?;
+        let mut px = px;
+        px.as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .for_each(|p| p.swap(0, 2));
+        return Some((w, h, px, None));
+    }
     frame_of_width(file, 256)
 }
 
@@ -2168,9 +2199,11 @@ fn notify_video(
         bgra,
     });
     let kind = if is_mp4(&file) {
-        video_kind(&file, clip && note.is_none(), secs)
+        video_kind(&file, clip && note.is_none(), secs, note.is_some())
     } else {
-        ToastKind::File
+        ToastKind::File {
+            warn: note.is_some(),
+        }
     };
     let sub = note.unwrap_or_else(|| match secs {
         Some(s) if !is_mp4(&file) => clip_facts(&file, s),
@@ -2186,6 +2219,7 @@ fn notify_video(
             ToastAction::Compress => export_video(Some(file.clone()), false, false, img),
             ToastAction::Gif => export_video(Some(file.clone()), true, false, img),
             ToastAction::Cut => cut_video(Some(file.clone())),
+            ToastAction::Open => ASK_FILE.set(Some(file.clone())),
             ToastAction::Folder => select_in_explorer(&file),
             ToastAction::CopyPath => copy_path(&file),
             _ => {}
@@ -2420,7 +2454,11 @@ fn export_video(src: Option<PathBuf>, gif: bool, share: bool, frame: Option<snap
     }
     if EXPORT_BUSY.swap(true, std::sync::atomic::Ordering::Relaxed) {
         play(Sound::Error);
-        return notify_warn(t("Уже идёт обработка видео"), "");
+        let busy = t("Уже идёт обработка видео");
+        if share {
+            return clip_failed(src, busy.to_string());
+        }
+        return notify_warn(busy, "");
     }
     let dst = export_dst(&src, gif, mb);
     let title = if gif {
@@ -2439,7 +2477,8 @@ fn export_video(src: Option<PathBuf>, gif: bool, share: bool, frame: Option<snap
         let out = done.as_ref().ok().map(|d| d.0.clone());
         EXPORTS.lock().unwrap_or_else(|e| e.into_inner()).push(
             done.map(|(path, bytes, cut)| Exported {
-                frame: is_mp4(&path).then(|| frame_of(&path)).flatten(),
+                frame: frame_of(&path),
+                src: src.clone(),
                 path,
                 bytes,
                 gif,
@@ -2458,6 +2497,19 @@ fn export_video(src: Option<PathBuf>, gif: bool, share: bool, frame: Option<snap
     });
 }
 
+/// The clip did not reach the clipboard, but the recording is there: its card says why.
+fn clip_failed(src: PathBuf, why: String) {
+    let frame = frame_of(&src);
+    notify_video(
+        t("Клип не попал в буфер"),
+        src,
+        false,
+        None,
+        frame,
+        Some(why),
+    );
+}
+
 /// After the file is ready: looks at `src` for personal data and, if found, queues the warning.
 fn warn_private(src: &Path, path: PathBuf, thread: u32) {
     let private = std::panic::catch_unwind(|| private_frames(src)).unwrap_or(0);
@@ -2466,6 +2518,7 @@ fn warn_private(src: &Path, path: PathBuf, thread: u32) {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(Ok(Exported {
+                src: src.to_path_buf(),
                 path,
                 bytes: 0,
                 gif: false,
@@ -2497,6 +2550,7 @@ fn clip_ready(path: PathBuf) {
 fn share_clip() {
     if !replay_running() {
         play(Sound::Error);
+        notify_warn(t("Повтор выключен"), "");
         info!("share clip: replay is off");
         return;
     }
@@ -2529,11 +2583,36 @@ fn mark() {
     });
 }
 
+/// A copy made from a card is in the gallery too, with the program and size of its source.
+fn remember_export(src: &Path, path: &Path) {
+    let file = history_file();
+    let from = src.to_string_lossy();
+    let entries = history::load(&file);
+    let Some(e) = entries.iter().rev().find(|e| e.path == from) else {
+        return;
+    };
+    let now = history::time_string(snapling_win::local_stamp());
+    let size = (e.width, e.height);
+    let new = history::Entry::new(now, &path.to_string_lossy(), size, &e.app, "record", "");
+    if let Err(e) = history::append(&file, &new) {
+        warn!("history: {e}");
+    }
+}
+
 fn poll_exports() {
     let done = std::mem::take(&mut *EXPORTS.lock().unwrap_or_else(|e| e.into_inner()));
     for res in done {
+        // The search for personal data comes after the work itself.
+        if res.as_ref().map_or(true, |x| x.bytes > 0) {
+            snapling_win::toast::progress_done(Work::Export);
+        }
         let warn = res.as_ref().ok().filter(|x| x.private > 0);
         let warn = warn.map(|x| (x.path.clone(), x.private));
+        if let Ok(x) = res.as_ref()
+            && x.bytes > 0
+        {
+            remember_export(&x.src, &x.path);
+        }
         match res {
             Ok(x) if x.bytes == 0 => {}
             Ok(x) if x.share => clip_ready(x.path),
@@ -2541,22 +2620,25 @@ fn poll_exports() {
                 info!("export {} bytes: {}", x.bytes, x.path.display());
                 play(Sound::Copy);
                 let size = format!("{:.1}", x.bytes as f64 / 1e6);
+                let over = !x.gif && !snapling_core::export::fits(x.bytes * 10 / 11, x.mb);
                 let title = match (x.gif, x.cut) {
                     (true, Some(s)) => tf("GIF готов (обрезан до {n} с)", &[("n", &s)]),
                     (true, None) => tf("GIF готов: {n} МБ", &[("n", &size)]),
-                    _ if !snapling_core::export::fits(x.bytes * 10 / 11, x.mb) => tf(
-                        "Сжато, но больше {n} МБ: {m} МБ",
-                        &[("n", &x.mb), ("m", &size)],
-                    ),
                     _ => tf("Сжато: {n} МБ", &[("n", &size)]),
                 };
-                notify_video(&title, x.path, false, None, x.frame, None);
+                let note = over.then(|| tf("Больше, чем {n} МБ", &[("n", &x.mb)]));
+                notify_video(&title, x.path, false, None, x.frame, note);
             }
-            Err((e, ..)) if e == snapling_win::export::TOO_LONG => {
+            Err((e, src, _, share)) if e == snapling_win::export::TOO_LONG => {
                 play(Sound::Error);
                 let mb = RECORD.get().share_mb;
-                let title = tf("Слишком длинное видео для {n} МБ", &[("n", &mb)]);
-                notify_warn(&title, "");
+                let why = tf("Слишком длинное видео для {n} МБ", &[("n", &mb)]);
+                if share {
+                    clip_failed(src, why);
+                } else {
+                    let frame = frame_of(&src);
+                    notify_video(t("Не сжато"), src, false, None, frame, Some(why));
+                }
             }
             Err((e, ..)) if e == snapling_win::export::CANCELLED => info!("export cancelled"),
             Err((e, src, gif, share)) => {
@@ -2575,12 +2657,11 @@ fn poll_exports() {
             }
         }
         if let Some((path, n)) = warn {
-            let title = tf(
-                "Похоже, в видео есть личные данные ({n} кадров). Проверьте перед отправкой.",
-                &[("n", &n)],
-            );
-            let sub = path.to_string_lossy().to_string();
-            notify_message(&title, &sub, true);
+            info!("personal data in {n} sampled frames");
+            let why = t("Похоже, в видео видны личные данные").to_string();
+            let frame = frame_of(&path);
+            let title = t("Проверь перед отправкой");
+            notify_video(title, path, false, None, frame, Some(why));
         }
     }
 }
@@ -2598,6 +2679,7 @@ fn poll_replay() {
                     s.ms,
                     s.path.display()
                 );
+                snapling_win::replay_ui::saved();
                 let at = SHARE_PATHS.with_borrow(|v| v.iter().position(|p| *p == s.path));
                 if let Some(i) = at {
                     SHARE_PATHS.with_borrow_mut(|v| v.remove(i));
@@ -3600,12 +3682,16 @@ fn tray() {
         if let Some(tab) = ASK_SETTINGS.take() {
             window.show(false, Some(tab));
         }
+        if let Some(file) = ASK_FILE.take() {
+            crate::ui::state_set_str("ask_file", &file.to_string_lossy());
+            window.show(true, None);
+        }
         match snapling_win::replay_ui::asked() {
             Some(BadgeAsk::Save) => {
                 save_replay();
             }
             Some(BadgeAsk::Folder) => open_shots_folder(),
-            Some(BadgeAsk::Settings) => window.show(false, None),
+            Some(BadgeAsk::Settings) => window.show(false, Some("Replay")),
             Some(BadgeAsk::Stop) => toggle_replay(&mut cfg),
             Some(BadgeAsk::Moved(x, y)) => {
                 let at = vec![i64::from(x), i64::from(y)];

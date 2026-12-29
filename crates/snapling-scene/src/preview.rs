@@ -352,6 +352,7 @@ fn render_toasts() {
         secs: Some(30),
         share_mb,
         more,
+        warn: false,
     };
     let cases = [
         (
@@ -407,7 +408,7 @@ fn render_toasts() {
         ),
         (
             "toast_file",
-            ToastKind::File,
+            ToastKind::File { warn: false },
             "GIF готов: 4.2 МБ",
             "replay-2026-12-09.gif",
             None,

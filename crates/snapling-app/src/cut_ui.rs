@@ -370,6 +370,8 @@ struct Cutter {
     save_at: Pos2,
     done: Option<(PathBuf, String)>,
     error: String,
+    /// When the made video was put into the clipboard, to say so for a moment.
+    copied: Option<Instant>,
 }
 
 impl Cutter {
@@ -459,6 +461,7 @@ impl Cutter {
             save_at: Pos2::ZERO,
             done: None,
             error: String::new(),
+            copied: None,
         }
     }
 
@@ -779,6 +782,15 @@ impl Cutter {
             self.undo.remove(0);
         }
         self.redo.clear();
+        // A «cannot do that» hint is answered by an edit that went through; other errors stay.
+        let hints = [
+            t("Здесь обрезать нельзя: от видео ничего не останется."),
+            t("Это единственный кусок. Сначала разрежьте видео."),
+            t("Поставь указатель внутрь куска"),
+        ];
+        if hints.iter().any(|h| self.error == *h) {
+            self.error.clear();
+        }
         self.done = None;
         self.asking = false;
         self.warned = false;
@@ -891,6 +903,8 @@ impl Cutter {
     fn split(&mut self) {
         if self.edit.split(self.pos) {
             self.timeline.pick = Pick::None;
+        } else {
+            self.error = t("Поставь указатель внутрь куска").into();
         }
     }
 
@@ -1241,7 +1255,13 @@ impl Cutter {
         );
         let path = storage::unique(self.src.with_extension("srt"));
         match std::fs::write(&path, text) {
-            Ok(()) => self.done = Some((path, t("Субтитры сохранены").into())),
+            Ok(()) => {
+                // Edits that did not reach the disk are still worth saying.
+                if !self.lost {
+                    self.error.clear();
+                }
+                self.done = Some((path, t("Субтитры сохранены").into()));
+            }
             Err(e) => self.error = tf("Не удалось сохранить.\n{e}", &[("e", &e)]),
         }
     }
@@ -1845,10 +1865,24 @@ impl Cutter {
                 let arg = format!("/select,\"{}\"", path.display());
                 let _ = std::process::Command::new("explorer").raw_arg(arg).spawn();
             }
-            if ui::tone(ui, t("Копировать"), None, ui::BTN_S).clicked()
-                && let Err(e) = snapling_win::copy_file(&path)
-            {
-                self.error = e;
+            let shown = Duration::from_millis(1500);
+            let left = self.copied.and_then(|at| shown.checked_sub(at.elapsed()));
+            if let Some(left) = left {
+                ui.ctx().request_repaint_after(left);
+            }
+            let label = if left.is_some() {
+                t("Скопировано")
+            } else {
+                t("Копировать")
+            };
+            if ui::tone(ui, label, None, ui::BTN_S).clicked() {
+                match snapling_win::copy_file(&path) {
+                    Ok(()) => {
+                        self.copied = Some(Instant::now());
+                        ui.ctx().request_repaint();
+                    }
+                    Err(e) => self.error = e,
+                }
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui::short(ui, RichText::new(text));

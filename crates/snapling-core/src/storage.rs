@@ -276,6 +276,39 @@ pub fn load_bgra(path: &Path) -> Result<(Vec<u8>, u32, u32), String> {
     Ok((px, w, h))
 }
 
+/// Plays the frames of a GIF in a circle: `show` gets width, height, RGBA and how long the frame
+/// stays, and ends it by returning false. One pass for a single frame. Blocking.
+pub fn play_gif(
+    path: &Path,
+    mut show: impl FnMut(u32, u32, Vec<u8>, std::time::Duration) -> bool,
+) -> Result<(), String> {
+    use image::AnimationDecoder;
+    loop {
+        let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let gif = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(file))
+            .map_err(|e| e.to_string())?;
+        let mut count = 0;
+        for frame in gif.into_frames() {
+            let frame = frame.map_err(|e| e.to_string())?;
+            let wait = std::time::Duration::from(frame.delay());
+            // Browsers show frames without a delay for a tenth of a second.
+            let wait = if wait.as_millis() < 20 {
+                std::time::Duration::from_millis(100)
+            } else {
+                wait
+            };
+            let px = frame.into_buffer();
+            count += 1;
+            if !show(px.width(), px.height(), px.into_raw(), wait) {
+                return Ok(());
+            }
+        }
+        if count < 2 {
+            return Ok(());
+        }
+    }
+}
+
 /// Small RGBA preview no larger than `max` on either side.
 pub fn thumbnail(path: &Path, max: u32) -> Result<(Vec<u8>, u32, u32), String> {
     let img = crate::mem::open_image(path)?

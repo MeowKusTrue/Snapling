@@ -67,6 +67,7 @@ pub mod live_area;
 pub mod mem;
 pub mod menu;
 mod monitors;
+pub mod shrink;
 pub use monitors::{Monitor, foreground_monitor, monitor_area, monitor_list};
 pub mod mix;
 pub mod ocr;

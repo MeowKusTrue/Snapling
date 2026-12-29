@@ -525,7 +525,7 @@ fn last_action(what: MenuIcon) {
             Ok(())
         }
         MenuIcon::LastCut => {
-            cut_video(Some(path.to_path_buf()));
+            open_video("--cut", Some(path.to_path_buf()));
             Ok(())
         }
         MenuIcon::LastFolder => {
@@ -542,7 +542,7 @@ fn last_action(what: MenuIcon) {
         {
             play(Sound::Error);
             notify_warn(t("Размытие ещё не в файле. Сохрани видео в студии"), "");
-            cut_video(Some(path.to_path_buf()));
+            open_video("--cut", Some(path.to_path_buf()));
             Ok(())
         }
         MenuIcon::LastCopy => snapling_win::copy_file(path).map(|()| play(Sound::Copy)),
@@ -1029,9 +1029,9 @@ fn notify(
         title.to_string(),
         sub,
         Box::new(move |action, img| match action {
-            ToastAction::Compress => export_video(path(), false, false, img.map(thumb)),
+            ToastAction::Compress => open_video("--shrink", path()),
             ToastAction::Gif => export_video(path(), true, false, img.map(thumb)),
-            ToastAction::Cut => cut_video(path()),
+            ToastAction::Cut => open_video("--cut", path()),
             ToastAction::Open => ASK_FILE.set(path()),
             ToastAction::Editor => {
                 if let Some(img) = img {
@@ -1255,22 +1255,19 @@ fn thumb(img: snapling_win::Image) -> snapling_win::Image {
     }
 }
 
-/// Card of a saved MP4: its size, length, and «compress» when it is above `[record] share_mb`.
+/// Card of a saved MP4: its size and length.
 fn video_kind(file: &Path, clip: bool, secs: Option<u32>, warn: bool) -> ToastKind {
-    let bytes = std::fs::metadata(file).map_or(0, |m| m.len());
-    let mb = RECORD.get().share_mb.max(1);
     ToastKind::Video {
         clip,
-        bytes,
+        bytes: std::fs::metadata(file).map_or(0, |m| m.len()),
         secs,
-        share_mb: (!snapling_core::export::fits(bytes, mb)).then_some(mb),
         more: false,
         warn,
     }
 }
 
 /// Explorer with the file selected.
-fn select_in_explorer(path: &Path) {
+pub(crate) fn select_in_explorer(path: &Path) {
     use std::os::windows::process::CommandExt;
     let arg = format!("/select,\"{}\"", path.display());
     let _ = std::process::Command::new("explorer").raw_arg(arg).spawn();
@@ -1662,16 +1659,12 @@ pub fn history_hooks() -> crate::history_ui::Hooks {
             Config::load_or_create(&crate::ui::config_path())
                 .is_ok_and(|c| c.upload.host != UploadHost::Off)
         },
-        export: Some(|src, gif| {
-            let mb = share_mb();
-            if !gif && small_enough(src, mb) {
-                return Err(tf("Файл уже меньше {n} МБ", &[("n", &mb)]));
-            }
+        export: Some(|src| {
             let _busy = snapling_win::Busy::mark();
             snapling_win::export::CANCEL.store(false, Ordering::Relaxed);
-            export_file(src, &export_dst(src, gif, mb), gif, mb).map(|done| done.0)
+            let dst = storage::unique(src.with_extension("gif"));
+            snapling_win::export::to_gif(src, &dst, share_mb()).map(|done| done.0)
         }),
-        share_mb,
         trash: snapling_win::to_recycle_bin,
         open_folder: || {
             let cfg = Config::load_or_create(&crate::ui::config_path());
@@ -2216,9 +2209,9 @@ fn notify_video(
         title.to_string(),
         sub,
         Box::new(move |action, img| match action {
-            ToastAction::Compress => export_video(Some(file.clone()), false, false, img),
+            ToastAction::Compress => open_video("--shrink", Some(file.clone())),
             ToastAction::Gif => export_video(Some(file.clone()), true, false, img),
-            ToastAction::Cut => cut_video(Some(file.clone())),
+            ToastAction::Cut => open_video("--cut", Some(file.clone())),
             ToastAction::Open => ASK_FILE.set(Some(file.clone())),
             ToastAction::Folder => select_in_explorer(&file),
             ToastAction::CopyPath => copy_path(&file),
@@ -2359,29 +2352,26 @@ fn toggle_replay(cfg: &mut Config) {
     }
 }
 
-/// «Trim» of a toast: the cut window in a process of its own.
-fn cut_video(src: Option<PathBuf>) {
+/// The window of `flag` for a saved recording, in a process of its own.
+fn open_video(flag: &str, src: Option<PathBuf>) {
     let Some(src) = src else {
         return snapling_win::warn(t("Файл ещё не сохранён."));
     };
     if is_recording() {
         return stop_first();
     }
-    let started = std::env::current_exe().and_then(|exe| {
-        std::process::Command::new(exe)
-            .arg("--cut")
-            .arg(&src)
-            .spawn()
-    });
-    if let Err(e) = started {
-        error!("cut: {e}");
+    if let Err(e) = spawn_window(flag, &src) {
+        error!("{flag}: {e}");
         play(Sound::Error);
-        snapling_win::warn(&tf(
-            "Не удалось открыть окно обрезки.
-{e}",
-            &[("e", &e)],
-        ));
+        snapling_win::warn(&tf("Не удалось открыть окно.\n{e}", &[("e", &e)]));
     }
+}
+
+pub(crate) fn spawn_window(flag: &str, file: &Path) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut run = std::process::Command::new(exe);
+    let started = run.arg(flag).arg(file).spawn();
+    started.map(drop).map_err(|e| e.to_string())
 }
 
 /// «Not now» of the video buttons, visible while the recording goes on.
@@ -2393,12 +2383,14 @@ fn stop_first() {
     }
 }
 
-fn export_dst(src: &Path, gif: bool, mb: u32) -> PathBuf {
-    if gif {
-        return storage::unique(src.with_extension("gif"));
-    }
+/// A free name next to `src` for its copy that fits `mb`.
+pub(crate) fn copy_name(src: &Path, ext: &str, mb: Option<u32>) -> PathBuf {
     let stem = src.file_stem().map(|s| s.to_string_lossy().to_string());
-    let name = format!("{} ({mb} {}).mp4", stem.unwrap_or_default(), t("МБ"));
+    let stem = stem.unwrap_or_default();
+    let name = match mb {
+        Some(mb) => format!("{stem} ({mb} {}).{ext}", t("МБ")),
+        None => format!("{stem} ({}).{ext}", t("сжато")),
+    };
     storage::unique(src.with_file_name(name))
 }
 
@@ -2413,7 +2405,7 @@ fn export_file(
     if gif {
         return snapling_win::export::to_gif(src, dst, mb);
     }
-    let (path, bytes) = snapling_win::export::compress(src, dst, mb)?;
+    let (path, bytes) = snapling_win::shrink::compress(src, dst, mb)?;
     let _ = std::fs::copy(
         snapling_core::studio::marks_path(src),
         snapling_core::studio::marks_path(&path),
@@ -2460,7 +2452,11 @@ fn export_video(src: Option<PathBuf>, gif: bool, share: bool, frame: Option<snap
         }
         return notify_warn(busy, "");
     }
-    let dst = export_dst(&src, gif, mb);
+    let dst = if gif {
+        storage::unique(src.with_extension("gif"))
+    } else {
+        copy_name(&src, "mp4", Some(mb))
+    };
     let title = if gif {
         t("Делаю GIF…").to_string()
     } else {
@@ -2584,7 +2580,7 @@ fn mark() {
 }
 
 /// A copy made from a card is in the gallery too, with the program and size of its source.
-fn remember_export(src: &Path, path: &Path) {
+pub(crate) fn remember_export(src: &Path, path: &Path) {
     let file = history_file();
     let from = src.to_string_lossy();
     let entries = history::load(&file);
@@ -2879,7 +2875,7 @@ fn keep_recording(done: snapling_win::record::Finished, app: &str, entry: &histo
         if let Some((title, sub)) = note {
             notify_message(title, &sub, true);
         }
-        return cut_video(Some(done.path));
+        return open_video("--cut", Some(done.path));
     }
     let copied = COPY_ON_CAPTURE.get()
         && snapling_win::copy_file(&done.path)

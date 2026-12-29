@@ -282,31 +282,58 @@ pub fn play_gif(
     path: &Path,
     mut show: impl FnMut(u32, u32, Vec<u8>, std::time::Duration) -> bool,
 ) -> Result<(), String> {
-    use image::AnimationDecoder;
     loop {
-        let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-        let gif = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(file))
-            .map_err(|e| e.to_string())?;
-        let mut count = 0;
-        for frame in gif.into_frames() {
-            let frame = frame.map_err(|e| e.to_string())?;
-            let wait = std::time::Duration::from(frame.delay());
-            // Browsers show frames without a delay for a tenth of a second.
-            let wait = if wait.as_millis() < 20 {
-                std::time::Duration::from_millis(100)
-            } else {
-                wait
-            };
-            let px = frame.into_buffer();
+        let (mut count, mut on) = (0, true);
+        gif_frames(path, |w, h, px, wait| {
             count += 1;
-            if !show(px.width(), px.height(), px.into_raw(), wait) {
-                return Ok(());
-            }
-        }
-        if count < 2 {
+            on = show(w, h, px, wait);
+            on
+        })?;
+        if count < 2 || !on {
             return Ok(());
         }
     }
+}
+
+/// [`play_gif`] once.
+pub fn gif_frames(
+    path: &Path,
+    mut show: impl FnMut(u32, u32, Vec<u8>, std::time::Duration) -> bool,
+) -> Result<(), String> {
+    use image::AnimationDecoder;
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let gif = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(file))
+        .map_err(|e| e.to_string())?;
+    for frame in gif.into_frames() {
+        let frame = frame.map_err(|e| e.to_string())?;
+        let wait = gif_wait(std::time::Duration::from(frame.delay()).as_millis() as u64);
+        let px = frame.into_buffer();
+        if !show(px.width(), px.height(), px.into_raw(), wait) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Browsers show frames without a delay for a tenth of a second.
+fn gif_wait(ms: u64) -> std::time::Duration {
+    std::time::Duration::from_millis(if ms < 20 { 100 } else { ms })
+}
+
+/// Size of a GIF and how long each of its frames stays, without decoding the pictures.
+pub fn gif_times(path: &Path) -> Result<(u32, u32, Vec<std::time::Duration>), String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut opts = gif::DecodeOptions::new();
+    opts.skip_frame_decoding(true);
+    let mut gif = opts
+        .read_info(std::io::BufReader::new(file))
+        .map_err(|e| e.to_string())?;
+    let (w, h) = (u32::from(gif.width()), u32::from(gif.height()));
+    let mut waits = Vec::new();
+    while let Some(f) = gif.next_frame_info().map_err(|e| e.to_string())? {
+        waits.push(gif_wait(u64::from(f.delay) * 10));
+    }
+    Ok((w, h, waits))
 }
 
 /// Small RGBA preview no larger than `max` on either side.

@@ -46,7 +46,7 @@ pub static PROGRESS: AtomicU8 = AtomicU8::new(0);
 /// Set to stop the running `compress` or `to_gif`.
 pub static CANCEL: AtomicBool = AtomicBool::new(false);
 
-fn tick(at: i64, seconds: f64) -> Result<(), String> {
+pub(crate) fn tick(at: i64, seconds: f64) -> Result<(), String> {
     let pct = at as f64 / (seconds.max(0.1) * 1e7) * 100.0;
     PROGRESS.store(pct.clamp(0.0, 99.0) as u8, Ordering::Relaxed);
     if CANCEL.load(Ordering::Relaxed) {
@@ -57,7 +57,7 @@ fn tick(at: i64, seconds: f64) -> Result<(), String> {
 
 /// Most the sound may trail the picture before silence is written in its place, 100 ns: the
 /// sink writer blocks when one track runs far ahead of the other.
-const SOUND_LAG: i64 = 20_000_000;
+pub(crate) const SOUND_LAG: i64 = 20_000_000;
 
 /// Frame buffers to be used again.
 #[derive(Clone, Default)]
@@ -92,20 +92,20 @@ pub(crate) enum Item {
 pub(crate) struct Source {
     reader: IMFSourceReader,
     video: u32,
-    audio: Option<u32>,
+    pub(crate) audio: Option<u32>,
     pub(crate) width: u32,
     pub(crate) height: u32,
-    fps: u32,
+    pub(crate) fps: u32,
     pub(crate) seconds: Option<f64>,
     stride: i32,
     /// Streams that have not ended yet.
     live: u32,
     /// The sound ended before the last `seek` was followed by more.
-    audio_eof: bool,
+    pub(crate) audio_eof: bool,
     pool: Pool,
 }
 
-fn err(e: windows::core::Error) -> String {
+pub(crate) fn err(e: windows::core::Error) -> String {
     e.to_string()
 }
 
@@ -408,12 +408,12 @@ fn measured_fps(path: &Path, video: u32) -> Option<f64> {
     steps.get(steps.len() / 2).map(|&d| 1e7 / d as f64)
 }
 
-fn nanos(t: i64) -> Duration {
+pub(crate) fn nanos(t: i64) -> Duration {
     Duration::from_nanos(t.max(0) as u64 * 100)
 }
 
 /// `bgra` of `w`×`h` for an encoder of `to`: cropped to even or scaled; with the row width.
-fn fit(bgra: Vec<u8>, w: u32, h: u32, to: (u32, u32)) -> (Vec<u8>, u32) {
+pub(crate) fn fit(bgra: Vec<u8>, w: u32, h: u32, to: (u32, u32)) -> (Vec<u8>, u32) {
     if (w & !1, h & !1) == to {
         (bgra, w)
     } else {
@@ -421,66 +421,8 @@ fn fit(bgra: Vec<u8>, w: u32, h: u32, to: (u32, u32)) -> (Vec<u8>, u32) {
     }
 }
 
-fn encode(src: &Path, dst: &Path, share_mb: u32) -> Result<(), String> {
-    let mut s = Source::open(src, true)?;
-    let seconds = s.seconds.ok_or("unknown duration")?;
-    let plan = export::compress_plan(
-        s.width,
-        s.height,
-        s.fps,
-        seconds,
-        share_mb,
-        s.audio.is_some(),
-    )
-    .ok_or(TOO_LONG)?;
-    let mut mp4 = Mp4::new(Mp4Cfg {
-        dest: Dest::File(dst),
-        width: plan.width,
-        height: plan.height,
-        fps: s.fps,
-        quality: 1,
-        sound: s.audio.is_some(),
-        split: false,
-        gpu: None,
-        gop: 0,
-        bitrate: plan.video_bps,
-        audio_kbps: 0,
-    })
-    .map_err(err)?;
-    s.scale_to(plan.width, plan.height);
-    let mut pace = Pace::new(1.0);
-    let areas = track::load(src)?;
-    while let Some(item) = s.next()? {
-        match item {
-            Item::Video {
-                mut bgra,
-                w,
-                h,
-                at,
-                span,
-            } => {
-                tick(at, seconds)?;
-                track::apply(&mut bgra, w, h, &areas, middle(at, span));
-                let (px, w) = fit(bgra, w, h, (plan.width, plan.height));
-                mp4.push(&px, w, nanos(at), nanos(span)).map_err(err)?;
-                let heard = if s.audio_eof {
-                    at + span
-                } else {
-                    at - SOUND_LAG
-                };
-                mp4.sound_at(&[], heard).map_err(err)?;
-            }
-            Item::Sound(f, at) => {
-                let (f, at) = pace.push(f, at);
-                mp4.sound_at(&f, at).map_err(err)?;
-            }
-        }
-    }
-    mp4.finish().map_err(err)
-}
-
 /// The second a frame is mostly seen at, where the blurred areas are taken from.
-fn middle(at: i64, span: i64) -> f64 {
+pub(crate) fn middle(at: i64, span: i64) -> f64 {
     (at + span / 2) as f64 / 1e7
 }
 
@@ -553,7 +495,7 @@ fn part_of(dst: &Path) -> PathBuf {
 
 /// Runs `job` into `.part` and renames it to `dst`, or a free name beside it, when whole; gives
 /// that path and its size. `background`: the thread goes on at low priority.
-fn run<T>(
+pub(crate) fn run<T>(
     dst: &Path,
     background: bool,
     job: impl FnOnce(&Path) -> Result<T, String>,
@@ -602,14 +544,7 @@ pub fn sweep_parts(dir: &Path) {
     }
 }
 
-/// Re-encodes `src` into `dst`, or a free name beside it, to fit `share_mb`; returns the path and
-/// the new size in bytes, or `TOO_LONG` when the video cannot get that small. Blocking.
-pub fn compress(src: &Path, dst: &Path, share_mb: u32) -> Result<(PathBuf, u64), String> {
-    start_progress();
-    run(dst, true, |p| encode(src, p, share_mb)).map(|r| (r.0, r.1))
-}
-
-fn start_progress() {
+pub(crate) fn start_progress() {
     PROGRESS.store(0, Ordering::Relaxed);
 }
 
@@ -726,7 +661,7 @@ enum Ready {
 
 /// Puts sound into the time of the new video. What follows on is placed by counting samples, so
 /// rounded timestamps leave no gaps of a sample.
-struct Pace {
+pub(crate) struct Pace {
     speed: f64,
     tone: Stretch,
     /// The source frame expected next and the frame of the new video it goes to.
@@ -734,7 +669,7 @@ struct Pace {
 }
 
 impl Pace {
-    fn new(speed: f64) -> Self {
+    pub(crate) fn new(speed: f64) -> Self {
         Self {
             speed,
             tone: Stretch::new(speed),
@@ -743,7 +678,7 @@ impl Pace {
     }
 
     /// `f` that begins at `at` (100 ns, before the speed) and its place in the new video.
-    fn push(&mut self, f: Vec<f32>, at: i64) -> (Vec<f32>, i64) {
+    pub(crate) fn push(&mut self, f: Vec<f32>, at: i64) -> (Vec<f32>, i64) {
         let rate = i64::from(crate::audio::RATE);
         let channels = crate::audio::CHANNELS as usize;
         let at = (at as f64 * rate as f64 / 1e7).round() as i64;
@@ -1514,7 +1449,7 @@ mod live {
         let src = Path::new(&src);
         let dir = std::env::temp_dir();
         let t0 = Instant::now();
-        let mp4 = compress(src, &dir.join("snapling-export.mp4"), 2).unwrap();
+        let mp4 = crate::shrink::compress(src, &dir.join("snapling-export.mp4"), 2).unwrap();
         println!("compress: {mp4:?} in {} ms", t0.elapsed().as_millis());
         let t0 = Instant::now();
         let gif = to_gif(src, &dir.join("snapling-export.gif"), 10).unwrap();

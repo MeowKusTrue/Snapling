@@ -2525,11 +2525,11 @@ impl Settings {
                         row(
                             ui,
                             t("Сжатая копия, МБ"),
-                            t("Размер копии, которую делает кнопка «Сжать» у готового MP4."),
+                            t("Предел для «Клип в буфер» и GIF. Окно «Сжать» начинает с него и запоминает последний выбор."),
                             |ui| {
-                                let all = [5, 8, 10, 25, 50];
+                                let all = [8, 10, 25, 50];
                                 let now = all.iter().position(|v| *v == rec.share_mb);
-                                let items = ["5", "8", "10", "25", "50"];
+                                let items = ["8", "10", "25", "50"];
                                 if let Some(i) =
                                     segmented(ui, &items, now.unwrap_or(usize::MAX), 30.0)
                                 {

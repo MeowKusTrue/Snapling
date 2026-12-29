@@ -3998,6 +3998,7 @@ name = "snapling-core"
 version = "1.14.0"
 dependencies = [
  "ab_glyph",
+ "color_quant",
  "epaint_default_fonts",
  "fontdb",
  "gif",

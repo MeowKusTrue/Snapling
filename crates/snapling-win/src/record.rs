@@ -15,20 +15,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
 use windows::Win32::Media::MediaFoundation::{
-    CODECAPI_AVEncMPVGOPSize, CODECAPI_AVLowLatencyMode, IMFDXGIDeviceManager, IMFMediaType,
-    IMFSample, IMFSinkWriter, IMFSinkWriterEx, MF_API_VERSION, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
-    MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
-    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
-    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO,
-    MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX,
-    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SDK_VERSION, MF_SINK_WRITER_D3D_MANAGER,
-    MF_SINK_WRITER_DISABLE_THROTTLING, MF_TRANSCODE_CONTAINERTYPE, MFAudioFormat_AAC,
-    MFAudioFormat_PCM, MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video, MFNominalRange_16_235,
-    MFSTARTUP_LITE, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_ENCODER,
-    MFT_ENUM_HARDWARE_URL_Attribute, MFT_FRIENDLY_NAME_Attribute, MFTranscodeContainerType_FMPEG4,
-    MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoFormat_RGB32, MFVideoInterlace_Progressive,
-    MFVideoTransferMatrix_BT709,
+    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality,
+    CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
+    CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncNumWorkerThreads, CODECAPI_AVLowLatencyMode,
+    IMFDXGIDeviceManager, IMFMediaType, IMFSample, IMFSinkWriter, IMFSinkWriterEx, MF_API_VERSION,
+    MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
+    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE,
+    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+    MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+    MF_SDK_VERSION, MF_SINK_WRITER_D3D_MANAGER, MF_SINK_WRITER_DISABLE_THROTTLING,
+    MF_TRANSCODE_CONTAINERTYPE, MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateAttributes,
+    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
+    MFMediaType_Audio, MFMediaType_Video, MFNominalRange_16_235, MFSTARTUP_LITE, MFShutdown,
+    MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_HARDWARE_URL_Attribute,
+    MFT_FRIENDLY_NAME_Attribute, MFTranscodeContainerType_FMPEG4, MFVideoFormat_H264,
+    MFVideoFormat_NV12, MFVideoFormat_RGB32, MFVideoInterlace_Progressive,
+    MFVideoTransferMatrix_BT709, eAVEncCommonRateControlMode_Quality,
+    eAVEncCommonRateControlMode_UnconstrainedVBR, eAVEncH264VProfile_High,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -134,6 +138,17 @@ pub(crate) struct Mp4Cfg<'a> {
     pub audio_kbps: u32,
 }
 
+/// How a file made without haste spends its bits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rate {
+    /// The encoder's own way: steady, right for what is encoded as it happens.
+    Live,
+    /// The same quality everywhere, 1 to 100, however many bits it takes.
+    Even(u32),
+    /// `bitrate` on average, more where there is motion.
+    Average,
+}
+
 /// Bits per pixel per frame: 0.1, 0.2, 0.4.
 pub(crate) fn auto_bitrate(width: u32, height: u32, fps: u32, quality: u8) -> u32 {
     let busy = u64::from(fps.min(60) + fps.saturating_sub(60) / 2);
@@ -148,8 +163,17 @@ impl Mp4 {
         Self::open(c, false)
     }
 
+    /// [`Mp4::new`] for a copy made in peace: the best the software encoder can do.
+    pub(crate) fn slow(c: Mp4Cfg, rate: Rate) -> windows::core::Result<Self> {
+        Self::build(c, false, rate)
+    }
+
     /// [`Mp4::new`]; without `gpu`, `card` lets a file export use the hardware encoder.
     pub(crate) fn open(c: Mp4Cfg, card: bool) -> windows::core::Result<Self> {
+        Self::build(c, card, Rate::Live)
+    }
+
+    fn build(c: Mp4Cfg, card: bool, rate: Rate) -> windows::core::Result<Self> {
         let Mp4Cfg {
             dest,
             width,
@@ -187,6 +211,9 @@ impl Mp4 {
             let out = video_type(&MFVideoFormat_H264, width, height, fps)?;
             let auto = auto_bitrate(width, height, fps, quality);
             out.SetUINT32(&MF_MT_AVG_BITRATE, if bitrate > 0 { bitrate } else { auto })?;
+            if rate != Rate::Live {
+                out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+            }
             let stream = writer.AddStream(&out)?;
             let mut params = None;
             let input = if gpu.is_some() {
@@ -207,12 +234,32 @@ impl Mp4 {
             } else {
                 let input = video_type(&MFVideoFormat_RGB32, width, height, fps)?;
                 input.SetUINT32(&MF_MT_DEFAULT_STRIDE, width * 4)?;
-                if gop > 0 {
-                    let mut p = None;
-                    if MFCreateAttributes(&mut p, 1).is_ok()
-                        && let Some(a) = &p
-                        && a.SetUINT32(&CODECAPI_AVEncMPVGOPSize, gop).is_ok()
-                    {
+                let mut p = None;
+                MFCreateAttributes(&mut p, 6)?;
+                if let Some(a) = &p {
+                    if gop > 0 {
+                        a.SetUINT32(&CODECAPI_AVEncMPVGOPSize, gop)?;
+                    }
+                    if rate != Rate::Live {
+                        a.SetUINT32(&CODECAPI_AVEncCommonQualityVsSpeed, 80)?;
+                        // With a thread for every core it holds a third more frames in memory
+                        // and is no faster.
+                        a.SetUINT32(&CODECAPI_AVEncNumWorkerThreads, 8)?;
+                    }
+                    let mode = &CODECAPI_AVEncCommonRateControlMode;
+                    match rate {
+                        Rate::Live => {}
+                        Rate::Even(q) => {
+                            a.SetUINT32(mode, eAVEncCommonRateControlMode_Quality.0 as u32)?;
+                            a.SetUINT32(&CODECAPI_AVEncCommonQuality, q)?;
+                        }
+                        Rate::Average => {
+                            let vbr = eAVEncCommonRateControlMode_UnconstrainedVBR;
+                            a.SetUINT32(mode, vbr.0 as u32)?;
+                            a.SetUINT32(&CODECAPI_AVEncCommonMeanBitRate, bitrate)?;
+                        }
+                    }
+                    if gop > 0 || rate != Rate::Live {
                         params = p;
                     }
                 }

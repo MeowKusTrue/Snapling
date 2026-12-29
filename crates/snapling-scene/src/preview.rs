@@ -346,11 +346,10 @@ fn render_toasts() {
             shot.extend_from_slice(&[(x * 255 / 160) as u8, (y * 255 / 90) as u8, 140, 255]);
         }
     }
-    let video = |share_mb, clip, more| ToastKind::Video {
+    let video = |clip, more| ToastKind::Video {
         clip,
         bytes: 24_000_000,
         secs: Some(30),
-        share_mb,
         more,
         warn: false,
     };
@@ -373,7 +372,7 @@ fn render_toasts() {
         ),
         (
             "toast_video",
-            video(Some(10), true, false),
+            video(true, false),
             "Клип в буфере",
             "replay-2026-12-09.mp4",
             None,
@@ -381,7 +380,7 @@ fn render_toasts() {
         ),
         (
             "toast_video_file",
-            video(None, false, false),
+            video(false, false),
             "Повтор сохранён: 30 с",
             "replay-2026-12-09.mp4",
             Some(ToastAction::Gif),
@@ -389,7 +388,7 @@ fn render_toasts() {
         ),
         (
             "toast_video_more",
-            video(Some(10), true, true),
+            video(true, true),
             "Клип в буфере",
             "replay-2026-12-09.mp4",
             Some(ToastAction::CopyPath),

@@ -1,9 +1,13 @@
 //! Screen recording that needs no system: a GIF written frame by frame, and long shots stitched
 //! from what scrolled past.
 
+use crate::export::GifStep;
 use crate::ocr::resize;
+use color_quant::NeuQuant;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 
 /// Longer side of a GIF: bigger ones grow far faster than they gain.
@@ -11,10 +15,16 @@ const GIF_SIDE: u32 = 960;
 /// Quality of the color reduction, 1 best and slowest, 30 fast enough for live capture.
 const GIF_SPEED: i32 = 30;
 
-pub struct GifWriter {
-    enc: gif::Encoder<BufWriter<File>>,
+/// Each frame holds only what changed since the one before, so a still screen costs little.
+pub struct GifWriter<W: Write = BufWriter<File>> {
+    enc: gif::Encoder<W>,
     src: (u32, u32),
     size: (u32, u32),
+    colors: u16,
+    slack: u8,
+    speed: i32,
+    /// RGBA painted so far, before the color reduction.
+    shown: Vec<u8>,
 }
 
 /// Size of a GIF for a `width`×`height` capture.
@@ -27,15 +37,46 @@ pub fn gif_size(width: u32, height: u32) -> (u32, u32) {
 impl GifWriter {
     pub fn new(path: &Path, width: u32, height: u32) -> Result<Self, String> {
         let file = File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let size = gif_size(width, height);
-        let mut enc = gif::Encoder::new(BufWriter::new(file), size.0 as u16, size.1 as u16, &[])
-            .map_err(|e| e.to_string())?;
+        let to = gif_size(width, height);
+        let live = GifStep {
+            scale: 1.0,
+            fps: 0,
+            colors: 256,
+            slack: 0,
+        };
+        Self::over(BufWriter::new(file), (width, height), to, &live, GIF_SPEED)
+    }
+
+    pub fn finish(self) -> Result<(), String> {
+        let out = self.enc.into_inner().map_err(|e| e.to_string())?;
+        let file = out.into_inner().map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())
+    }
+}
+
+impl<W: Write> GifWriter<W> {
+    /// Frames of `src` go into `out` as big as `size` with the colors and slack of `step`;
+    /// `speed`: 1 is the best color reduction, 30 the fastest.
+    pub fn over(
+        out: W,
+        src: (u32, u32),
+        size: (u32, u32),
+        step: &GifStep,
+        speed: i32,
+    ) -> Result<Self, String> {
+        let side = |v: u32| u16::try_from(v).map_err(|e| e.to_string());
+        let mut enc =
+            gif::Encoder::new(out, side(size.0)?, side(size.1)?, &[]).map_err(|e| e.to_string())?;
         enc.set_repeat(gif::Repeat::Infinite)
             .map_err(|e| e.to_string())?;
         Ok(Self {
             enc,
-            src: (width, height),
+            src,
             size,
+            colors: step.colors,
+            slack: step.slack,
+            speed,
+            shown: Vec::new(),
         })
     }
 
@@ -49,17 +90,152 @@ impl GifWriter {
         };
         for px in rgba.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
+            px[3] = 255;
         }
-        let mut frame = gif::Frame::from_rgba_speed(w as u16, h as u16, &mut rgba, GIF_SPEED);
-        frame.delay = ((ms + 5) / 10).clamp(2, u32::from(u16::MAX)) as u16;
+        let (x, y, fw, fh) = self.changed(&mut rgba);
+        let (buffer, palette, clear) = reduce(&rgba, self.colors, self.speed);
+        let frame = gif::Frame {
+            delay: ((ms + 5) / 10).clamp(2, u32::from(u16::MAX)) as u16,
+            dispose: gif::DisposalMethod::Keep,
+            transparent: clear,
+            left: x as u16,
+            top: y as u16,
+            width: fw as u16,
+            height: fh as u16,
+            palette: Some(palette),
+            buffer: buffer.into(),
+            ..Default::default()
+        };
         self.enc.write_frame(&frame).map_err(|e| e.to_string())
     }
 
-    pub fn finish(self) -> Result<(), String> {
-        let out = self.enc.into_inner().map_err(|e| e.to_string())?;
-        let file = out.into_inner().map_err(|e| e.to_string())?;
-        file.sync_all().map_err(|e| e.to_string())
+    /// Cuts `rgba` down to the box of what changed, clears the pixels in it that did not, and
+    /// gives its place and size.
+    fn changed(&mut self, rgba: &mut Vec<u8>) -> (usize, usize, usize, usize) {
+        let (w, h) = (self.size.0 as usize, self.size.1 as usize);
+        if self.shown.is_empty() {
+            self.shown.clone_from(rgba);
+            return (0, 0, w, h);
+        }
+        let slack = self.slack;
+        let (mut x0, mut x1, mut y0, mut y1) = (w, 0, h, 0);
+        let rows = rgba.chunks_exact_mut(w * 4);
+        for (y, (now, was)) in rows.zip(self.shown.chunks_exact_mut(w * 4)).enumerate() {
+            if now == was {
+                now.fill(0);
+                continue;
+            }
+            let pairs = now.as_chunks_mut::<4>().0.iter_mut();
+            for (x, (n, o)) in pairs.zip(was.as_chunks_mut::<4>().0).enumerate() {
+                if (0..3).all(|c| n[c].abs_diff(o[c]) <= slack) {
+                    *n = [0; 4];
+                } else {
+                    *o = *n;
+                    (x0, x1) = (x0.min(x), x1.max(x + 1));
+                    (y0, y1) = (y0.min(y), y1.max(y + 1));
+                }
+            }
+        }
+        if x1 == 0 {
+            // Nothing new, but the time goes on.
+            *rgba = vec![0; 4];
+            return (0, 0, 1, 1);
+        }
+        *rgba = rgba[y0 * w * 4..y1 * w * 4]
+            .chunks_exact(w * 4)
+            .flat_map(|row| &row[x0 * 4..x1 * 4])
+            .copied()
+            .collect();
+        (x0, y0, x1 - x0, y1 - y0)
     }
+}
+
+/// Pixels a palette learns from at least.
+const LEARN: usize = 8000;
+
+/// Palette numbers of `rgba`, the palette and the number that stands for clear pixels.
+fn reduce(rgba: &[u8], colors: u16, speed: i32) -> (Vec<u8>, Vec<u8>, Option<u8>) {
+    let px = rgba.as_chunks::<4>().0;
+    let clear = px.iter().any(|p| p[3] == 0);
+    let most = usize::from(colors) - usize::from(clear);
+    let mut known: HashMap<[u8; 4], u8> = HashMap::new();
+    let mut palette: Vec<u8> = Vec::new();
+    let mut out = Vec::with_capacity(px.len());
+    // The number of the clear pixels is known only after the colors: 255 fits no color then.
+    let mut last = ([0u8; 4], 255u8);
+    let mut exact = true;
+    for p in px {
+        if p[3] == 0 {
+            out.push(255);
+            continue;
+        }
+        if *p != last.0 {
+            let next = known.len();
+            let i = match known.entry(*p) {
+                Entry::Occupied(e) => *e.get(),
+                Entry::Vacant(_) if next >= most => {
+                    exact = false;
+                    break;
+                }
+                Entry::Vacant(e) => {
+                    palette.extend_from_slice(&p[..3]);
+                    *e.insert(next as u8)
+                }
+            };
+            last = (*p, i);
+        }
+        out.push(last.1);
+    }
+    if !exact {
+        // `color_quant` takes 64 colors or more.
+        let net = most.max(64);
+        let solid: Vec<u8>;
+        let learn = if clear {
+            let kept = px.iter().filter(|p| p[3] != 0);
+            solid = kept.flatten().copied().collect();
+            &solid
+        } else {
+            rgba
+        };
+        // A small patch has too few pixels to learn from every thirtieth one, or even from each
+        // of them once.
+        let n = learn.len() / 4;
+        let speed = speed.min((n / LEARN).max(1) as i32);
+        let again: Vec<u8>;
+        let learn = if n < LEARN {
+            again = learn.repeat(LEARN.div_ceil(n));
+            &again
+        } else {
+            learn
+        };
+        let quant = NeuQuant::new(speed, net, learn);
+        palette = quant.color_map_rgb();
+        known.clear();
+        out.clear();
+        last = ([0; 4], 255);
+        for p in px {
+            if p[3] == 0 {
+                out.push(255);
+                continue;
+            }
+            if *p != last.0 {
+                let i = *known.entry(*p).or_insert_with(|| quant.index_of(p) as u8);
+                last = (*p, i);
+            }
+            out.push(last.1);
+        }
+    }
+    if !clear {
+        return (out, palette, None);
+    }
+    let hole = (palette.len() / 3) as u8;
+    palette.extend_from_slice(&[0; 3]);
+    for (i, p) in out.iter_mut().zip(px) {
+        if p[3] == 0 {
+            *i = hole;
+        }
+    }
+    (out, palette, Some(hole))
 }
 
 /// Rows at least this many must line up, or two frames are not the same page.
@@ -329,6 +505,73 @@ mod tests {
         assert_eq!(s.add(&playing(0, 1)), Added::Same);
         assert_eq!(s.add(&playing(50, 2)), Added::Grew(50));
         assert_eq!(s.rows(), 250);
+    }
+
+    #[test]
+    fn a_small_colorful_patch_keeps_its_colors() {
+        let patch: Vec<u8> = (0..32 * 32)
+            .flat_map(|i| [(i % 32 * 8) as u8, (i / 32 * 8) as u8, 120, 255])
+            .collect();
+        let (px, palette, _) = reduce(&patch, 256, GIF_SPEED);
+        let far = px.iter().zip(patch.as_chunks::<4>().0).map(|(&i, p)| {
+            let q = &palette[usize::from(i) * 3..];
+            (0..3).map(|c| u32::from(p[c].abs_diff(q[c]))).sum::<u32>()
+        });
+        let mean = far.sum::<u32>() as f32 / 1024.0;
+        assert!(mean < 16.0, "{mean}");
+    }
+
+    /// A black square runs over a colorful picture: only it is written again, and every frame
+    /// reads back as it was drawn.
+    #[test]
+    fn a_gif_keeps_only_what_changed() {
+        let frame = |at: usize, many: bool| -> Vec<u8> {
+            (0..64 * 64)
+                .flat_map(|i| {
+                    let (x, y) = (i % 64, i / 64);
+                    if (at..at + 8).contains(&x) && (20..28).contains(&y) {
+                        [0, 0, 0, 255]
+                    } else if many {
+                        [x as u8 * 4, y as u8 * 4, 90, 255]
+                    } else {
+                        [(x / 16) as u8 * 60, 80, 90, 255]
+                    }
+                })
+                .collect()
+        };
+        let step = crate::export::GIF_STEPS[0];
+        let write = |many: bool, n: usize| {
+            let mut out = Vec::new();
+            let mut g = GifWriter::over(&mut out, (64, 64), (64, 64), &step, 10).unwrap();
+            for i in 0..n {
+                g.push(&frame(i / 2 * 8, many), 50).unwrap();
+            }
+            drop(g);
+            out
+        };
+        assert!(write(true, 6).len() < write(true, 1).len() * 2);
+        for many in [false, true] {
+            use image::AnimationDecoder;
+            let file = std::io::Cursor::new(write(many, 6));
+            let gif = image::codecs::gif::GifDecoder::new(file).unwrap();
+            let frames = gif.into_frames().collect_frames().unwrap();
+            assert_eq!(frames.len(), 6);
+            for (i, f) in frames.iter().enumerate() {
+                let far = if many { 24 } else { 0 };
+                for (p, q) in f
+                    .buffer()
+                    .as_raw()
+                    .chunks(4)
+                    .zip(frame(i / 2 * 8, many).chunks(4))
+                {
+                    let q = [q[2], q[1], q[0], 255];
+                    assert!(
+                        (0..4).all(|c| p[c].abs_diff(q[c]) <= far),
+                        "{i} {p:?} {q:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

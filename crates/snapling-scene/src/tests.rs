@@ -417,12 +417,11 @@ fn menu_keys_walk_rows_and_parts() {
     assert_eq!(menu_side(&gif, Some((0, 2)), true), Some((0, 2)));
 }
 
-fn video(share_mb: Option<u32>, more: bool) -> ToastKind {
+fn video(more: bool) -> ToastKind {
     ToastKind::Video {
         clip: true,
         bytes: 24_000_000,
         secs: Some(30),
-        share_mb,
         more,
         warn: false,
     }
@@ -473,7 +472,7 @@ fn toast_draws_a_shot_and_finds_its_tiles() {
     assert_eq!(toast_at(1.0, kind, Point { x: 5, y: 5 }), None);
     let thumb = Point { x: 48, y: 36 };
     assert_eq!(toast_at(1.0, kind, thumb), Some(ToastAction::Editor));
-    for kind in [ToastKind::File { warn: true }, video(None, false)] {
+    for kind in [ToastKind::File { warn: true }, video(false)] {
         assert_eq!(toast_at(1.0, kind, thumb), Some(ToastAction::Open));
     }
     let cut = fit_text(&fonts().regular, &long, 12.0, 200.0);
@@ -489,10 +488,9 @@ fn toast_buttons_fit_the_toast() {
             (ToastKind::NotCopied, 2),
             (ToastKind::Deleted, 2),
             (ToastKind::Uploaded, 2),
-            (video(Some(10), false), 4),
-            (video(None, false), 3),
-            (video(Some(10), true), 6),
-            (ToastKind::File { warn: false }, 3),
+            (video(false), 4),
+            (video(true), 6),
+            (ToastKind::File { warn: false }, 4),
             (
                 ToastKind::Progress {
                     pct: Some(40),
@@ -600,14 +598,8 @@ fn every_kind_draws() {
             "1920 × 1080",
             frame,
         );
-        draw_kind(
-            video(Some(10), true),
-            s,
-            "Клип в буфере",
-            "replay.mp4",
-            frame,
-        );
-        draw_kind(video(None, false), s, "Повтор сохранён", "replay.mp4", None);
+        draw_kind(video(true), s, "Клип в буфере", "replay.mp4", frame);
+        draw_kind(video(false), s, "Повтор сохранён", "replay.mp4", None);
         draw_kind(
             ToastKind::File { warn: true },
             s,

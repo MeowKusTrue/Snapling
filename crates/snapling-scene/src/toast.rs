@@ -17,7 +17,7 @@ pub enum ToastAction {
     /// A recording: the gallery on this file.
     Open,
     CopyPath,
-    /// Video only: a copy that fits the size of `[record] share_mb`.
+    /// A recording only: the window that makes a smaller copy.
     Compress,
     /// Video only: a GIF of the first seconds.
     Gif,
@@ -56,13 +56,12 @@ pub enum ToastKind {
     /// A shot with its thumbnail; `file`: it has a saved file.
     Shot { file: bool },
     /// A saved video with its frame. `clip`: it is on the clipboard; `secs`: its length;
-    /// `share_mb`: offers a copy of that size; `more`: the folder and path rows are open;
+    /// `more`: the folder and path rows are open;
     /// `warn`: it is there, but something went wrong.
     Video {
         clip: bool,
         bytes: u64,
         secs: Option<u32>,
-        share_mb: Option<u32>,
         more: bool,
         warn: bool,
     },
@@ -174,12 +173,6 @@ const COPY: Def = (
     n("Путь к файлу в буфер обмена"),
     COPY_ICON,
 );
-const FILE_PATH: Def = (
-    ToastAction::CopyPath,
-    n("Путь к файлу"),
-    n("Путь к файлу в буфер обмена"),
-    COPY_ICON,
-);
 const COPY_TILE: Def = (
     ToastAction::CopyPath,
     n("Путь"),
@@ -188,8 +181,8 @@ const COPY_TILE: Def = (
 );
 const COMPRESS: Def = (
     ToastAction::Compress,
-    n("Сжать до {n} МБ"),
-    n("Копия под лимит размера для отправки"),
+    n("Сжать"),
+    n("Уменьшить файл до нужного размера"),
     &[],
 );
 const GIF: Def = (ToastAction::Gif, n("GIF"), n("Первые секунды в GIF"), &[]);
@@ -229,7 +222,7 @@ const OPEN: Def = (
     &["M 8 5 L 19 12 L 8 19 Z"],
 );
 
-const PLAIN_BUTTONS: [Def; 3] = [OPEN, FOLDER_SHOW, FILE_PATH];
+const PLAIN_BUTTONS: [Def; 4] = [OPEN, COMPRESS, FOLDER_TILE, COPY_TILE];
 
 pub(crate) const TOAST_THUMB: (f32, f32) = (116.0, 76.0);
 const CARD_W: f32 = 490.0;
@@ -284,14 +277,11 @@ fn button(rect: Rect, d: Def) -> ToastButton {
 }
 
 /// A row of buttons as wide as their labels, from `x`.
-fn row(s: f32, x: f32, y: f32, h: f32, defs: &[Def], share_mb: Option<u32>) -> Vec<ToastButton> {
+fn row(s: f32, x: f32, y: f32, h: f32, defs: &[Def]) -> Vec<ToastButton> {
     let mut x = x;
     defs.iter()
         .map(|&d| {
             let mut b = button(r(0.0, 0.0, 0.0, 0.0), d);
-            if d.0 == ToastAction::Compress {
-                b.label = tf(d.1, &[("n", &share_mb.unwrap_or(0))]);
-            }
             let w = if b.label.is_empty() {
                 h
             } else {
@@ -404,14 +394,9 @@ pub(crate) fn toast_buttons(s: f32, kind: ToastKind) -> Vec<ToastButton> {
                 })
                 .collect()
         }
-        ToastKind::Video { share_mb, more, .. } => {
-            let defs: &[Def] = if share_mb.is_some() {
-                &[COMPRESS, CUT, GIF, MORE]
-            } else {
-                &[CUT, GIF, MORE]
-            };
+        ToastKind::Video { more, .. } => {
             let x = (20.0 + VIDEO_THUMB.0) * s;
-            let mut v = row(s, x, 56.0 * s, 28.0 * s, defs, share_mb);
+            let mut v = row(s, x, 56.0 * s, 28.0 * s, &[COMPRESS, CUT, GIF, MORE]);
             if more {
                 for (i, d) in [FOLDER_SHOW, COPY].into_iter().enumerate() {
                     let y = (VIDEO_H + i as f32 * ROW_H) * s;
@@ -420,7 +405,7 @@ pub(crate) fn toast_buttons(s: f32, kind: ToastKind) -> Vec<ToastButton> {
             }
             v
         }
-        ToastKind::File { .. } => row(s, 138.0 * s, 56.0 * s, 30.0 * s, &PLAIN_BUTTONS, None),
+        ToastKind::File { .. } => row(s, 138.0 * s, 56.0 * s, 30.0 * s, &PLAIN_BUTTONS),
         // Everything is sent: nothing is left to cancel.
         ToastKind::Progress {
             pct: Some(100),
@@ -430,7 +415,7 @@ pub(crate) fn toast_buttons(s: f32, kind: ToastKind) -> Vec<ToastButton> {
             let w = text_w(&fonts().semibold, t(CANCEL.1), 12.0 * s) + 20.0 * s;
             let x = (VIDEO_W - 12.0) * s - w;
             let y = if clip { 62.0 } else { 46.0 };
-            row(s, x, y * s, 26.0 * s, &[CANCEL], None)
+            row(s, x, y * s, 26.0 * s, &[CANCEL])
         }
         ToastKind::Countdown { total, video, .. } => {
             vec![button(count_cancel(s, total, video), CANCEL)]
@@ -450,7 +435,7 @@ pub(crate) fn toast_buttons(s: f32, kind: ToastKind) -> Vec<ToastButton> {
                 ToastKind::Memory(MemoryCard::ShortReplay) => &[TRY_AGAIN, SETTINGS],
                 _ => &[LOG],
             };
-            let mut v = row(s, 46.0 * s, 60.0 * s, 28.0 * s, defs, None);
+            let mut v = row(s, 46.0 * s, 60.0 * s, 28.0 * s, defs);
             let x = (ERROR_W - 34.0) * s;
             v.push(button(r(x, 10.0 * s, 24.0 * s, 24.0 * s), CLOSE));
             v

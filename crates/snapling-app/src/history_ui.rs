@@ -54,10 +54,8 @@ pub struct Hooks {
     pub link: Option<LinkFile>,
     /// Whether a place to upload to is chosen in the settings.
     pub link_on: fn() -> bool,
-    /// A smaller copy of a video, or a GIF of it. Blocks.
+    /// A GIF of a video. Blocks.
     pub export: Option<ExportFile>,
-    /// Size of the smaller copy, from the settings.
-    pub share_mb: fn() -> u32,
     /// Sends files to the recycle bin.
     pub trash: fn(&[String]) -> Result<(), String>,
     /// Shots folder from the config, opened by the header button.
@@ -234,7 +232,7 @@ const THUMB_SIDE: u32 = 480;
 const MAX_PICTURES: usize = 400;
 
 pub type LinkFile = fn(&Path) -> Result<Option<String>, String>;
-pub type ExportFile = fn(&Path, bool) -> Result<PathBuf, String>;
+pub type ExportFile = fn(&Path) -> Result<PathBuf, String>;
 /// `true`: some window took the file.
 pub type DragFile = fn(&Path) -> Result<bool, String>;
 type Picture = (String, Option<ColorImage>, Option<f64>);
@@ -641,7 +639,6 @@ pub struct History {
     drag: Option<String>,
     /// The job running in the background: one at a time.
     job: Option<Receiver<Done>>,
-    share_mb: u32,
     /// The shot being translated in the big view, by its file.
     photo: Option<(String, Photo)>,
     ctx: egui::Context,
@@ -677,7 +674,7 @@ impl Act {
     fn is_slow(&self) -> bool {
         matches!(
             self,
-            Self::Read(_) | Self::Link(_) | Self::Qr(_) | Self::Shrink(_) | Self::Gif(_)
+            Self::Read(_) | Self::Link(_) | Self::Qr(_) | Self::Gif(_)
         )
     }
 }
@@ -694,7 +691,6 @@ impl History {
         let (wtx, got_full) = channel();
         std::thread::spawn(move || pictures(wrx, wtx, None, ctx, Cancel::default()));
         let stamp = modified(&hooks.file);
-        let share_mb = (hooks.share_mb)();
         let mut entries = history::load(&hooks.file);
         entries.reverse();
         Self {
@@ -740,7 +736,6 @@ impl History {
             wish: None,
             drag: None,
             job: None,
-            share_mb,
             photo: None,
             ctx: kept,
             tag_for: None,
@@ -1024,10 +1019,11 @@ impl History {
             Act::Pin(i) => {
                 (self.hooks.pin)(Path::new(&self.entries[i].path)).map(|()| String::new())
             }
-            Act::Cut(i) => std::env::current_exe()
+            Act::Cut(i) | Act::Shrink(i) => std::env::current_exe()
                 .and_then(|exe| {
+                    let cut = matches!(act, Act::Cut(_));
                     std::process::Command::new(exe)
-                        .arg("--cut")
+                        .arg(if cut { "--cut" } else { "--shrink" })
                         .arg(&self.entries[i].path)
                         .spawn()
                 })
@@ -1071,21 +1067,13 @@ impl History {
                     Done::Said(found.map(|()| String::new()))
                 }))
             }
-            Act::Shrink(i) | Act::Gif(i) => {
-                let gif = matches!(act, Act::Gif(_));
+            Act::Gif(i) => {
                 let entry = self.entries[i].clone();
                 match self.hooks.export {
-                    Some(run) => {
-                        let say = if gif {
-                            t("Делаю GIF…").to_string()
-                        } else {
-                            tf("Сжимаю до {n} МБ…", &[("n", &self.share_mb)])
-                        };
-                        Ok(self.start(&say, move || {
-                            let res = run(Path::new(&entry.path), gif);
-                            Done::Made(entry, res)
-                        }))
-                    }
+                    Some(run) => Ok(self.start(t("Делаю GIF…"), move || {
+                        let res = run(Path::new(&entry.path));
+                        Done::Made(entry, res)
+                    })),
                     None => return,
                 }
             }
@@ -1522,10 +1510,11 @@ impl History {
                 v.push((Act::Cut, icon::SCISSORS, t("Обрезать").into()));
             }
             if self.hooks.export.is_some() {
-                let small = tf("До {n} МБ", &[("n", &self.share_mb)]);
-                v.push((Act::Shrink, icon::ARROWS_IN_SIMPLE, small));
+                v.push((Act::Shrink, icon::ARROWS_IN_SIMPLE, t("Сжать").into()));
                 v.push((Act::Gif, icon::GIF, "GIF".into()));
             }
+        } else if cfg!(windows) && kind == Kind::Gif {
+            v.push((Act::Shrink, icon::ARROWS_IN_SIMPLE, t("Сжать").into()));
         }
         v.push((Act::Reveal, icon::FOLDER_OPEN, t("В папке").into()));
         v.push((Act::Path, icon::CLIPBOARD_TEXT, t("Путь").into()));

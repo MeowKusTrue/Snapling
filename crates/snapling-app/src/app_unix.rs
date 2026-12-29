@@ -942,7 +942,6 @@ pub fn history_hooks() -> crate::history_ui::Hooks {
         link: None,
         link_on: || false,
         export: None,
-        share_mb: || config().record.share_mb,
         trash: |files| {
             let files: Vec<&str> = files.iter().map(String::as_str).collect();
             unix::to_trash(&files);

@@ -20,6 +20,8 @@ mod pin_ui;
 mod qr_ui;
 mod settings;
 #[cfg(windows)]
+mod shrink_ui;
+#[cfg(windows)]
 mod studio_panel;
 #[cfg(windows)]
 mod studio_sound;
@@ -161,7 +163,7 @@ fn validate_args(args: &[std::ffi::OsString]) -> Result<(), String> {
     let file_arg = matches!(
         flag,
         "--edit" | "--translate" | "--translate-photo" | "--pin" | "--text" | "--qr-result"
-    ) || (cfg!(windows) && flag == "--cut");
+    ) || (cfg!(windows) && matches!(flag, "--cut" | "--shrink"));
     let window = matches!(flag, "--settings" | "--welcome" | "--gallery");
     let window = window || flag == "--print-paths";
     // Internal: the message of a process that ran out of memory.
@@ -252,6 +254,10 @@ fn main() {
     #[cfg(windows)]
     if args.len() == 3 && args[1] == "--cut" {
         return cut_ui::run(std::path::Path::new(&args[2]));
+    }
+    #[cfg(windows)]
+    if args.len() == 3 && args[1] == "--shrink" {
+        return shrink_ui::run(std::path::Path::new(&args[2]));
     }
     if args.len() == 3 && args[1] == "--qr-result" {
         let hooks = text_hooks();

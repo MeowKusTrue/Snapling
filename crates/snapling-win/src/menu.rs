@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT,
-    VK_UP,
+    GetDoubleClickTime, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_ESCAPE, VK_LEFT,
+    VK_RETURN, VK_RIGHT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, HWND_TOPMOST, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SetForegroundWindow,
@@ -38,6 +38,7 @@ thread_local! {
     static DOWN: Cell<Option<PartId>> = const { Cell::new(None) };
     static PICKED: Cell<Option<MenuIcon>> = const { Cell::new(None) };
     static CLOSED: Cell<Option<Instant>> = const { Cell::new(None) };
+    static OPENED: Cell<Option<Instant>> = const { Cell::new(None) };
     static ANCHOR: Cell<Option<(POINT, RECT, f32)>> = const { Cell::new(None) };
 }
 
@@ -61,6 +62,13 @@ pub fn reshow(rows: Vec<MenuRow>, light: bool) {
     open(rows, light, true);
 }
 
+/// Closes the menu; nothing is picked.
+pub fn close() {
+    if is_open() {
+        hide(HWND_MENU.get());
+    }
+}
+
 pub fn is_open() -> bool {
     STATE.with(|s| s.borrow().is_some())
 }
@@ -80,6 +88,9 @@ fn open(rows: Vec<MenuRow>, light: bool, keep: bool) {
         return;
     }
     place(hwnd, rows, light, keep);
+    if !keep {
+        OPENED.set(Some(Instant::now()));
+    }
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
@@ -127,6 +138,15 @@ fn place(hwnd: HWND, mut rows: Vec<MenuRow>, light: bool, keep: bool) {
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
     }
     render(hwnd);
+}
+
+fn second_press() -> bool {
+    let quick = u128::from(unsafe { GetDoubleClickTime() });
+    let (was, now) = (ANCHOR.get(), under_cursor());
+    OPENED
+        .take()
+        .is_some_and(|t| t.elapsed().as_millis() < quick)
+        && was.is_some_and(|(p, ..)| (p.x - now.0.x).abs() <= 4 && (p.y - now.0.y).abs() <= 4)
 }
 
 fn hide(hwnd: HWND) {
@@ -236,6 +256,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             set_hover(hwnd, part_at(lp));
         }
         WM_MOUSELEAVE => set_hover(hwnd, None),
+        // The menu may cover its icon: the second press of a double click lands here.
+        WM_LBUTTONDOWN if second_press() => {
+            hide(hwnd);
+            PICKED.set(Some(MenuIcon::History));
+        }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN => DOWN.set(id_at(lp)),
         WM_LBUTTONUP | WM_RBUTTONUP => {
             let down = DOWN.take();

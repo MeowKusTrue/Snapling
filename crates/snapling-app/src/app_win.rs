@@ -125,20 +125,57 @@ thread_local! {
 
 /// Tray windows: at most one of each.
 #[derive(Default)]
-struct Window(Option<std::process::Child>);
+struct Window {
+    child: Option<std::process::Child>,
+    /// A page the window did not take: it was just starting or closing.
+    again: Option<(bool, Option<&'static str>, Instant)>,
+}
 
 impl Window {
     fn open(&mut self, flag: &str) {
-        if let Some(c) = &mut self.0
+        if let Some(c) = &mut self.child
             && matches!(c.try_wait(), Ok(None))
         {
             snapling_win::focus_app_window(Some(c.id()));
             return;
         }
+        self.start(flag);
+    }
+
+    /// The gallery and the settings share one window: the open one changes its page.
+    fn show(&mut self, gallery: bool, tab: Option<&'static str>) {
+        self.again = None;
+        if !self.turn(gallery, tab) {
+            self.again = Some((gallery, tab, Instant::now()));
+        }
+    }
+
+    fn retry(&mut self) {
+        if let Some((gallery, tab, since)) = self.again
+            && (self.turn(gallery, tab) || since.elapsed().as_secs() >= 5)
+        {
+            self.again = None;
+        }
+    }
+
+    fn turn(&mut self, gallery: bool, tab: Option<&str>) -> bool {
+        let shown = crate::settings::show_page(gallery, tab);
+        let alive = |c: &mut std::process::Child| matches!(c.try_wait(), Ok(None));
+        let own = self.child.as_mut().and_then(|c| alive(c).then(|| c.id()));
+        // Without `own` it was left by a tray that has restarted since.
+        if shown || own.is_some() {
+            snapling_win::focus_app_window(own) && shown
+        } else {
+            self.start(if gallery { "--gallery" } else { "--settings" });
+            true
+        }
+    }
+
+    fn start(&mut self, flag: &str) {
         let started = std::env::current_exe()
             .and_then(|exe| std::process::Command::new(exe).arg(flag).spawn());
         match started {
-            Ok(c) => self.0 = Some(c),
+            Ok(c) => self.child = Some(c),
             Err(e) => {
                 error!("{flag}: {e}");
                 snapling_win::warn(&tf("Не удалось открыть окно.\n{e}", &[("e", &e)]));
@@ -1737,7 +1774,9 @@ fn start_area(area: Rect, app: String) {
         return begin_recording(area, app);
     }
     WAITING.with(|w| *w.borrow_mut() = Some((area, app, Instant::now())));
-    if !snapling_win::countdown::start(wait, RECORD_GO) {
+    if !snapling_win::countdown::start(wait, RECORD_GO, true, || {
+        WAITING.with(|w| *w.borrow_mut() = None);
+    }) {
         WAITING.with(|w| *w.borrow_mut() = None);
         play(Sound::Error);
     }
@@ -2612,7 +2651,11 @@ fn run_action(a: Action) {
         Action::LongShot => capture_region(Some(Outcome::Scroll)),
         Action::CaptureRegion => capture_region(None),
         Action::DelayedRegion => {
-            snapling_win::countdown::start_pill(DELAY.get(), hotkey_id(Action::CaptureRegion));
+            // Pressed again: the way out without the mouse.
+            let id = hotkey_id(Action::CaptureRegion);
+            if !snapling_win::countdown::start(DELAY.get(), id, false, || {}) {
+                snapling_win::countdown::cancel();
+            }
         }
         Action::RecognizeText => capture_region(Some(Outcome::Text)),
         Action::TranslateText => capture_region(Some(Outcome::Translate)),
@@ -2996,6 +3039,24 @@ pub fn run() {
     // `SNAP_SECOND` lets a debug build run beside the installed one.
     let second = cfg!(debug_assertions) && std::env::var_os("SNAP_SECOND").is_some();
     if !second && !snapling_win::single_instance() {
+        // The windows of this copy would write settings the running tray never reads.
+        if !snapling_win::is_same_copy(&app_dir("APPDATA")) {
+            info!("another copy is running");
+            snapling_win::warn(t(
+                "Уже запущена другая копия Snapling, у неё свои настройки. Выйди из неё через значок в трее, и эта откроется сама.",
+            ));
+            for _ in 0..120 {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                if snapling_win::single_instance() {
+                    return tray();
+                }
+                // Launched twice meanwhile: the other one is already in place.
+                if snapling_win::is_same_copy(&app_dir("APPDATA")) {
+                    return;
+                }
+            }
+            return;
+        }
         info!("already running: showing the window");
         if !snapling_win::focus_app_window(None)
             && !snapling_win::signal_running()
@@ -3005,8 +3066,15 @@ pub fn run() {
         }
         return;
     }
+    tray();
+}
+
+/// The tray itself, once it is the only one.
+fn tray() {
+    snapling_win::mark_copy(&app_dir("APPDATA"));
     let _ = std::fs::remove_dir_all(edit_dir());
-    if cfg!(not(debug_assertions)) {
+    // A portable copy opened once must not take over the autostart of the installed one.
+    if cfg!(not(debug_assertions)) && !crate::update_win::portable() {
         snapling_win::refresh_autostart();
     }
     info!(
@@ -3017,6 +3085,8 @@ pub fn run() {
 
     let cfg_dir = app_dir("APPDATA");
     let cfg_path = cfg_dir.join("config.toml");
+    // The text, not its time: on a FAT stick two changes within two seconds share one.
+    let mut cfg_text = std::fs::read(&cfg_path).unwrap_or_default();
     let mut cfg = Config::load_or_create(&cfg_path).unwrap_or_else(|e| {
         snapling_win::warn(&tf(
             "Ошибка в config.toml, используются настройки по умолчанию.\n{e}",
@@ -3024,7 +3094,6 @@ pub fn run() {
         ));
         Config::default()
     });
-    let mut cfg_mtime = modified(&cfg_path);
     if let Err(e) = snapling_win::overlay::init() {
         error!("overlay init: {e}");
     }
@@ -3099,8 +3168,8 @@ pub fn run() {
         }
     };
     unsafe { SetTimer(None, 0, CONFIG_POLL_MS, None) };
-    let mut settings_window = Window::default();
-    let mut history_window = Window::default();
+    let mut window = Window::default();
+    let mut double = false;
     let mut welcome_window = Window::default();
     if !cfg.ui.welcomed {
         welcome_window.open("--welcome");
@@ -3116,7 +3185,7 @@ pub fn run() {
     let mut msg = MSG::default();
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
         match msg.message {
-            snapling_win::WM_SHOW => history_window.open("--gallery"),
+            snapling_win::WM_SHOW => window.show(true, None),
             snapling_win::record::WM_JOB_DONE => {
                 finish_jobs();
                 poll_replay();
@@ -3181,13 +3250,11 @@ pub fn run() {
                     poll_game(&cfg);
                     snapling_win::refresh_taskbar_light();
                 }
-                let now = if ticks.is_multiple_of(3) {
-                    modified(&cfg_path)
-                } else {
-                    cfg_mtime
-                };
-                if now != cfg_mtime {
-                    cfg_mtime = now;
+                if ticks.is_multiple_of(3)
+                    && let Ok(now) = std::fs::read(&cfg_path)
+                    && now != cfg_text
+                {
+                    cfg_text = now;
                     match Config::load_or_create(&cfg_path) {
                         Ok(new) => {
                             info!("config reloaded");
@@ -3213,12 +3280,30 @@ pub fn run() {
             DispatchMessageW(&msg);
         }
         while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-            if let TrayIconEvent::Click {
+            if let TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } = ev
+            {
+                snapling_win::menu::close();
+                window.show(true, None);
+                double = true;
+            } else if let TrayIconEvent::Click {
+                button_state: MouseButtonState::Down,
+                ..
+            } = ev
+            {
+                double = false;
+            } else if let TrayIconEvent::Click {
                 button: MouseButton::Left | MouseButton::Right,
                 button_state: MouseButtonState::Up,
                 ..
             } = ev
             {
+                // The release that ends a double click.
+                if std::mem::take(&mut double) {
+                    continue;
+                }
                 menu_open = false;
                 snapling_win::menu::show(
                     menu_rows(&cfg, is_recording(), menu_open),
@@ -3229,15 +3314,16 @@ pub fn run() {
         if crate::update_win::pressed() {
             crate::update_win::tick(&cfg);
         }
+        window.retry();
         if ASK_SETTINGS.take() {
-            settings_window.open("--settings");
+            window.show(false, Some("Replay"));
         }
         match snapling_win::replay_ui::asked() {
             Some(BadgeAsk::Save) => {
                 save_replay();
             }
             Some(BadgeAsk::Folder) => open_shots_folder(),
-            Some(BadgeAsk::Settings) => settings_window.open("--settings"),
+            Some(BadgeAsk::Settings) => window.show(false, None),
             Some(BadgeAsk::Stop) => toggle_replay(&mut cfg),
             Some(BadgeAsk::Moved(x, y)) => {
                 let at = vec![i64::from(x), i64::from(y)];
@@ -3306,8 +3392,7 @@ pub fn run() {
                 again = true;
             }
             Some(MenuIcon::Opt(10)) => {
-                crate::settings::open_record_tab();
-                settings_window.open("--settings");
+                window.show(false, Some("Record"));
             }
             Some(MenuIcon::Replay) => {
                 toggle_replay(&mut cfg);
@@ -3349,7 +3434,7 @@ pub fn run() {
                 crate::update_win::open_card();
                 crate::update_win::tick(&cfg);
             }
-            Some(MenuIcon::LastOpen | MenuIcon::History) => history_window.open("--gallery"),
+            Some(MenuIcon::LastOpen | MenuIcon::History) => window.show(true, None),
             Some(
                 what @ (MenuIcon::LastCopy
                 | MenuIcon::LastEdit
@@ -3357,7 +3442,7 @@ pub fn run() {
                 | MenuIcon::LastPin),
             ) => last_shot_action(what),
             Some(MenuIcon::Folder) => open_shots_folder(),
-            Some(MenuIcon::Settings) => settings_window.open("--settings"),
+            Some(MenuIcon::Settings) => window.show(false, None),
             Some(MenuIcon::Quit) => unsafe { PostQuitMessage(0) },
             None => {}
         }

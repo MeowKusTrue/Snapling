@@ -134,9 +134,46 @@ pub fn set_dpi_aware() {
 
 /// False when another Snapling instance already runs in this session.
 pub fn single_instance() -> bool {
-    let handle = unsafe { CreateMutexW(None, true, w!("Local\\Snapling.SingleInstance")) };
-    // Leaked on purpose: the mutex must live as long as the process.
-    handle.is_ok() && unsafe { GetLastError() } != ERROR_ALREADY_EXISTS
+    let name = shared("SingleInstance");
+    let handle = unsafe { CreateMutexW(None, true, &name) };
+    let first = handle.is_ok() && unsafe { GetLastError() } != ERROR_ALREADY_EXISTS;
+    // The first one leaks it on purpose: the mutex must live as long as the process. The others
+    // let go, or the next launch would take them for a running tray.
+    if let Ok(h) = handle
+        && !first
+    {
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(h) };
+    }
+    first
+}
+
+/// Name of an object all copies see. `SNAP_INSTANCE` lets debug builds keep to themselves.
+fn shared(name: &str) -> windows::core::HSTRING {
+    let own = std::env::var("SNAP_INSTANCE").ok();
+    let own = own.filter(|_| cfg!(debug_assertions)).unwrap_or_default();
+    format!("Local\\Snapling.{name}{own}").into()
+}
+
+/// A name of the copy that keeps its settings in `dir`.
+fn copy_name(kind: &str, dir: &std::path::Path) -> windows::core::HSTRING {
+    use std::hash::{Hash, Hasher};
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let mut h = std::hash::DefaultHasher::new();
+    dir.to_string_lossy().to_lowercase().hash(&mut h);
+    shared(&format!("{kind}.{:x}", h.finish()))
+}
+
+/// Tells other copies which settings the running tray uses.
+pub fn mark_copy(dir: &std::path::Path) {
+    // Leaked on purpose, as the instance mutex.
+    let _ = unsafe { CreateMutexW(None, false, &copy_name("Copy", dir)) };
+}
+
+/// The running tray keeps its settings in `dir`.
+pub fn is_same_copy(dir: &std::path::Path) -> bool {
+    use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+    let found = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, &copy_name("Copy", dir)) };
+    found.map(|h| drop(Busy(h))).is_ok()
 }
 
 /// Unsaved work or a running export of one window: an update must not close it. The mark goes
@@ -276,18 +313,41 @@ pub fn focus_app_window(pid: Option<u32>) -> bool {
 }
 
 pub const WM_SHOW: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 22;
-const SHOW_EVENT: windows::core::PCWSTR = w!("Local\\Snapling.Show");
 
 /// Second launch: asks the running instance to open its window. `false` when none listens.
 pub fn signal_running() -> bool {
+    set_event(&shared("Show"))
+}
+
+fn set_event(name: &windows::core::HSTRING) -> bool {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
-    let Ok(event) = (unsafe { OpenEventW(EVENT_MODIFY_STATE, false, SHOW_EVENT) }) else {
+    let Ok(event) = (unsafe { OpenEventW(EVENT_MODIFY_STATE, false, name) }) else {
         return false;
     };
     let ok = unsafe { SetEvent(event) }.is_ok();
     let _ = unsafe { CloseHandle(event) };
     ok
+}
+
+/// Tells the open window of this copy to look at the page it is asked for. `false`: none is open.
+pub fn ask_page(dir: &std::path::Path) -> bool {
+    set_event(&copy_name("Page", dir))
+}
+
+/// Calls `asked` from a thread of its own after every `ask_page`.
+pub fn watch_page(dir: &std::path::Path, asked: impl Fn() + Send + 'static) {
+    use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+    let Ok(event) = (unsafe { CreateEventW(None, false, false, &copy_name("Page", dir)) }) else {
+        return;
+    };
+    let event = event.0 as isize;
+    std::thread::spawn(move || {
+        let event = HANDLE(event as *mut _);
+        while unsafe { WaitForSingleObject(event, INFINITE) }.0 == 0 {
+            asked();
+        }
+    });
 }
 
 /// Posts `WM_SHOW` to the calling thread whenever a second launch signals.
@@ -296,7 +356,7 @@ pub fn watch_show() {
         CreateEventW, GetCurrentThreadId, INFINITE, WaitForSingleObject,
     };
     use windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
-    let Ok(event) = (unsafe { CreateEventW(None, false, false, SHOW_EVENT) }) else {
+    let Ok(event) = (unsafe { CreateEventW(None, false, false, &shared("Show")) }) else {
         return;
     };
     let event = event.0 as isize;

@@ -446,7 +446,11 @@ fn render_toasts() {
         ),
         (
             "toast_countdown",
-            ToastKind::Countdown { left: 2, total: 3 },
+            ToastKind::Countdown {
+                left: 2,
+                total: 3,
+                video: false,
+            },
             "",
             "",
             Some(ToastAction::Cancel),

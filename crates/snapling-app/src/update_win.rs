@@ -117,7 +117,7 @@ fn news_file() -> PathBuf {
     crate::app_dir("LOCALAPPDATA").join("updated.json")
 }
 
-fn portable() -> bool {
+pub fn portable() -> bool {
     std::env::current_exe().is_ok_and(|e| crate::portable_dir(&e).is_some())
 }
 

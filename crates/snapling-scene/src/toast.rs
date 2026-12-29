@@ -67,7 +67,7 @@ pub enum ToastKind {
     /// A short confirmation without a card.
     Pill,
     /// Seconds before a delayed shot: a ring, the text and a cancel button.
-    Countdown { left: u8, total: u8 },
+    Countdown { left: u8, total: u8, video: bool },
     /// A real failure, stays until closed; `retry`: offers to start again.
     Error { retry: bool },
     /// Not enough memory.
@@ -264,13 +264,18 @@ fn row(s: f32, x: f32, y: f32, h: f32, defs: &[Def], share_mb: Option<u32>) -> V
         .collect()
 }
 
-fn count_text(left: u8) -> String {
-    tf(n("Снимок через {n} с"), &[("n", &left)])
+fn count_text(left: u8, video: bool) -> String {
+    let text = if video {
+        n("Запись через {n} с")
+    } else {
+        n("Снимок через {n} с")
+    };
+    tf(text, &[("n", &left)])
 }
 
-fn count_cancel(s: f32, total: u8) -> Rect {
+fn count_cancel(s: f32, total: u8, video: bool) -> Rect {
     let f = &fonts().semibold;
-    let x = 36.0 * s + text_w(f, &count_text(total), 13.0 * s) + 12.0 * s;
+    let x = 36.0 * s + text_w(f, &count_text(total, video), 13.0 * s) + 12.0 * s;
     r(
         x,
         5.0 * s,
@@ -305,8 +310,8 @@ pub fn toast_size(s: f32, kind: ToastKind, title: &str, sub: &str) -> (u32, u32)
         ToastKind::Progress { clip: true, .. } => (VIDEO_W * s, VIDEO_H * s),
         ToastKind::Progress { clip: false, .. } => (VIDEO_W * s, 80.0 * s),
         ToastKind::Pill => (text_w(&f.semibold, title, 13.0 * s) + 40.0 * s, PILL_H * s),
-        ToastKind::Countdown { total, .. } => {
-            let end = count_cancel(s, total).right() as f32 + 5.0 * s;
+        ToastKind::Countdown { total, video, .. } => {
+            let end = count_cancel(s, total, video).right() as f32 + 5.0 * s;
             (end, PILL_H * s)
         }
         ToastKind::Error { .. } | ToastKind::Memory(_) => (ERROR_W * s, ERROR_H * s),
@@ -381,7 +386,9 @@ pub(crate) fn toast_buttons(s: f32, kind: ToastKind) -> Vec<ToastButton> {
             let y = if clip { 62.0 } else { 46.0 };
             row(s, x, y * s, 26.0 * s, &[CANCEL], None)
         }
-        ToastKind::Countdown { total, .. } => vec![button(count_cancel(s, total), CANCEL)],
+        ToastKind::Countdown { total, video, .. } => {
+            vec![button(count_cancel(s, total, video), CANCEL)]
+        }
         ToastKind::Error { .. } | ToastKind::Memory(_) => {
             let defs: &[Def] = match kind {
                 ToastKind::Error { retry: true } => &[RETRY, LOG],
@@ -677,7 +684,7 @@ pub fn draw_toast(pm: &mut PixmapMut<'_>, tt: &Toast<'_>) {
             dot(pm, 14.0 * s, h / 2.0, 4.0 * s, OK);
             text(pm, &f.semibold, tt.title, 26.0 * s, h / 2.0, 13.0 * s, FG);
         }
-        ToastKind::Countdown { left, total } => {
+        ToastKind::Countdown { left, total, video } => {
             let (cx, cy, rad) = (18.0 * s, h / 2.0, 8.0 * s);
             let id = Transform::identity();
             if let Some(p) = PathBuilder::from_circle(cx, cy, rad) {
@@ -704,7 +711,7 @@ pub fn draw_toast(pm: &mut PixmapMut<'_>, tt: &Toast<'_>) {
             text(
                 pm,
                 &f.semibold,
-                &count_text(left),
+                &count_text(left, video),
                 36.0 * s,
                 cy,
                 13.0 * s,

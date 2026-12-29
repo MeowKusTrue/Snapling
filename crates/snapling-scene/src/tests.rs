@@ -552,7 +552,11 @@ fn small_kinds_stay_small() {
         assert!(toast_buttons(1.0, kind).is_empty(), "{kind:?}");
         assert!(toast_size(1.0, kind, "Коротко", "").1 < 60);
     }
-    let count = ToastKind::Countdown { left: 2, total: 3 };
+    let count = ToastKind::Countdown {
+        left: 2,
+        total: 3,
+        video: false,
+    };
     let (w, h) = toast_size(1.0, count, "", "");
     assert!(w < 260 && h == 36, "{w}×{h}");
     let cancel = toast_buttons(1.0, count);
@@ -607,7 +611,17 @@ fn every_kind_draws() {
         draw_kind(status, s, "Делаю GIF…", "", None);
         draw_kind(ToastKind::Pill, s, "Путь скопирован", "", None);
         for left in [3, 1, 0] {
-            draw_kind(ToastKind::Countdown { left, total: 3 }, s, "", "", None);
+            draw_kind(
+                ToastKind::Countdown {
+                    left,
+                    total: 3,
+                    video: true,
+                },
+                s,
+                "",
+                "",
+                None,
+            );
         }
         draw_kind(
             ToastKind::Error { retry: true },

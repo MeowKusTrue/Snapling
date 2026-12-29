@@ -916,9 +916,34 @@ pub enum Online {
     Deepl,
     Yandex,
     Google,
+    /// Free and without a key.
+    Mymemory,
 }
 
 impl Online {
+    pub const ALL: [Online; 5] = [
+        Online::Off,
+        Online::Mymemory,
+        Online::Deepl,
+        Online::Yandex,
+        Online::Google,
+    ];
+
+    /// As in the config file.
+    pub fn key(self) -> &'static str {
+        match self {
+            Online::Off => "off",
+            Online::Deepl => "deepl",
+            Online::Yandex => "yandex",
+            Online::Google => "google",
+            Online::Mymemory => "mymemory",
+        }
+    }
+
+    pub fn needs_key(self) -> bool {
+        !matches!(self, Online::Off | Online::Mymemory)
+    }
+
     /// Shown in the window; also names the key in Credential Manager.
     pub fn name(self) -> &'static str {
         match self {
@@ -926,6 +951,7 @@ impl Online {
             Online::Deepl => "DeepL",
             Online::Yandex => "Yandex",
             Online::Google => "Google",
+            Online::Mymemory => "MyMemory",
         }
     }
 }
@@ -1289,9 +1315,23 @@ impl Config {
         toml::from_str::<Config>(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         let part = path.with_extension(format!("toml.{}.part", std::process::id()));
         std::fs::write(&part, text)
-            .and_then(|()| std::fs::rename(&part, path))
-            .map_err(|e| format!("{}: {e}", path.display()))
+            .and_then(|()| swap(&part, path))
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&part);
+                format!("{}: {e}", path.display())
+            })
     }
+}
+
+/// An antivirus or a cloud folder may hold the file for a moment: a choice is not lost over it.
+fn swap(from: &Path, to: &Path) -> std::io::Result<()> {
+    for _ in 0..20 {
+        if std::fs::rename(from, to).is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    std::fs::rename(from, to)
 }
 
 /// Replaces `key` inside `[section]`, or adds the key or the section when missing.
@@ -1367,6 +1407,43 @@ mod tests {
     fn typo_in_hotkey_name_is_reported() {
         let err = toml::from_str::<Config>("[hotkeys]\ncapture_regoin = \"F1\"").unwrap_err();
         assert!(err.to_string().contains("capture_regoin"), "{err}");
+    }
+
+    #[test]
+    fn every_service_and_format_is_read_back() {
+        let p = tmp("choices");
+        Config::load_or_create(&p).unwrap();
+        for o in Online::ALL {
+            Config::update(&p, "translate", "online", o.key()).unwrap();
+            assert_eq!(Config::load_or_create(&p).unwrap().translate.online, o);
+        }
+        Config::update(&p, "record", "format", "mp4").unwrap();
+        let cfg = Config::load_or_create(&p).unwrap();
+        assert_eq!(cfg.record.format, RecordFormat::Mp4);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_held_for_a_moment_is_still_written() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let p = tmp("held");
+        Config::load_or_create(&p).unwrap();
+        // Reading and writing are shared, replacing is not.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&p)
+            .unwrap();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(held);
+        });
+        Config::update(&p, "record", "format", "mp4").unwrap();
+        t.join().unwrap();
+        let cfg = Config::load_or_create(&p).unwrap();
+        assert_eq!(cfg.record.format, RecordFormat::Mp4);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 
     #[test]

@@ -705,7 +705,7 @@ fn request(
 ) -> Option<(String, Auth, String)> {
     let key = key.trim();
     Some(match service {
-        Online::Off => return None,
+        Online::Off | Online::Mymemory => return None,
         Online::Deepl => {
             let source = from.to_uppercase();
             let target = match to {
@@ -757,21 +757,41 @@ pub fn online(
     to: Lang,
     proxies: &[String],
 ) -> Result<String, String> {
+    if service == Online::Mymemory {
+        return mymemory(text, from, to, proxies);
+    }
     let name = service.name();
     let (url, (header, auth), body) =
         request(service, key, text, from, to).ok_or(t("Онлайн-перевод выключен"))?;
-    let through_proxy = !proxies.is_empty();
-    let resp = through(proxies, false, |via| {
-        agent_via(via)
+    let json = ask(service, proxies, |agent| {
+        agent
             .post(&url)
             .header(header, &auth)
             .content_type("application/json")
             .send(&body)
     })?;
+    reply(service, &json).ok_or_else(|| tf("{0}: неожиданный ответ", &[("0", &name)]))
+}
+
+/// One question to a service and its JSON.
+fn ask(
+    service: Online,
+    proxies: &[String],
+    send: impl Fn(&ureq::Agent) -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+) -> Result<serde_json::Value, String> {
+    let name = service.name();
+    let through_proxy = !proxies.is_empty();
+    let resp = through(proxies, false, |via| send(&agent_via(via)))?;
     let mut resp = match resp {
         Ok(r) => r,
         Err(ureq::Error::StatusCode(code)) => {
             return Err(match code {
+                429 if service == Online::Mymemory => {
+                    tf("{0}: бесплатный лимит на сегодня исчерпан", &[("0", &name)])
+                }
+                401 | 403 if service == Online::Mymemory => {
+                    tf("{0}: ошибка сервера {c}", &[("0", &name), ("c", &code)])
+                }
                 401 | 403 => tf("{0}: ключ не подходит", &[("0", &name)]),
                 // Google answers 400 to a wrong key; the body here is always well formed.
                 400 if service == Online::Google => tf("{0}: ключ не подходит", &[("0", &name)]),
@@ -786,9 +806,84 @@ pub fn online(
         Err(_) if through_proxy => return Err(tf("{0}: нет связи через прокси", &[("0", &name)])),
         Err(e) => return Err(tf("{0}: нет связи ({e})", &[("0", &name), ("e", &e)])),
     };
-    let json: serde_json::Value =
-        serde_json::from_str(&resp.body_mut().read_to_string().map_err(err)?).map_err(err)?;
-    reply(service, &json).ok_or_else(|| tf("{0}: неожиданный ответ", &[("0", &name)]))
+    serde_json::from_str(&resp.body_mut().read_to_string().map_err(err)?).map_err(err)
+}
+
+/// Letters MyMemory translates in a day for free.
+const DAY: usize = 5000;
+
+/// Letters MyMemory takes at once.
+const PIECE: usize = 500;
+
+/// Lines put together while they fit in `max` letters: fewer questions. A longer line is alone.
+fn batches(text: &str, max: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let n = line.chars().count();
+        match out.last_mut() {
+            Some(last) if last.chars().count() + 1 + n <= max => {
+                last.push('\n');
+                last.push_str(line);
+            }
+            _ => out.push(line.to_string()),
+        }
+    }
+    out
+}
+
+/// MyMemory: free, no key, about 5000 letters a day for one address.
+fn mymemory(text: &str, from: Lang, to: Lang, proxies: &[String]) -> Result<String, String> {
+    // Half a text would spend the day's limit and still end in an error.
+    if text.chars().count() > DAY {
+        return Err(tf(
+            "{0}: текст длиннее {n} символов, бесплатно столько за день не перевести",
+            &[("0", &Online::Mymemory.name()), ("n", &DAY)],
+        ));
+    }
+    let code = |l: Lang| if l == "zh" { "zh-CN" } else { l };
+    let pair = format!("{}|{}", code(from), code(to));
+    let space = if matches!(to, "zh" | "ja") { "" } else { " " };
+    let mut out = Vec::new();
+    for batch in batches(text, PIECE) {
+        let mut parts = Vec::new();
+        for part in chunks(&batch, PIECE) {
+            let json = ask(Online::Mymemory, proxies, |agent| {
+                // In the body, not in the address. Only the machine: the shared memory is full of
+                // other people's mistakes.
+                agent
+                    .post("https://api.mymemory.translated.net/get")
+                    .send_form([
+                        ("q", part),
+                        ("langpair", pair.as_str()),
+                        ("mt", "1"),
+                        ("onlyprivate", "1"),
+                    ])
+            })?;
+            parts.push(mymemory_reply(&json)?);
+        }
+        out.push(parts.join(space));
+    }
+    Ok(out.join("\n"))
+}
+
+/// Its errors come as an answer too: with 200 and the reason in place of the translation.
+fn mymemory_reply(json: &serde_json::Value) -> Result<String, String> {
+    let name = Online::Mymemory.name();
+    let status = &json["responseStatus"];
+    let status = status
+        .as_u64()
+        .or_else(|| status.as_str().and_then(|s| s.parse().ok()));
+    if json["quotaFinished"].as_bool() == Some(true) || status == Some(429) {
+        return Err(tf(
+            "{0}: бесплатный лимит на сегодня исчерпан",
+            &[("0", &name)],
+        ));
+    }
+    let text = json["responseData"]["translatedText"].as_str();
+    match (status, text) {
+        (Some(200), Some(t)) if !t.is_empty() => Ok(t.to_string()),
+        _ => Err(tf("{0}: неожиданный ответ", &[("0", &name)])),
+    }
 }
 
 const SETUP: &str = "Snapling-Setup.exe";
@@ -1667,6 +1762,40 @@ mod tests {
             assert!(body.contains("привет"), "{body}");
         }
         assert!(request(Online::Off, "k", "t", "ru", "en").is_none());
+    }
+
+    #[test]
+    fn long_text_goes_in_pieces_and_comes_back_whole() {
+        let line = "слово ".repeat(150);
+        let text = format!("Первая\nВторая\n\n{line}\nПоследняя");
+        let got = batches(&text, 500);
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert_eq!(got.join("\n"), text);
+        let sent: Vec<_> = got.iter().flat_map(|b| chunks(b, 500)).collect();
+        assert!(sent.iter().all(|p| p.chars().count() <= 500), "{sent:?}");
+        assert_eq!(sent.len(), 4);
+    }
+
+    #[test]
+    fn mymemory_errors_are_not_taken_for_a_translation() {
+        let j = |status: serde_json::Value, text: &str, quota: bool| {
+            serde_json::json!({ "responseData": { "translatedText": text },
+                "responseStatus": status, "quotaFinished": quota })
+        };
+        assert_eq!(mymemory_reply(&j(200.into(), "hi", false)).unwrap(), "hi");
+        assert!(mymemory_reply(&j("403".into(), "QUERY LENGTH LIMIT", false)).is_err());
+        let spent = mymemory_reply(&j(429.into(), "MYMEMORY WARNING", true)).unwrap_err();
+        assert!(spent.contains("MyMemory"), "{spent}");
+    }
+
+    /// Sends two harmless lines: `cargo test -p snapling-translate mymemory_live -- --ignored`.
+    #[test]
+    #[ignore]
+    fn mymemory_live() {
+        let text = format!("Файл не найден\n{}", "Настройки сохранены. ".repeat(40));
+        let got = online(Online::Mymemory, "", &text, "ru", "en", &[]).unwrap();
+        println!("{got}");
+        assert!(got.starts_with("File not found\n"), "{got}");
     }
 
     #[test]

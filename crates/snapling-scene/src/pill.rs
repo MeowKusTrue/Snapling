@@ -248,23 +248,6 @@ pub fn dim_into(dst: &mut [u8], src: &[u8], a: u32) {
     }
 }
 
-/// Side of the countdown mark before a delayed shot.
-pub const COUNT_SIZE: f32 = 104.0;
-
-/// Seconds left, into a transparent BGRA buffer, premultiplied.
-pub fn draw_count(pm: &mut PixmapMut<'_>, left: u32, s: f32) {
-    let c = pm.width() as f32 / 2.0;
-    let id = Transform::identity();
-    if let Some(p) = PathBuilder::from_circle(c, c, c - 1.0) {
-        pm.fill_path(&p, &paint(SURFACE), FillRule::Winding, id, None);
-        pm.stroke_path(&p, &paint(HAIR), &stroke(1.0), id, None);
-    }
-    let digits = left.to_string();
-    let font = &fonts().mono;
-    let w = text_w(font, &digits, 44.0 * s);
-    text(pm, font, &digits, c - w / 2.0, c, 44.0 * s, FG);
-}
-
 /// Pinned shot: orange outline width and toolbar geometry at scale 1.
 pub const PIN_EDGE: f32 = 2.0;
 const PIN_BTN: f32 = 26.0;

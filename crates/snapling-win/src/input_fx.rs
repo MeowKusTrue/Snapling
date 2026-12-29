@@ -421,11 +421,16 @@ fn stamp(frame: &mut [u8], (w, h): (u32, u32), pic: &[u8], (pw, ph): (u32, u32),
 /// The app's own combos from the user's config, read once; they are not shown on the video.
 fn own_hotkeys() -> Vec<Hotkey> {
     use snapling_core::config::{Action, Config, Hotkeys};
-    let cfg = std::env::var_os("APPDATA")
-        .map(|d| {
-            std::path::PathBuf::from(d)
-                .join("Snapling")
-                .join("config.toml")
+    let portable = std::env::current_exe().ok().and_then(|exe| {
+        let dir = exe.parent()?;
+        dir.join("portable.txt")
+            .is_file()
+            .then(|| dir.join("data").join("config.toml"))
+    });
+    let cfg = portable
+        .or_else(|| {
+            let dir = std::path::PathBuf::from(std::env::var_os("APPDATA")?);
+            Some(dir.join("Snapling").join("config.toml"))
         })
         .filter(|p| p.exists())
         .and_then(|p| Config::load_or_create(&p).ok());

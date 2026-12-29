@@ -426,7 +426,12 @@ impl Window {
     /// Service button: key first, then a one-time confirmation, then the send.
     fn send_online(&mut self) {
         let service = self.hooks.online;
-        match (self.hooks.get_key)(service) {
+        let key = if service.needs_key() {
+            (self.hooks.get_key)(service)
+        } else {
+            Some(String::new())
+        };
+        match key {
             None => self.key_input = Some(String::new()),
             Some(_) if !self.consented => self.confirm = true,
             Some(key) => self.request(Some((service, key))),
@@ -442,15 +447,14 @@ impl Window {
         }
     }
 
-    /// Picks how to translate; a service stays the choice for the next windows too.
+    /// Picks how to translate, for the next windows too.
     fn set_mode(&mut self, mode: Online) {
         self.mode = mode;
-        if mode != Online::Off {
-            self.hooks.online = mode;
-            self.consented = false;
-            let path = ui::config_path();
-            let key = mode.name().to_lowercase();
-            let _ = Config::update(&path, "translate", "online", key);
+        self.hooks.online = mode;
+        self.consented = false;
+        let path = ui::config_path();
+        if let Err(e) = Config::update(&path, "translate", "online", mode.key()) {
+            return self.status = e;
         }
         self.redo();
     }
@@ -465,7 +469,7 @@ impl Window {
             .selected_text(name(self.mode))
             .width(150.0)
             .show_ui(ui, |ui| {
-                for m in [Online::Off, Online::Deepl, Online::Yandex, Online::Google] {
+                for m in Online::ALL {
                     if ui.selectable_label(self.mode == m, name(m)).clicked() {
                         picked = Some(m);
                     }
@@ -544,6 +548,11 @@ impl Window {
                  не отправляет.",
                 &[("chars", &chars), ("0", &name)],
             ));
+            if self.hooks.online == Online::Mymemory {
+                ui.label(t(
+                    "Это бесплатный общий сервис. Не отправляй ему пароли и личное.",
+                ));
+            }
             ui.horizontal(|ui| {
                 send = ui::primary(ui, t("Отправить"), None, ui::BTN_S).clicked();
                 if ui::tone(ui, t("Отмена"), None, ui::BTN_S).clicked() {

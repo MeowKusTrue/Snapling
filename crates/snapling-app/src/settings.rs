@@ -446,6 +446,14 @@ pub fn run(hooks: Hooks, page: Page) {
         Box::new(move |cc| {
             ui::init(cc);
             let ctx = cc.egui_ctx.clone();
+            #[cfg(windows)]
+            if !welcome && let Some(dir) = path.parent() {
+                let ctx = ctx.clone();
+                snapling_win::watch_page(dir, move || {
+                    ASKED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    ctx.request_repaint();
+                });
+            }
             Ok(Box::new(Settings::new(path, cfg, hooks, page, ctx)))
         }),
     );
@@ -454,10 +462,22 @@ pub fn run(hooks: Hooks, page: Page) {
     }
 }
 
+/// Chooses the page for the window: the gallery or the settings, on `tab` when there is one.
+/// `true`: a window is already open and shows it.
 #[cfg(windows)]
-pub fn open_record_tab() {
-    ui::state_set_str("settings_tab_key", &format!("{:?}", Tab::Record));
+pub fn show_page(gallery: bool, tab: Option<&str>) -> bool {
+    if let Some(tab) = tab {
+        ui::state_set_str("settings_tab_key", tab);
+    }
+    ui::state_set_str("ask_page", if gallery { "gallery" } else { "settings" });
+    ui::config_path()
+        .parent()
+        .is_some_and(snapling_win::ask_page)
 }
+
+/// The tray asks for another page.
+#[cfg(windows)]
+static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// `SNAP_TAB=<0-9>` opens that tab in debug builds, for `ui::preview`.
 fn first_tab() -> Tab {
@@ -794,6 +814,28 @@ impl Settings {
             egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, on, label)
         });
         r.clicked()
+    }
+
+    /// The page the tray asked for, in the window already open.
+    #[cfg(windows)]
+    fn asked_page(&mut self, ctx: &egui::Context) {
+        if !ASKED.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        // A field saves its text when it loses the focus.
+        ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
+        if ui::state_get_str("ask_page").as_deref() == Some("gallery") {
+            return self.close_panel();
+        }
+        self.panel_open = true;
+        let tab = first_tab();
+        if tab != self.tab {
+            self.next_tab = Some(tab);
+        }
     }
 
     fn close_panel(&mut self) {
@@ -2789,6 +2831,16 @@ impl Settings {
                 "off",
             ),
             (
+                Online::Mymemory,
+                t("MyMemory, без ключа"),
+                t(
+                    "Бесплатно, около 5000 символов в день, скачивать ничего не нужно. Текст уходит \
+                     на сервер MyMemory по кнопке, первый раз Snapling спросит. Личное не отправляй.",
+                ),
+                p.warn,
+                "mymemory",
+            ),
+            (
                 Online::Deepl,
                 t("DeepL, онлайн"),
                 by_button,
@@ -2798,7 +2850,13 @@ impl Settings {
             (Online::Yandex, t("Яндекс, онлайн"), paid, p.warn, "yandex"),
             (Online::Google, t("Google, онлайн"), paid, p.warn, "google"),
         ];
-        for (g, group) in [&opts[..1], &opts[1..]].into_iter().enumerate() {
+        for (g, group) in [&opts[..1], &opts[1..2], &opts[2..]]
+            .into_iter()
+            .enumerate()
+        {
+            if g == 2 {
+                ui.add_space(8.0);
+            }
             if g == 1 {
                 caption(ui, t("Через интернет"));
             }
@@ -2815,7 +2873,10 @@ impl Settings {
                         .inner_margin(16)
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.set_min_height(76.0);
+                            // Side by side they are of one height.
+                            if group.len() > 1 {
+                                ui.set_min_height(76.0);
+                            }
                             ui.spacing_mut().item_spacing.y = 8.0;
                             let dot = if on { icon::RADIO_BUTTON } else { icon::CIRCLE };
                             ui.horizontal(|ui| {
@@ -2882,7 +2943,9 @@ impl Settings {
                     .color(p.muted),
             );
         } else {
-            self.key_field(ui, online);
+            if online.needs_key() {
+                self.key_field(ui, online);
+            }
             let note = if used > 0 {
                 tf(
                     "Для онлайн-перевода языки не нужны. Скачанные языки занимают {0} МБ.",
@@ -3468,6 +3531,8 @@ impl eframe::App for Settings {
         if !self.welcome {
             ui::remember_window(&ctx, "settings");
         }
+        #[cfg(windows)]
+        self.asked_page(&ctx);
         self.poll_recording(&ctx);
         self.poll_jobs();
         // egui drops focus and closes lists on Esc by itself; the window stays for that press.
@@ -3579,5 +3644,19 @@ mod tests {
             Some("Equal")
         );
         assert_eq!(egui_combo(&[]), None);
+    }
+
+    /// Turns the page of an open window: `SNAP_PAGE=<gallery or a tab> cargo test -p snapling-app
+    /// show_page_live -- --ignored` with `APPDATA` and `LOCALAPPDATA` of that copy.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn show_page_live() {
+        let page = std::env::var("SNAP_PAGE").expect("SNAP_PAGE");
+        let gallery = page == "gallery";
+        assert!(super::show_page(
+            gallery,
+            (!gallery).then_some(page.as_str())
+        ));
     }
 }

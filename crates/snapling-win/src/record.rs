@@ -1032,6 +1032,51 @@ mod tests {
     }
 
     #[test]
+    fn a_disk_error_ends_the_mp4() {
+        use std::os::windows::io::AsRawHandle;
+        unsafe extern "system" {
+            fn LockFile(h: *mut std::ffi::c_void, a: u32, b: u32, c: u32, d: u32) -> i32;
+        }
+        let dir = std::env::temp_dir().join(format!("snapling-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.mp4");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let file = path.clone();
+        std::thread::spawn(move || {
+            start_media().unwrap();
+            let (w, h) = (320u32, 240u32);
+            let mut mp4 = Mp4::new(Mp4Cfg {
+                dest: Dest::File(&file),
+                width: w,
+                height: h,
+                fps: 15,
+                quality: 1,
+                sound: true,
+                split: false,
+                gpu: None,
+                gop: 0,
+                bitrate: 0,
+                audio_kbps: 0,
+            })
+            .unwrap();
+            // Everything past the start of the file fails, as on a full disk.
+            let held = std::fs::File::open(&file).unwrap();
+            let locked = unsafe { LockFile(held.as_raw_handle(), 2000, 0, 1 << 30, 0) };
+            assert_ne!(locked, 0);
+            let pushed = (0..150u32).try_for_each(|i| {
+                let shade = |x: u32| (x.wrapping_mul(i * 7919 + 13) >> 7) as u8;
+                let frame: Vec<u8> = (0..w * h * 4).map(shade).collect();
+                let at = Duration::from_millis(66 * u64::from(i));
+                mp4.push(&frame, w, at, Duration::from_millis(66))?;
+                mp4.push_sound(&vec![0.1; 2 * 3168])
+            });
+            let _ = tx.send(pushed.and(mp4.finish()).is_err());
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(20)), Ok(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn mp4_frames_make_a_real_file() {
         let dir = std::env::temp_dir().join(format!("snapling-mp4-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

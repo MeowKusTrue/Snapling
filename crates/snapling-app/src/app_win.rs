@@ -393,16 +393,19 @@ fn apply_sound(cfg: &SoundCfg) -> Vec<String> {
     problems
 }
 
-fn init_log() {
+/// Of the tray and of every window: a panic there must leave a trace and a word too.
+pub(crate) fn init_log() {
     let dir = app_dir("LOCALAPPDATA");
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("snapling.log");
     let too_big = std::fs::metadata(&path).is_ok_and(|m| m.len() > LOG_MAX_BYTES);
+    if too_big {
+        let _ = std::fs::File::create(&path);
+    }
+    // Only ever appended to: several processes write here.
     let file = std::fs::OpenOptions::new()
         .create(true)
-        .append(!too_big)
-        .write(true)
-        .truncate(too_big)
+        .append(true)
         .open(&path);
     if let Ok(file) = file {
         crate::crash::set_log(&file);
@@ -3086,6 +3089,8 @@ fn stop_reason(why: &str) -> String {
         .any(|k| low.contains(k))
     {
         t("Видеокарта сбросилась").to_string()
+    } else if low.contains("os error 112)") || low.contains("80070070") {
+        t("На диске кончилось место").to_string()
     } else {
         t("Ошибка захвата или записи файла").to_string()
     }
@@ -3608,7 +3613,6 @@ fn drop_old_exe() {
 
 pub fn run() {
     snapling_win::set_dpi_aware();
-    init_log();
     drop_old_exe();
     // `SNAP_SECOND` lets a debug build run beside the installed one.
     let second = cfg!(debug_assertions) && std::env::var_os("SNAP_SECOND").is_some();

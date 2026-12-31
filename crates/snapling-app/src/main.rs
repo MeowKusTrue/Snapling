@@ -247,6 +247,7 @@ fn main() {
         }
         snapling_core::mem::set_probe(snapling_win::mem::check);
         crash::arm(args.len() == 1);
+        app_win::init_log();
     }
     if args.len() == 3 && args[1] == "--edit" {
         return editor::run(std::path::Path::new(&args[2]), hooks());

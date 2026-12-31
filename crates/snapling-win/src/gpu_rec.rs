@@ -85,6 +85,50 @@ const FIRST_SECOND: Duration = Duration::from_secs(1);
 /// Highest frame rate asked of the capture; the monitor's refresh rate caps it further.
 pub const MAX_FPS: u32 = 360;
 
+/// Windows answers these at once unless its capture service hangs, and then never.
+const SERVICE_TIMEOUT: Duration = Duration::from_secs(3);
+/// A call to it still has no answer: the next one would only wait as well.
+static STUCK: AtomicBool = AtomicBool::new(false);
+
+pub(crate) const NO_ANSWER: &str = "no answer from the capture service";
+
+/// Runs a call that waits for the capture service of Windows, but not longer than the timeout.
+fn ask_service<T: Send + 'static>(
+    stuck: &'static AtomicBool,
+    what: &'static str,
+    limit: Duration,
+    call: impl FnOnce() -> windows::core::Result<T> + Send + 'static,
+) -> Result<T, String> {
+    if stuck.load(Ordering::Acquire) {
+        return Err(format!("{what}: {NO_ANSWER}"));
+    }
+    wait_service(stuck, what, limit, call)
+}
+
+/// The same, asked even while another call hangs: whatever `call` holds is let go on its thread.
+fn wait_service<T: Send + 'static>(
+    stuck: &'static AtomicBool,
+    what: &'static str,
+    limit: Duration,
+    call: impl FnOnce() -> windows::core::Result<T> + Send + 'static,
+) -> Result<T, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .spawn(move || {
+            let _ = tx.send(call());
+            stuck.store(false, Ordering::Release);
+        })
+        .map_err(|e| format!("{what}: {e}"))?;
+    let res = rx.recv_timeout(limit).or_else(|_| {
+        stuck.store(true, Ordering::Release);
+        // An answer from just now has already taken the mark off, or never will.
+        rx.try_recv()
+            .inspect(|_| stuck.store(false, Ordering::Release))
+    });
+    res.map_err(|_| format!("{what}: {NO_ANSWER}"))?
+        .map_err(err(what))
+}
+
 fn err(what: &'static str) -> impl FnOnce(windows::core::Error) -> String {
     move |e| format!("{what}: {e}")
 }
@@ -226,9 +270,10 @@ impl Gpu {
         };
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d, format, 2, size)
             .map_err(err("CreateFreeThreaded"))?;
-        let session = pool
-            .CreateCaptureSession(&item)
-            .map_err(err("CreateCaptureSession"))?;
+        let from = pool.clone();
+        let session = ask_service(&STUCK, "CreateCaptureSession", SERVICE_TIMEOUT, move || {
+            from.CreateCaptureSession(&item)
+        })?;
         let _ = session.SetIsBorderRequired(false);
         let _ = session.SetIsCursorCaptureEnabled(cursor);
         let _ = session.SetMinUpdateInterval(TimeSpan {
@@ -343,7 +388,10 @@ impl Gpu {
     }
 
     fn start(&self) -> Result<(), String> {
-        self.session.StartCapture().map_err(err("StartCapture"))
+        let session = self.session.clone();
+        ask_service(&STUCK, "StartCapture", SERVICE_TIMEOUT, move || {
+            session.StartCapture()
+        })
     }
 
     fn out(&self) -> (u32, u32) {
@@ -507,8 +555,11 @@ impl Gpu {
 
 impl Drop for Gpu {
     fn drop(&mut self) {
-        let _ = self.session.Close();
-        let _ = self.pool.Close();
+        let (session, pool) = (self.session.clone(), self.pool.clone());
+        let _ = wait_service(&STUCK, "Close", SERVICE_TIMEOUT, move || {
+            session.Close()?;
+            pool.Close()
+        });
         let _ = unsafe { self.alloc.UninitializeSampleAllocator() };
     }
 }
@@ -900,4 +951,28 @@ pub(crate) fn record(
         seconds: begin.elapsed().saturating_sub(held).as_secs() as u32,
         stats,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_silent_service_is_not_waited_for() {
+        static HUNG: AtomicBool = AtomicBool::new(false);
+        let ask = |ms: u64, call: fn() -> windows::core::Result<u8>| {
+            ask_service(&HUNG, "x", Duration::from_millis(ms), call)
+        };
+        assert_eq!(ask(5000, || Ok(7)), Ok(7));
+        let slow = || {
+            std::thread::sleep(Duration::from_millis(400));
+            Ok(1)
+        };
+        assert!(ask(20, slow).is_err());
+        let t = Instant::now();
+        assert!(ask(5000, || Ok(7)).is_err(), "asked again while it hangs");
+        assert!(t.elapsed() < Duration::from_millis(300));
+        std::thread::sleep(Duration::from_millis(700));
+        assert_eq!(ask(5000, || Ok(7)), Ok(7), "it answered again");
+    }
 }

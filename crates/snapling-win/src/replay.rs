@@ -454,7 +454,7 @@ fn run(rec: Record, rep: ReplayCfg, job: Job, notify: u32) {
             }
             continue;
         }
-        if early && cfg.fps > 60 {
+        if early && cfg.fps > 60 && !why.contains(gpu_rec::NO_ANSWER) {
             cfg.fps = 60;
             continue;
         }

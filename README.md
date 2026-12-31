@@ -27,7 +27,7 @@
 
 - **Selection:** an area, a window, an element inside a window or the whole screen. Freeform outline, drag handles, arrow keys, and a magnifier at the cursor.
 - **Annotation right on the screen:** arrows, lines, shapes, pen, marker, text, numbered steps and blur, before or after you select.
-- **Color picker:** click to copy a color as HEX, RGB, HSL, HSV or CMYK.
+- **Color picker:** turn it on with its button and click: the color is copied as HEX, RGB, HSL, HSV or CMYK.
 - **Text:** recognition without internet, with small text enlarged first. Windows OCR or PaddleOCR.
 - **Translation right on the picture:** point at a text and its translation appears above it, or show everything at once. 14 languages. Offline with OPUS-MT, or online through DeepL, Yandex and Google with your own key, or MyMemory without a key. Online translation is off until you choose it.
 - **Screen recording:** GIF or MP4 with system sound and microphone, pause, quality up to 60 fps, a countdown and cancel. The frame and timer never get into the file; an MP4 stays playable after a crash.

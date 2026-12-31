@@ -205,7 +205,6 @@ const MORE: Def = (
     &[],
 );
 const CANCEL: Def = (ToastAction::Cancel, n("Отмена"), "", &[]);
-const RETRY: Def = (ToastAction::Retry, n("Запустить снова"), "", &[]);
 const AGAIN: Def = (ToastAction::Retry, n("Повторить"), "", &[]);
 const TRY_AGAIN: Def = (ToastAction::Retry, n("Попробовать снова"), "", &[]);
 const COPY_AGAIN: Def = (ToastAction::Retry, n("Скопировать ещё раз"), "", &[]);
@@ -435,7 +434,7 @@ pub(crate) fn toast_buttons(s: f32, kind: ToastKind) -> Vec<ToastButton> {
                 ToastKind::NotCopied => &[COPY_AGAIN],
                 ToastKind::Deleted => &[RESTORE],
                 ToastKind::Uploaded => &[COPY_LINK],
-                ToastKind::Error { retry: true } => &[RETRY, LOG],
+                ToastKind::Error { retry: true } => &[TRY_AGAIN, LOG],
                 ToastKind::Memory(MemoryCard::Failed) => &[AGAIN, TASKS],
                 ToastKind::Memory(MemoryCard::Low) => &[TASKS],
                 ToastKind::Memory(MemoryCard::ShortReplay) => &[TRY_AGAIN, SETTINGS],

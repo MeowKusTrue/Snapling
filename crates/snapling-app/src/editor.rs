@@ -652,7 +652,7 @@ impl Editor {
         if let Some(next) = annotate::image_op(&self.base, &self.history.doc, op) {
             self.history.change(|d| *d = next);
             self.image_changed();
-        } else {
+        } else if !matches!(op, ImageOp::Resize(w, h) if (w, h) == self.size_px()) {
             self.failed = true;
             self.status = t("Не получилось: картинка слишком большая").into();
         }

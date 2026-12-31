@@ -448,6 +448,7 @@ fn render_toasts() {
             ToastKind::Countdown {
                 left: 2,
                 total: 3,
+                ring: 500,
                 video: false,
             },
             "",

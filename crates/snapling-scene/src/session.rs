@@ -169,7 +169,10 @@ struct Pen {
     typing: Option<(Pt, String)>,
     /// The text element open in `typing`, while it is an old one.
     editing: Option<usize>,
+    /// A click takes the color under it.
     picker: bool,
+    /// `picker` as it is kept for the next time.
+    picker_kept: bool,
     color_format: ColorFormat,
 }
 
@@ -334,7 +337,9 @@ impl Session {
                 live: None,
                 typing: None,
                 editing: None,
-                picker: opts.picker,
+                // An action already chosen needs an area, not a color.
+                picker: opts.picker && opts.auto.is_none(),
+                picker_kept: opts.picker,
                 color_format: opts.color_format,
             },
             mark: None,
@@ -534,7 +539,7 @@ impl Session {
             };
             live::place(&mut lay, &view, sc.monitor, sc.scale);
         }
-        let note = if self.away {
+        let note = if self.away && self.has_marks() {
             Some(t("Рисунки на месте. Нажми сюда, чтобы продолжить"))
         } else {
             self.warning_left()
@@ -1066,7 +1071,7 @@ impl Session {
         Prefs {
             blur: self.pen.blur,
             style: self.pen.style,
-            picker: self.pen.picker,
+            picker: self.pen.picker_kept,
             color_format: self.pen.color_format,
             rail_at: self.rail_kept,
             translate: self.translate,
@@ -1375,7 +1380,10 @@ impl Session {
                     self.repaint_all = true;
                 }
             }
-            Control::Picker => self.pen.picker = !self.pen.picker,
+            Control::Picker => {
+                self.pen.picker = !self.pen.picker;
+                self.pen.picker_kept = self.pen.picker;
+            }
             Control::ColorFormat(i) => self.pen.color_format = ColorFormat::ALL[i],
             Control::Undo | Control::Redo => {
                 self.repaint_all = true;
@@ -1564,7 +1572,13 @@ impl Session {
         }
         self.ui_press = false;
         if self.pen.picker && self.pen.tool.is_none() {
-            return self.guard(Step::Done(Outcome::Color));
+            if self.sel.confirmed() {
+                return self.guard(Step::Done(Outcome::Color));
+            }
+            // A drag still selects: the color is taken when the button goes up in place.
+            self.armed = true;
+            self.sel.press(p, mods.shift, hs);
+            return Step::Stay;
         }
         if grab.is_none() {
             let closed = self.commit_text();
@@ -1705,6 +1719,12 @@ impl Session {
             self.sel.confirmed()
         } else if std::mem::take(&mut self.armed) {
             self.sel.release();
+            if self.pen.picker {
+                if !self.sel.confirmed() {
+                    return self.guard(Step::Done(Outcome::Color));
+                }
+                self.pen.picker = false;
+            }
             // A click without a drag picks the highlighted window, element or screen.
             let m = self.mouse;
             if !self.sel.confirmed()
@@ -3172,12 +3192,30 @@ mod tests {
         });
         assert!(s.loupe_on(), "the loupe comes with the picker");
         s.moved(pt(5, 6), NONE);
-        assert_eq!(s.press(pt(5, 6), NONE), Step::Done(Outcome::Color));
+        assert_eq!(s.press(pt(5, 6), NONE), Step::Stay);
+        assert_eq!(s.release(), Step::Done(Outcome::Color));
         assert_eq!(s.prefs().color_format, ColorFormat::Rgb);
         s.control(Control::ColorFormat(4));
         assert_eq!(s.prefs().color_format, ColorFormat::Cmyk);
         s.control(Control::Picker);
         assert!(!s.prefs().picker);
+    }
+
+    /// Issue #1: with the picker left on no area could be selected, whatever it was for.
+    #[test]
+    fn a_drag_selects_with_the_picker_on() {
+        for auto in [None, Some(Outcome::Scroll)] {
+            let mut s = session(Options {
+                picker: true,
+                auto,
+                ..Options::default()
+            });
+            assert_eq!(s.press(pt(5, 6), NONE), Step::Stay);
+            s.moved(pt(60, 40), NONE);
+            assert_eq!(s.release(), auto.map_or(Step::Stay, Step::Done));
+            assert!(s.sel.confirmed());
+            assert!(s.prefs().picker, "the setting stays as it was");
+        }
     }
 
     #[test]

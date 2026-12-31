@@ -566,6 +566,7 @@ fn small_kinds_stay_small() {
     let count = ToastKind::Countdown {
         left: 2,
         total: 3,
+        ring: 667,
         video: false,
     };
     let (w, h) = toast_size(1.0, count, "", "");
@@ -623,6 +624,7 @@ fn every_kind_draws() {
                 ToastKind::Countdown {
                     left,
                     total: 3,
+                    ring: u16::from(left) * 333,
                     video: true,
                 },
                 s,

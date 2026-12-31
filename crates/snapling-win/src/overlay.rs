@@ -401,7 +401,13 @@ fn lost_focus(hwnd: HWND) {
         invalidate(hwnd, true);
     }
     let tries = RETAKEN.get();
-    if user || tries >= 5 {
+    if !user && tries >= 5 {
+        // Another program keeps taking the keyboard: the mouse still works, and a click brings
+        // the keys back.
+        with(|s| s.session.set_away(true));
+        return invalidate(hwnd, true);
+    }
+    if user {
         // Drawings are not thrown away unasked: the overlay waits to be clicked again.
         if with(|s| s.session.has_marks()) != Some(true) {
             return finish(hwnd, None);

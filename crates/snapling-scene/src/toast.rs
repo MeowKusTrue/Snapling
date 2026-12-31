@@ -78,7 +78,13 @@ pub enum ToastKind {
     /// A short confirmation without a card.
     Pill,
     /// Seconds before a delayed shot: a ring, the text and a cancel button.
-    Countdown { left: u8, total: u8, video: bool },
+    Countdown {
+        left: u8,
+        total: u8,
+        /// How much of the ring is left, in thousandths.
+        ring: u16,
+        video: bool,
+    },
     /// A real failure, stays until closed; `retry`: offers to start again.
     Error { retry: bool },
     /// Not enough memory.
@@ -734,13 +740,15 @@ pub fn draw_toast(pm: &mut PixmapMut<'_>, tt: &Toast<'_>) {
             dot(pm, 14.0 * s, h / 2.0, 4.0 * s, OK);
             text(pm, &f.semibold, tt.title, 26.0 * s, h / 2.0, 13.0 * s, FG);
         }
-        ToastKind::Countdown { left, total, video } => {
+        ToastKind::Countdown {
+            left, ring, video, ..
+        } => {
             let (cx, cy, rad) = (18.0 * s, h / 2.0, 8.0 * s);
             let id = Transform::identity();
             if let Some(p) = PathBuilder::from_circle(cx, cy, rad) {
                 pm.stroke_path(&p, &paint(TRACK), &stroke(2.5 * s), id, None);
             }
-            let part = f32::from(left.min(total)) / f32::from(total.max(1));
+            let part = f32::from(ring.min(1000)) / 1000.0;
             let steps = (part * 48.0).ceil() as u32;
             if steps > 0 {
                 let mut pb = PathBuilder::new();

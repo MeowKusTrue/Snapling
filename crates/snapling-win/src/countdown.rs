@@ -3,6 +3,7 @@
 use crate::toast::{blit, corner_pos, helper_window, place_area};
 use snapling_scene::{Toast, ToastAction, ToastKind, draw_toast, toast_at, toast_size};
 use std::cell::Cell;
+use std::time::Instant;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -12,6 +13,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_TIMER, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::w;
+
+/// The ring runs down smoothly, not by a second at a time.
+const FRAME_MS: u32 = 33;
 
 pub fn init() -> Result<(), String> {
     let ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
@@ -31,18 +35,27 @@ pub fn cancel() {
 
 thread_local! {
     static HWND_PILL: Cell<HWND> = Cell::new(HWND::default());
-    static PILL: Cell<Option<(u8, u8, i32, f32)>> = const { Cell::new(None) };
+    static PILL: Cell<Option<(Instant, u8, i32, f32)>> = const { Cell::new(None) };
     static VIDEO: Cell<bool> = const { Cell::new(false) };
     static HOVER: Cell<bool> = const { Cell::new(false) };
     static CANCELLED: Cell<fn()> = const { Cell::new(|| {}) };
 }
 
+/// Whole seconds to show and thousandths of the ring, `gone` seconds after the start.
+fn left_of(gone: f32, total: u8) -> (u8, u16) {
+    let left = (f32::from(total) - gone).max(0.0);
+    let ring = left / f32::from(total.max(1)) * 1000.0;
+    (left.ceil() as u8, ring as u16)
+}
+
 fn pill_kind() -> Option<(ToastKind, i32, f32)> {
-    PILL.get().map(|(left, total, id, scale)| {
+    PILL.get().map(|(began, total, id, scale)| {
+        let (left, ring) = left_of(began.elapsed().as_secs_f32(), total);
         (
             ToastKind::Countdown {
                 left,
                 total,
+                ring,
                 video: VIDEO.get(),
             },
             id,
@@ -83,11 +96,12 @@ pub fn start(seconds: u32, id: i32, video: bool, cancelled: fn()) -> bool {
     let kind = ToastKind::Countdown {
         left: total,
         total,
+        ring: 1000,
         video,
     };
     let (w, h) = toast_size(scale, kind, "", "");
     let (x, y) = corner_pos(r, corner, w, h, scale);
-    PILL.set(Some((total, total, id, scale)));
+    PILL.set(Some((Instant::now(), total, id, scale)));
     HOVER.set(false);
     CANCELLED.set(cancelled);
     VIDEO.set(video);
@@ -105,7 +119,7 @@ pub fn start(seconds: u32, id: i32, video: bool, cancelled: fn()) -> bool {
     render_pill(hwnd);
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        SetTimer(Some(hwnd), 1, 1000, None);
+        SetTimer(Some(hwnd), 1, FRAME_MS, None);
     }
     true
 }
@@ -140,11 +154,9 @@ extern "system" fn pill_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
         }
         WM_TIMER if wp.0 == 1 => {
-            let Some((left, total, id, scale)) = PILL.get() else {
+            let Some((ToastKind::Countdown { left, .. }, ..)) = pill_kind() else {
                 return LRESULT(0);
             };
-            let left = left.saturating_sub(1);
-            PILL.set(Some((left, total, id, scale)));
             if left > 0 {
                 render_pill(hwnd);
             } else {
@@ -164,4 +176,36 @@ extern "system" fn pill_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
     LRESULT(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, MSG};
+
+    /// Shows the pill in the corner for a second: how many times the ring moved.
+    #[test]
+    #[ignore]
+    fn ring_live() {
+        init().unwrap();
+        assert!(start(1, 77, true, || {}));
+        let (mut msg, mut rings, t0) = (MSG::default(), Vec::new(), Instant::now());
+        while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() && msg.message != WM_HOTKEY {
+            unsafe { DispatchMessageW(&msg) };
+            if let Some((ToastKind::Countdown { ring, .. }, ..)) = pill_kind() {
+                rings.push(ring);
+            }
+        }
+        rings.dedup();
+        println!("{} steps in {:?}: {rings:?}", rings.len(), t0.elapsed());
+        assert!(rings.len() > 15);
+    }
+
+    #[test]
+    fn the_ring_runs_between_the_seconds() {
+        assert_eq!(left_of(0.0, 3), (3, 1000));
+        assert_eq!(left_of(0.75, 3), (3, 750));
+        assert_eq!(left_of(1.5, 3), (2, 500));
+        assert_eq!(left_of(3.2, 3), (0, 0));
+    }
 }

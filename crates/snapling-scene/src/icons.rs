@@ -11,6 +11,7 @@ impl Control {
                 Button::Translate => n("Распознать и перевести (R)"),
                 Button::Place => n("Перевод прямо в выделении (T)"),
                 Button::Qr => n("Прочитать QR-код (Q)"),
+                Button::Color => n("Пипетка: копировать цвет (I)"),
                 Button::Pin => n("Закрепить поверх окон (P)"),
                 Button::Record => n("Записать область экрана (G)"),
                 Button::Scroll => n("Длинный снимок с прокруткой (D)"),
@@ -158,6 +159,7 @@ pub(crate) fn tool_icon(t: Tool) -> &'static [&'static str] {
 
 pub(crate) fn icon_data(b: Button) -> &'static [&'static str] {
     match b {
+        Button::Color => &PIPETTE,
         Button::Draw => &[
             "M 3 19 C 6 14 8 22 11 17",
             "M 13 15 L 20 8 L 17 5 L 10 12 L 9.5 15.5 Z",

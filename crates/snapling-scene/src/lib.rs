@@ -65,6 +65,8 @@ pub enum Button {
     Record,
     Scroll,
     Qr,
+    /// The next click takes the color.
+    Color,
     /// Brings the tool rail back next to a finished selection.
     Draw,
     Blur,
@@ -404,7 +406,7 @@ const OPTS_W: f32 = 232.0;
 const LIST_W: f32 = 160.0;
 
 /// Toolbar buttons in mockup order; `None` is the divider.
-const BAR: [Option<Button>; 14] = [
+const BAR: [Option<Button>; 15] = [
     Some(Button::Copy),
     Some(Button::Save),
     Some(Button::Edit),
@@ -412,6 +414,7 @@ const BAR: [Option<Button>; 14] = [
     Some(Button::Translate),
     Some(Button::Place),
     Some(Button::Qr),
+    Some(Button::Color),
     Some(Button::Pin),
     Some(Button::Record),
     Some(Button::Scroll),

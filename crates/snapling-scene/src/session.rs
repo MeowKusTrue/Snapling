@@ -1283,10 +1283,10 @@ impl Session {
     }
 
     fn control(&mut self, c: Control) -> Step {
-        let c = if c == Control::Action(Button::Blur) {
-            Control::Tool(Tool::Blur)
-        } else {
-            c
+        let c = match c {
+            Control::Action(Button::Blur) => Control::Tool(Tool::Blur),
+            Control::Action(Button::Color) => Control::Picker,
+            c => c,
         };
         match c {
             Control::Action(b) => {
@@ -1312,7 +1312,7 @@ impl Session {
                         self.rail_open = true;
                         Step::Stay
                     }
-                    Button::Blur => Step::Stay,
+                    Button::Blur | Button::Color => Step::Stay,
                     Button::Cancel => Step::Cancel,
                 };
             }
@@ -1322,6 +1322,7 @@ impl Session {
             Control::Tool(t) => {
                 self.rail_open = true;
                 self.unmark();
+                self.pen.picker = false;
                 self.pen.tool = (self.pen.tool != Some(t)).then_some(t);
             }
             Control::Color(_)
@@ -1373,7 +1374,12 @@ impl Session {
                     self.repaint_all = true;
                 }
             }
-            Control::Picker => self.pen.picker = !self.pen.picker,
+            Control::Picker => {
+                self.commit_text();
+                self.unmark();
+                self.pen.tool = None;
+                self.pen.picker = !self.pen.picker;
+            }
             Control::ColorFormat(i) => self.pen.color_format = ColorFormat::ALL[i],
             Control::Undo | Control::Redo => {
                 self.repaint_all = true;
@@ -1481,6 +1487,10 @@ impl Session {
         self.away = away;
         self.repaint_all |= changed;
         changed
+    }
+
+    pub fn away(&self) -> bool {
+        self.away
     }
 
     /// Steps that lose the drawings ask twice.
@@ -3187,6 +3197,19 @@ mod tests {
         assert_eq!(s.prefs().color_format, ColorFormat::Rgb);
         s.control(Control::ColorFormat(4));
         assert_eq!(s.prefs().color_format, ColorFormat::Cmyk);
+    }
+
+    #[test]
+    fn the_picker_beside_a_selection_puts_the_brush_down() {
+        let mut s = session(Options::default());
+        s.press(pt(5, 6), NONE);
+        s.moved(pt(60, 40), NONE);
+        s.release();
+        s.control(Control::Tool(Tool::Arrow));
+        s.control(Control::Action(Button::Color));
+        assert!(s.pen.tool.is_none() && s.loupe_on());
+        s.moved(pt(20, 20), NONE);
+        assert_eq!(s.press(pt(20, 20), NONE), Step::Done(Outcome::Color));
     }
 
     /// Issue #1: with the picker on no area could be selected, whatever it was for.

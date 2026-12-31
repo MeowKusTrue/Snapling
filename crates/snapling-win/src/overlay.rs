@@ -25,18 +25,19 @@ use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_CONTROL,
-    VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN, VK_RIGHT, VK_RWIN,
-    VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VIRTUAL_KEY, VK_BACK,
+    VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN, VK_RIGHT,
+    VK_RWIN, VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, GetCursorPos, HWND_TOPMOST, IDC_CROSS, IDC_HAND,
-    IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, KillTimer,
-    LoadCursorW, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SetCursor,
-    SetCursorPos, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, WM_ACTIVATE, WM_CHAR,
-    WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDBLCLK,
-    WM_RBUTTONDOWN, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, GetCursorPos, GetForegroundWindow, HWND_TOPMOST,
+    IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
+    IDC_SIZEWE, KillTimer, LoadCursorW, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOW,
+    SWP_NOACTIVATE, SetCursor, SetCursorPos, SetForegroundWindow, SetTimer, SetWindowPos,
+    ShowWindow, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -370,6 +371,8 @@ pub fn show(
         })
     });
     RETAKEN.set(0);
+    // Only what is pressed from here on counts.
+    let _ = [VK_LWIN, VK_RWIN, VK_SNAPSHOT, VK_ESCAPE].map(pressed_since);
     crate::live_area::suspend(true);
     with(pump);
     unsafe {
@@ -378,6 +381,7 @@ pub fn show(
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(Some(hwnd));
+        SetTimer(Some(hwnd), FOCUS_TIMER, 300, None);
     }
     Ok(())
 }
@@ -387,6 +391,37 @@ thread_local! {
     static RETAKEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+const FOCUS_TIMER: usize = 2;
+
+fn pressed_since(k: VIRTUAL_KEY) -> bool {
+    unsafe { GetAsyncKeyState(k.0.into()) != 0 }
+}
+
+/// The user called up something of Windows itself: its screenshot must get the keyboard.
+/// With the Snipping Tool uninstalled Win+Shift+S leaves an invisible window over the screen
+/// for two minutes, whether the overlay is open or not.
+fn system_snip() -> bool {
+    let win = [VK_LWIN, VK_RWIN].map(pressed_since).contains(&true);
+    // Held is not enough: the overlay itself may have been opened with this key.
+    let print = unsafe { GetAsyncKeyState(VK_SNAPSHOT.0.into()) } & 1 != 0;
+    let front = crate::foreground_app_name().to_lowercase();
+    win || print || front.contains("screenclipping") || front.contains("snippingtool")
+}
+
+/// Nobody has the keyboard: one failed try to take it back is not the last one.
+fn watch_focus(hwnd: HWND) {
+    let esc = pressed_since(VK_ESCAPE);
+    if !is_open() || !unsafe { GetForegroundWindow() }.is_invalid() {
+        return;
+    }
+    if esc {
+        return key_down(hwnd, VK_ESCAPE.0);
+    }
+    if with(|s| s.session.away()) == Some(false) && !system_snip() {
+        refocus();
+    }
+}
+
 /// Alt+Tab or Win closes the overlay; a window that pops up by itself does not.
 fn lost_focus(hwnd: HWND) {
     // Hiding the window deactivates it too.
@@ -394,7 +429,7 @@ fn lost_focus(hwnd: HWND) {
         return;
     }
     let held = |k: u16| unsafe { GetAsyncKeyState(k as i32) } < 0;
-    let user = [VK_MENU, VK_LWIN, VK_RWIN].iter().any(|k| held(k.0));
+    let user = held(VK_MENU.0) || system_snip();
     // The key may be let go in another window.
     if with(|s| s.session.peek(false)) == Some(true) {
         invalidate(hwnd, true);
@@ -467,6 +502,7 @@ fn finish(hwnd: HWND, out: Option<Outcome>) {
     });
     unsafe {
         let _ = ReleaseCapture();
+        let _ = KillTimer(Some(hwnd), FOCUS_TIMER);
         let _ = ShowWindow(hwnd, SW_HIDE);
         let _ = DeleteObject(s.back.into());
     }
@@ -762,6 +798,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 invalidate(hwnd, true);
             }
         }
+        WM_TIMER if wp.0 == FOCUS_TIMER => watch_focus(hwnd),
         WM_TIMER => {
             let _ = unsafe { KillTimer(Some(hwnd), 1) };
             invalidate(hwnd, true);
@@ -819,7 +856,12 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         WM_KEYDOWN | WM_KEYUP => {
             let down = msg == WM_KEYDOWN;
             let vk = wp.0 as u16;
-            if vk == VK_TAB.0 {
+            // Whatever Win opens needs the screen for itself, and Win+Shift+S before all.
+            if [VK_LWIN.0, VK_RWIN.0].contains(&vk) {
+                if down && with(|s| s.session.has_marks()) != Some(true) {
+                    finish(hwnd, None);
+                }
+            } else if vk == VK_TAB.0 {
                 if with(|s| s.session.peek(down)) == Some(true) {
                     invalidate(hwnd, true);
                 }

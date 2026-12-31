@@ -202,6 +202,7 @@ pub fn draw(pm: &mut PixmapMut<'_>, sc: &Scene<'_>, lay: &Layout) {
             Control::Action(Button::Blur) => t.tool == Some(Tool::Blur),
             Control::Action(Button::Place) => t.translate,
             Control::Action(Button::Qr) => t.qr,
+            Control::Action(Button::Color) => t.picker,
             Control::Color(i) => t.look().color == COLORS[i],
             Control::Own => !COLORS.contains(&t.look().color),
             Control::Size(i) => t.look().size == SIZES[i],
@@ -271,6 +272,7 @@ pub fn draw(pm: &mut PixmapMut<'_>, sc: &Scene<'_>, lay: &Layout) {
                 | Control::Action(Button::Blur)
                 | Control::Action(Button::Place)
                 | Control::Action(Button::Qr)
+                | Control::Action(Button::Color)
                 | Control::Head(_)
                 | Control::Tail(_)
                 | Control::Dash(_)

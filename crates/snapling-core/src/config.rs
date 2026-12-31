@@ -71,8 +71,6 @@ instant_copy = false
 delay = 3
 # Лупа у курсора, пока выбираешь область. Клавиша I копирует цвет под курсором.
 loupe = true
-# Пипетка включена сразу: клик копирует цвет.
-picker = false
 # Текст в выделении сразу переводится поверх, как в Google Lens. Клавиша T в выделении.
 translate = false
 # Формат цвета: "hex", "rgb", "hsl", "hsv", "cmyk".
@@ -872,6 +870,7 @@ pub struct Capture {
     pub instant_copy: bool,
     pub delay: u32,
     pub loupe: bool,
+    /// Not used since 1.15.1; files written before have it.
     pub picker: bool,
     /// Live translation over the selection (T).
     pub translate: bool,

@@ -502,7 +502,6 @@ fn region(cfg: &Config, auto: Option<Outcome>) -> Result<bool, String> {
         auto,
         instant: cfg.capture.instant_copy,
         loupe: cfg.capture.loupe,
-        picker: cfg.capture.picker,
         color_format: cfg.capture.color_format,
         blur: annotate::BlurStyle {
             gauss: cfg.blur.gauss,
@@ -525,9 +524,6 @@ fn region(cfg: &Config, auto: Option<Outcome>) -> Result<bool, String> {
     let ended = snapling_overlay::run(cap.shot.clone(), opts, Some(crate::live::read))?;
     let path = crate::ui::config_path();
     let prefs = ended.prefs;
-    if prefs.picker != cfg.capture.picker {
-        Config::update(&path, "capture", "picker", prefs.picker)?;
-    }
     if prefs.color_format != cfg.capture.color_format {
         Config::update(&path, "capture", "color_format", prefs.color_format.key())?;
     }

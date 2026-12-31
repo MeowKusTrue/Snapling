@@ -1959,7 +1959,7 @@ fn copy_live(text: &str) -> bool {
 fn save_prefs(p: snapling_win::overlay::Prefs) {
     snapling_win::overlay::set_blur(p.blur.gauss, p.blur.strength);
     let was = snapling_win::overlay::set_style(p.style);
-    snapling_win::overlay::set_color(p.picker, p.color_format);
+    snapling_win::overlay::set_color(p.color_format);
     snapling_win::overlay::set_rail(p.rail_at);
     snapling_win::overlay::set_translate(p.translate, p.target);
     let path = crate::ui::config_path();
@@ -1971,9 +1971,6 @@ fn save_prefs(p: snapling_win::overlay::Prefs) {
     }
     if snapling_translate::lang_code(&cfg.translate.target) != p.target {
         let _ = Config::update(&path, "translate", "target", p.target);
-    }
-    if cfg.capture.picker != p.picker {
-        let _ = Config::update(&path, "capture", "picker", p.picker);
     }
     if let Some(at) = p.rail_at.filter(|a| cfg.capture.rail != Some([a.x, a.y])) {
         let at = vec![i64::from(at.x), i64::from(at.y)];
@@ -3087,7 +3084,7 @@ fn apply_config(cfg: &Config) {
     snapling_win::toast::set_life(cap.toast_seconds);
     snapling_win::overlay::set_instant_copy(cfg.capture.instant_copy);
     snapling_win::overlay::set_loupe(cfg.capture.loupe);
-    snapling_win::overlay::set_color(cfg.capture.picker, cfg.capture.color_format);
+    snapling_win::overlay::set_color(cfg.capture.color_format);
     let target = snapling_translate::lang_code(&cfg.translate.target);
     snapling_win::overlay::set_translate(cfg.capture.translate, target);
     snapling_win::overlay::set_rail(cfg.capture.rail.map(|[x, y]| Point { x, y }));

@@ -1710,10 +1710,6 @@ impl Settings {
             let label = t("Лупа и пипетка в выделении");
             Self::flag(ui, store, label, hint, &mut c.loupe, key);
             divider(ui);
-            let key = ("capture", "picker");
-            let hint = t("Клик в выделении копирует цвет. Включается и кнопкой на панели.");
-            Self::flag(ui, store, t("Пипетка"), hint, &mut c.picker, key);
-            divider(ui);
             row(ui, t("Формат цвета"), "", |ui| {
                 let items = ColorFormat::ALL.map(ColorFormat::label);
                 let now = c.color_format.index();

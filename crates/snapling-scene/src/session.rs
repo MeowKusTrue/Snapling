@@ -61,7 +61,6 @@ pub struct Options {
     /// Selecting copies at once, skipping the action toolbar.
     pub instant: bool,
     pub loupe: bool,
-    pub picker: bool,
     pub color_format: ColorFormat,
     pub blur: BlurStyle,
     pub style: DrawStyle,
@@ -93,7 +92,6 @@ pub struct Options {
 pub struct Prefs {
     pub blur: BlurStyle,
     pub style: DrawStyle,
-    pub picker: bool,
     pub color_format: ColorFormat,
     /// Desktop position of the rail.
     pub rail_at: Option<Point>,
@@ -169,10 +167,8 @@ struct Pen {
     typing: Option<(Pt, String)>,
     /// The text element open in `typing`, while it is an old one.
     editing: Option<usize>,
-    /// A click takes the color under it.
+    /// The next click takes the color under it. Never on by itself: a click means a window.
     picker: bool,
-    /// `picker` as it is kept for the next time.
-    picker_kept: bool,
     color_format: ColorFormat,
 }
 
@@ -337,9 +333,7 @@ impl Session {
                 live: None,
                 typing: None,
                 editing: None,
-                // An action already chosen needs an area, not a color.
-                picker: opts.picker && opts.auto.is_none(),
-                picker_kept: opts.picker,
+                picker: false,
                 color_format: opts.color_format,
             },
             mark: None,
@@ -1071,7 +1065,6 @@ impl Session {
         Prefs {
             blur: self.pen.blur,
             style: self.pen.style,
-            picker: self.pen.picker_kept,
             color_format: self.pen.color_format,
             rail_at: self.rail_kept,
             translate: self.translate,
@@ -1380,10 +1373,7 @@ impl Session {
                     self.repaint_all = true;
                 }
             }
-            Control::Picker => {
-                self.pen.picker = !self.pen.picker;
-                self.pen.picker_kept = self.pen.picker;
-            }
+            Control::Picker => self.pen.picker = !self.pen.picker,
             Control::ColorFormat(i) => self.pen.color_format = ColorFormat::ALL[i],
             Control::Undo | Control::Redo => {
                 self.repaint_all = true;
@@ -3186,10 +3176,10 @@ mod tests {
     #[test]
     fn the_picker_takes_the_color_on_a_click_and_remembers_the_format() {
         let mut s = session(Options {
-            picker: true,
             color_format: ColorFormat::Rgb,
             ..Options::default()
         });
+        s.control(Control::Picker);
         assert!(s.loupe_on(), "the loupe comes with the picker");
         s.moved(pt(5, 6), NONE);
         assert_eq!(s.press(pt(5, 6), NONE), Step::Stay);
@@ -3197,24 +3187,21 @@ mod tests {
         assert_eq!(s.prefs().color_format, ColorFormat::Rgb);
         s.control(Control::ColorFormat(4));
         assert_eq!(s.prefs().color_format, ColorFormat::Cmyk);
-        s.control(Control::Picker);
-        assert!(!s.prefs().picker);
     }
 
-    /// Issue #1: with the picker left on no area could be selected, whatever it was for.
+    /// Issue #1: with the picker on no area could be selected, whatever it was for.
     #[test]
     fn a_drag_selects_with_the_picker_on() {
         for auto in [None, Some(Outcome::Scroll)] {
             let mut s = session(Options {
-                picker: true,
                 auto,
                 ..Options::default()
             });
+            s.control(Control::Picker);
             assert_eq!(s.press(pt(5, 6), NONE), Step::Stay);
             s.moved(pt(60, 40), NONE);
             assert_eq!(s.release(), auto.map_or(Step::Stay, Step::Done));
-            assert!(s.sel.confirmed());
-            assert!(s.prefs().picker, "the setting stays as it was");
+            assert!(s.sel.confirmed() && !s.pen.picker);
         }
     }
 

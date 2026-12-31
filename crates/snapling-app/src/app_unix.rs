@@ -876,6 +876,8 @@ pub fn settings_hooks() -> crate::settings::Hooks {
         autostart_blocked: || false,
         snipping_owns: || false,
         free_printscreen: || Ok(()),
+        snip_trouble: || None,
+        turn_snip: |_| Ok(()),
         models: models_dir(),
         can_update: can_update(),
         gallery: history_hooks,

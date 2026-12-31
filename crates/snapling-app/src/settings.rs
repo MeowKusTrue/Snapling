@@ -258,6 +258,9 @@ pub struct Hooks {
     /// Windows gives PrtScn to its own screen capture.
     pub snipping_owns: fn() -> bool,
     pub free_printscreen: fn() -> Result<(), String>,
+    /// Win+Shift+S: `Some(true)` it hangs, `Some(false)` it is off with nothing wrong.
+    pub snip_trouble: fn() -> Option<bool>,
+    pub turn_snip: fn(bool) -> Result<(), String>,
     pub models: PathBuf,
     /// Only installations with a supported replacement mechanism can self-update.
     pub can_update: bool,
@@ -576,6 +579,7 @@ struct Settings {
     panel_width: f32,
     welcome: bool,
     autostart: bool,
+    snip: Option<bool>,
     /// Action being recorded, since when, and whether the window has had focus since.
     recording: Option<(Action, std::time::Instant, bool)>,
     /// Why the last pressed combo was refused.
@@ -737,6 +741,7 @@ impl Settings {
                 error: String::new(),
             },
             autostart: (hooks.autostart)(),
+            snip: (hooks.snip_trouble)(),
             proxies: (hooks.get_proxies)(),
             key: (Online::Off, false, String::new()),
             secret: (UploadHost::Off, false, String::new()),
@@ -2694,6 +2699,7 @@ impl Settings {
     fn hotkeys(&mut self, ui: &mut egui::Ui) {
         let p = ui::pal(ui.ctx());
         self.snipping_card(ui);
+        self.snip_card(ui);
         #[cfg(target_os = "linux")]
         if snapling_unix::kde_wayland() {
             ui.label(t(
@@ -2820,6 +2826,47 @@ impl Settings {
             });
     }
 
+    /// Win+Shift+S without the Snipping Tool behind it hangs the mouse.
+    fn snip_card(&mut self, ui: &mut egui::Ui) {
+        let Some(hangs) = self.snip else { return };
+        // Off by the user's own hand, not by ours.
+        if !hangs && !self.cfg.ui.asked_snip {
+            return;
+        }
+        let p = ui::pal(ui.ctx());
+        let (text, button) = if hangs {
+            (
+                n(
+                    "Win+Shift+S может подвесить мышь на 2 минуты: в Windows нет приложения «Ножницы». \
+                 Вместе с этим сочетанием отключится поиск по Win+S. Подействует после перезагрузки.",
+                ),
+                n("Отключить Win+Shift+S"),
+            )
+        } else {
+            (
+                n(
+                    "Win+Shift+S и Win+S отключены в Windows. Возврат подействует после перезагрузки.",
+                ),
+                n("Вернуть"),
+            )
+        };
+        Frame::new()
+            .fill(p.warn_bg)
+            .corner_radius(14)
+            .inner_margin(14)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 10.0;
+                ui.label(RichText::new(t(text)).color(p.warn));
+                if ui::tone(ui, t(button), None, 34.0).clicked() {
+                    if let Err(e) = (self.hooks.turn_snip)(hangs) {
+                        self.store.error = e;
+                    }
+                    self.snip = (self.hooks.snip_trouble)();
+                }
+            });
+    }
+
     /// First run: what matters before the first shot, on one screen.
     fn welcome(&mut self, ui: &mut egui::Ui) {
         let p = ui::pal(ui.ctx());
@@ -2839,6 +2886,7 @@ impl Settings {
         let (clicked, combo) = card(ui, |ui| self.hotkey_row(ui, a, &problems));
         self.hotkey_pressed(clicked.then_some(a), combo.map(|c| (a, c)));
         self.snipping_card(ui);
+        self.snip_card(ui);
         caption(ui, t("Папка снимков"));
         self.folder_card(ui);
         card(ui, |ui| {

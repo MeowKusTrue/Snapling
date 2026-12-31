@@ -276,8 +276,7 @@ unsafe fn session_pids() -> windows::core::Result<Vec<u32>> {
     }
 }
 
-/// Process loopback exists from Windows 10 build 19041.
-fn process_loopback_supported() -> bool {
+pub(crate) fn windows_build() -> u32 {
     #[link(name = "ntdll")]
     unsafe extern "system" {
         fn RtlGetVersion(info: *mut OSVERSIONINFOW) -> i32;
@@ -287,7 +286,12 @@ fn process_loopback_supported() -> bool {
         ..Default::default()
     };
     unsafe { RtlGetVersion(&mut v) };
-    v.dwBuildNumber >= 19041
+    v.dwBuildNumber
+}
+
+/// Process loopback exists from Windows 10 build 19041.
+fn process_loopback_supported() -> bool {
+    windows_build() >= 19041
 }
 
 #[implement(IActivateAudioInterfaceCompletionHandler, IAgileObject)]

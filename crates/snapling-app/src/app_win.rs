@@ -1538,6 +1538,8 @@ pub fn settings_hooks() -> crate::settings::Hooks {
         autostart_blocked: snapling_win::autostart_blocked,
         snipping_owns: snapling_win::snipping_owns_printscreen,
         free_printscreen: snapling_win::free_printscreen,
+        snip_trouble: snapling_win::snip::trouble,
+        turn_snip: snapling_win::snip::turn,
         models: models_dir(),
         can_update: true,
         gallery: history_hooks,
@@ -3243,6 +3245,24 @@ fn take_printscreen() -> bool {
         .is_ok()
 }
 
+/// Offered once ever; the hotkey settings keep the same offer.
+fn offer_snip_off(path: &Path) {
+    if snapling_win::snip::trouble() != Some(true) {
+        return;
+    }
+    if let Err(e) = Config::update(path, "ui", "asked_snip", true) {
+        return warn!("asked_snip: {e}");
+    }
+    let yes = snapling_win::ask(t(
+        "Win+Shift+S может подвесить мышь на 2 минуты: в Windows нет приложения «Ножницы». \
+         Отключить это сочетание? Вместе с ним отключится поиск по Win+S. Подействует после \
+         перезагрузки.",
+    ));
+    if yes && let Err(e) = snapling_win::snip::turn(true) {
+        snapling_win::warn(&e);
+    }
+}
+
 fn report(problems: &[String]) {
     if REPORTED.with(|r| r.replace(problems.to_vec())) == problems {
         return;
@@ -3533,6 +3553,8 @@ fn tray() {
         if let Err(e) = Config::update(&cfg_path, "ui", "welcomed", true) {
             warn!("welcome: {e}");
         }
+    } else if !cfg.ui.asked_snip {
+        offer_snip_off(&cfg_path);
     }
 
     snapling_win::watch_show();

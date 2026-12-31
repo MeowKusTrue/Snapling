@@ -287,6 +287,8 @@ nav_side = "left"
 panel_width = 960
 # Экран приветствия уже показан.
 welcomed = false
+# Отключить зависающее Win+Shift+S уже предложено.
+asked_snip = false
 "#;
 
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
@@ -805,6 +807,8 @@ pub struct Ui {
     pub nav_side: PanelSide,
     pub panel_width: u32,
     pub welcomed: bool,
+    /// Turning off a hanging Win+Shift+S has been offered.
+    pub asked_snip: bool,
     /// Asks GitHub for a new version at start and offers to install it. Off: nothing leaves the
     /// machine unasked.
     pub check_updates: bool,
@@ -824,6 +828,7 @@ impl Default for Ui {
             nav_side: PanelSide::Left,
             panel_width: 960,
             welcomed: false,
+            asked_snip: false,
             check_updates: true,
             update_mode: UpdateMode::default(),
             auto_update: false,

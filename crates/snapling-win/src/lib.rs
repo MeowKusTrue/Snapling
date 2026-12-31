@@ -79,6 +79,7 @@ pub mod record;
 pub mod replay;
 pub mod replay_ui;
 pub mod secret;
+pub mod snip;
 pub mod spelling;
 mod studio_log;
 pub mod studio_render;

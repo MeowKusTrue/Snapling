@@ -118,23 +118,27 @@ impl Work {
     }
 
     /// The work of another video under the same name is ignored, a broken file is put aside as
-    /// `.bad`.
-    pub fn load(video: &Path, duration: f64) -> Option<Self> {
+    /// `.bad`. An error means there is work that must not be written over.
+    pub fn load(video: &Path, duration: f64) -> std::io::Result<Option<Self>> {
         let path = work_path(video);
-        let text = std::fs::read(&path).ok()?;
+        let text = match std::fs::read(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
         let v = serde_json::from_slice::<Value>(&text).ok();
         if v.as_ref()
             .is_some_and(|v| v.is_object() && !Self::ours(v, duration, bytes(video)))
         {
-            return None;
+            return Ok(None);
         }
         let work = v.and_then(|v| Self::from_json(&v, duration, last_look()));
         if work.is_none() {
             let mut bad = path.clone().into_os_string();
             bad.push(".bad");
-            let _ = std::fs::rename(&path, bad);
+            std::fs::rename(&path, bad)?;
         }
-        work
+        Ok(work)
     }
 
     /// Whole or not at all.
@@ -495,6 +499,18 @@ mod tests {
         let short = Work::from_json(&v, 4.0, Look::default()).unwrap();
         assert_eq!(short.edit.out_s, 4.0);
         assert!(Work::from_json(&json!({}), 4.0, Look::default()).is_none());
+    }
+
+    #[test]
+    fn work_that_cannot_be_read_is_not_missing() {
+        let dir = std::env::temp_dir().join(format!("snapling-work-{}", std::process::id()));
+        let video = dir.join("a.mp4");
+        // A folder in place of the file: it is there and does not read.
+        std::fs::create_dir_all(work_path(&video)).unwrap();
+        let blocked = Work::load(&video, 5.0).is_err();
+        let missing = matches!(Work::load(&dir.join("b.mp4"), 5.0), Ok(None));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(blocked && missing);
     }
 
     #[test]

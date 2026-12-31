@@ -236,30 +236,46 @@ fn build(face: Face, text: &str) -> Shape {
         Face::Semi => include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf"),
         Face::Mono => include_bytes!("../../../assets/fonts/JetBrainsMono-SemiBold.ttf"),
     };
-    let own = FontRef::try_from_slice(bytes).expect("bundled font");
-    let has = |f: &FontRef<'_>| text.chars().all(|c| f.glyph_id(c).0 != 0);
-    // ponytail: the whole word changes font, mix fonts inside a word if that ever looks wrong.
-    let font = if has(&own) {
-        own
-    } else {
-        [
+    // Marks that only join or colour emoji.
+    let chars: Vec<char> = text
+        .chars()
+        .filter(|c| !matches!(c, '\u{FE0F}' | '\u{200D}'))
+        .collect();
+    let mut fonts = vec![FontRef::try_from_slice(bytes).expect("bundled font")];
+    let has = |f: &FontRef<'_>| chars.iter().all(|&c| f.glyph_id(c).0 != 0);
+    if !has(&fonts[0]) {
+        let more = [
             "Segoe UI",
             "Noto Sans",
             "Microsoft YaHei",
             "Noto Sans CJK SC",
-        ]
-        .into_iter()
-        .filter_map(crate::fonts::font)
-        .find(has)
-        .unwrap_or(own)
-    };
-    // ab_glyph sizes a font by its height, not by its em.
-    let px = UNIT * font.height_unscaled() / font.units_per_em().unwrap_or(1000.0);
-    let ascent = font.ascent_unscaled() / font.height_unscaled() * px;
-    let fill = text_path_in(&font, text, Pt { x: 0.0, y: -ascent }, px);
+        ];
+        fonts.extend(more.into_iter().filter_map(crate::fonts::font));
+        // One font for the whole word when there is such a font.
+        if let Some(i) = fonts.iter().position(has) {
+            fonts.swap(0, i);
+        }
+        let emoji = ["Segoe UI Emoji", "Noto Emoji"];
+        fonts.extend(emoji.into_iter().filter_map(crate::fonts::font));
+    }
+    let pick = |c: char| fonts.iter().position(|f| f.glyph_id(c).0 != 0).unwrap_or(0);
+    let mut all = PathBuilder::new();
+    let mut x = 0.0;
+    for run in chars.chunk_by(|a, b| pick(*a) == pick(*b)) {
+        let font = &fonts[pick(run[0])];
+        let run: String = run.iter().collect();
+        // ab_glyph sizes a font by its height, not by its em.
+        let px = UNIT * font.height_unscaled() / font.units_per_em().unwrap_or(1000.0);
+        let ascent = font.ascent_unscaled() / font.height_unscaled() * px;
+        if let Some(p) = text_path_in(font, &run, Pt { x, y: -ascent }, px) {
+            all.push_path(&p);
+        }
+        x += text_size_in(font, &run, px).0;
+    }
+    let fill = all.finish();
     let grow = |em: f32| fill.as_ref().and_then(|p| stroked(p, em));
     Shape {
-        w: text_size_in(&font, text, px).0 / UNIT,
+        w: x / UNIT,
         halo: [grow(0.34), grow(0.2), grow(0.08)],
         edge: grow(0.2),
         fill,
@@ -1393,6 +1409,27 @@ mod tests {
         assert_eq!(got[..2], [w[0].clone(), word(0.5, 0.7, "можно")]);
         assert_eq!(got[2..], w[3..]);
         assert!(kept(&w, &[(0.1, 0.5)]).is_empty());
+    }
+
+    #[test]
+    fn emoji_marks_take_no_room() {
+        let w = |text| build(Face::Extra, text).w;
+        assert_eq!(w("да\u{FE0F}\u{200D}"), w("да"));
+        assert_eq!(w("\u{FE0F}"), 0.0);
+    }
+
+    #[test]
+    fn emoji_come_from_an_emoji_font() {
+        let known = ["Segoe UI Emoji", "Noto Emoji"];
+        if !known.iter().any(|f| crate::fonts::font(f).is_some()) {
+            return;
+        }
+        let of = |text| build(Face::Extra, text);
+        let (fire, word) = (of("\u{1F525}"), of("да\u{1F525}"));
+        // A character of private use has no glyph anywhere.
+        let bounds = |s: &Shape| s.fill.as_ref().map(Path::bounds);
+        assert_ne!(bounds(&fire), bounds(&of("\u{10FFFD}")));
+        assert!((word.w - of("да").w - fire.w).abs() < 1e-3);
     }
 
     #[test]

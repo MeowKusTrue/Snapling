@@ -448,6 +448,7 @@ fn run(rec: Record, rep: ReplayCfg, job: Job, notify: u32) {
             return give_up(t("для повтора нужен аппаратный видеокодер").to_string());
         }
         locked(&ring).clear();
+        crate::replay_ui::RESTARTED.store(true, Ordering::Relaxed);
         if transient(&why) {
             if !pause(&flags) {
                 break;

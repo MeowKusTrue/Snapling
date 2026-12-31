@@ -438,7 +438,8 @@ pub fn add_at(segs: &mut Vec<Seg>, at: f64, duration: f64) {
     *segs = merge(std::mem::take(segs), duration);
 }
 
-/// Moves one edge of piece `i` to `to`, not past its neighbours or closer than `MIN`.
+/// Moves one edge of piece `i` to `to`, not past its neighbours or closer than `MIN`;
+/// a piece already shorter than that is not stretched.
 pub fn set_edge(segs: &mut [Seg], i: usize, start_edge: bool, to: f64, duration: f64) {
     let (lo, hi) = (
         if i == 0 { 0.0 } else { segs[i - 1].end },
@@ -446,9 +447,9 @@ pub fn set_edge(segs: &mut [Seg], i: usize, start_edge: bool, to: f64, duration:
     );
     let s = &mut segs[i];
     if start_edge {
-        s.start = to.clamp(lo, (s.end - MIN).max(lo));
+        s.start = to.clamp(lo, (s.end - MIN).max(s.start).max(lo));
     } else {
-        s.end = to.clamp((s.start + MIN).min(hi), hi);
+        s.end = to.clamp((s.start + MIN).min(s.end).min(hi), hi);
     }
 }
 
@@ -670,6 +671,21 @@ mod tests {
         assert_eq!(v[1].end, 10.0);
         set_edge(&mut v, 0, true, -3.0, 20.0);
         assert_eq!(v[0].start, 0.0);
+    }
+
+    #[test]
+    fn a_short_piece_is_not_stretched() {
+        let was = Seg {
+            start: 2.0,
+            end: 2.2,
+        };
+        let mut v = vec![was];
+        set_edge(&mut v, 0, true, 2.0, 20.0);
+        set_edge(&mut v, 0, false, 2.2, 20.0);
+        set_edge(&mut v, 0, true, 2.1, 20.0);
+        assert_eq!(v, [was]);
+        set_edge(&mut v, 0, false, 3.0, 20.0);
+        assert_eq!(v[0].end, 3.0);
     }
 
     #[test]

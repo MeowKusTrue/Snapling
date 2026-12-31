@@ -104,6 +104,8 @@ pub struct Timeline {
     /// The first second in sight.
     from: f64,
     drag: Option<Drag>,
+    /// The second the drag began at and the edge it took.
+    grab: (f64, f64),
     thumbs: Thumbs,
     cards: Cards,
 }
@@ -155,6 +157,11 @@ fn lines(words: &[Word], per: u32) -> Vec<(Range<usize>, Seg)> {
             (r, seg)
         })
         .collect()
+}
+
+/// Where a grabbed edge goes with the mouse at `at`: exactly where it was until the mouse moves.
+fn pulled((from, edge): (f64, f64), at: f64) -> f64 {
+    edge + (at - from)
 }
 
 /// The words of a line moved and stretched from `a` to `b`.
@@ -337,6 +344,7 @@ impl Timeline {
             zoom: 1.0,
             from: 0.0,
             drag: None,
+            grab: (0.0, 0.0),
             thumbs: Thumbs::start(src, seconds, ctx),
             cards: Cards::start(src.to_path_buf(), ctx.clone()),
         }
@@ -397,7 +405,8 @@ impl Timeline {
         self.from = self.from.clamp(0.0, dur - span);
         let from = self.from;
         let x = move |s: f64| rect.left() + ((s - from) / span * wide) as f32;
-        let sec = move |px: f32| (from + f64::from(px - rect.left()) / wide * span).clamp(0.0, dur);
+        let raw = move |px: f32| from + f64::from(px - rect.left()) / wide * span;
+        let sec = move |px: f32| raw(px).clamp(0.0, dur);
         let lane = |n: f32| {
             let top = rect.top() + STRIP + STRIP_H + GAP + n * (LANE_H + GAP);
             Rect::from_min_size(pos2(rect.left(), top), vec2(rect.width(), LANE_H))
@@ -477,6 +486,23 @@ impl Timeline {
             if m.y >= strip.top() {
                 self.pick = under.0;
             }
+            let held = match under.0 {
+                Pick::Piece(i) => pieces.get(i).copied(),
+                Pick::Zoom(i) => zooms.get(i).copied(),
+                Pick::Line(w) => said.iter().find(|l| l.0.start == w).map(|l| l.1),
+                Pick::Music => tune,
+                Pick::Blur(i) => areas.get(i).copied(),
+                Pick::None => None,
+            };
+            let at = raw(m.x);
+            let edge = held.map_or(at, |s| {
+                if under.1 == Some(false) {
+                    s.end
+                } else {
+                    s.start
+                }
+            });
+            self.grab = (at, edge);
             self.drag = Some(match under {
                 (Pick::Piece(i), Some(start)) => Drag::Piece(i, start),
                 (Pick::Zoom(i), Some(start)) => Drag::Zoom(i, start),
@@ -506,11 +532,12 @@ impl Timeline {
         }
         if let (Some(drag), Some(m)) = (&self.drag, mouse) {
             let at = sec(m.x);
+            let edge_to = pulled(self.grab, raw(m.x));
             match drag {
                 Drag::Head => seek = Some(at),
                 Drag::Piece(i, start) if *i < pieces.len() => {
                     let mut v = pieces.clone();
-                    studio::set_edge(&mut v, *i, *start, at, dur);
+                    studio::set_edge(&mut v, *i, *start, edge_to, dur);
                     if v != pieces {
                         keep_only(edit, &v);
                     }
@@ -519,7 +546,7 @@ impl Timeline {
                     if let Some(s) = studio.as_mut()
                         && *i < s.segs.len()
                     {
-                        studio::set_edge(&mut s.segs, *i, *start, at, dur);
+                        studio::set_edge(&mut s.segs, *i, *start, edge_to, dur);
                     }
                 }
                 Drag::Block(i, held) => {
@@ -551,12 +578,14 @@ impl Timeline {
                         let hi = s.words.get(range.end).map_or(dur, |w| w.start).max(a.end);
                         let mut b = a;
                         if *start {
-                            b.start = at.clamp(lo, (a.end - 0.2).max(lo));
+                            b.start = edge_to.clamp(lo, (a.end - 0.2).max(a.start));
                         } else {
-                            b.end = at.clamp((a.start + 0.2).min(hi), hi);
+                            b.end = edge_to.clamp((a.start + 0.2).min(a.end), hi);
                         }
                         let mut now = was.clone();
-                        retime(&mut now, a, b);
+                        if b != a {
+                            retime(&mut now, a, b);
+                        }
                         s.words[range.clone()].clone_from_slice(&now);
                     }
                 }
@@ -566,16 +595,17 @@ impl Timeline {
                         if let Some(now) = &mut s.mix.music {
                             let ranges = edit.keep_ranges();
                             let out = |t| out_second(t, &ranges, edit.speed.max(0.1));
-                            place_music(now, was, *edge, at, *held, (dur, len), out);
+                            let to = if edge.is_some() { edge_to } else { at };
+                            place_music(now, was, *edge, to, *held, (dur, len), out);
                         }
                     }
                 }
                 Drag::Blur(i, start) => {
                     if let Some(a) = blurs.get_mut(*i) {
                         if *start {
-                            a.start = at.min(a.end - 0.2).max(0.0);
+                            a.start = edge_to.min((a.end - 0.2).max(a.start)).max(0.0);
                         } else {
-                            a.end = at.max(a.start + 0.2).min(dur);
+                            a.end = edge_to.max((a.start + 0.2).min(a.end)).min(dur);
                         }
                     }
                 }
@@ -1046,6 +1076,18 @@ mod tests {
         assert_eq!(edge_at(&v, 4.95, 0.02), Some((0, false)));
         assert_eq!(edge_at(&v, 5.05, 0.02), Some((1, true)));
         assert_eq!(edge_at(&v, 2.5, 0.02), None);
+    }
+
+    #[test]
+    fn a_click_beside_an_edge_leaves_it() {
+        let was = segs(&[(0.0, 5.1), (7.3, 10.0)]);
+        let at = 7.3 + 4.7;
+        let grab = (at, was[1].start);
+        let mut v = was.clone();
+        studio::set_edge(&mut v, 1, true, pulled(grab, at), 20.0);
+        assert!(v == was);
+        studio::set_edge(&mut v, 1, true, pulled(grab, at + 1.0), 20.0);
+        assert!((v[1].start - 8.3).abs() < 1e-9);
     }
 
     #[test]

@@ -740,11 +740,11 @@ pub fn run_tray() {
     if let Ok(old) = history::prune(&history_file(), &now, cfg.history.keep_days)
         && cfg.history.delete_files
     {
-        let files: Vec<&str> = old
+        let files: Vec<String> = old
             .iter()
-            .map(|e| e.path.as_str())
-            .filter(|p| !p.is_empty())
+            .flat_map(|e| history::files_of(Path::new(&e.path)))
             .collect();
+        let files: Vec<&str> = files.iter().map(String::as_str).collect();
         unix::to_trash(&files);
     }
     if !cfg.ui.welcomed {
@@ -917,7 +917,7 @@ pub fn history_hooks() -> crate::history_ui::Hooks {
         copy_file: unix::copy_file,
         drag_file: None,
         edit: |path, _| {
-            if let Some(saved) = snapling_core::project::find(path) {
+            if let Some(saved) = snapling_core::project::current(path) {
                 return spawn_self("--edit", &saved);
             }
             let (bgra, width, height) = storage::load_bgra(path)?;

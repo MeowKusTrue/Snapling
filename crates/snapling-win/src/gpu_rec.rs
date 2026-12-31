@@ -748,7 +748,7 @@ pub(crate) fn record(
         _ => None,
     };
 
-    let lag = Duration::from_millis(150);
+    let lag = crate::audio::LAG;
     let step_ns = 1_000_000_000 / u64::from(fps);
     let ticks = 10_000_000 / u64::from(fps);
     let limit = (rec.max_seconds > 0).then(|| Duration::from_secs(u64::from(rec.max_seconds)));
@@ -768,8 +768,12 @@ pub(crate) fn record(
     let step = Duration::from_nanos(step_ns);
     let mut stepped = begin;
     loop {
+        let before = held;
         if skip_sleep(&mut stepped, &mut held, step, mix) {
             last_ok = stepped;
+            if matches!(dest, Dest::File(_)) {
+                crate::record::note_sleep(held - before);
+            }
         }
         if stop.load(Ordering::Relaxed) || limit.is_some_and(|l| begin.elapsed() - held >= l) {
             break;
@@ -778,6 +782,12 @@ pub(crate) fn record(
             let from = Instant::now();
             if let Some(l) = &log {
                 l.pause(true);
+            }
+            // What is still on its way belongs before the pause.
+            if let Err(e) = mp4.catch_up(mix, (from - begin).saturating_sub(held), Duration::ZERO) {
+                stopped = Some(e);
+                fault = true;
+                break;
             }
             while paused.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
                 let _ = gpu.poll();
@@ -812,8 +822,12 @@ pub(crate) fn record(
             std::thread::sleep(wait);
         }
         // Most of the time goes into that wait, so most sleeps of the PC land there.
+        let before = held;
         if skip_sleep(&mut stepped, &mut held, step, mix) {
             last_ok = stepped;
+            if matches!(dest, Dest::File(_)) {
+                crate::record::note_sleep(held - before);
+            }
         }
         let active = (begin.elapsed()).saturating_sub(held);
         let n = (active.as_nanos() as u64 / step_ns).max(next);
@@ -910,6 +924,9 @@ pub(crate) fn record(
     {
         cam_note = Some(format!("webcam file: {e}"));
     }
+    if stats.written == 0 && stopped.is_none() {
+        return Err(Fail::Late(crate::record::EMPTY.to_string()));
+    }
     let sound = if fault {
         Ok(())
     } else {
@@ -920,7 +937,7 @@ pub(crate) fn record(
     }
     if stats.written == 0 {
         return Err(Fail::Late(
-            stopped.unwrap_or_else(|| t("запись оборвалась").to_string()),
+            stopped.unwrap_or_else(|| crate::record::EMPTY.to_string()),
         ));
     }
     let bgra = gpu.readback().unwrap_or_else(|e| {

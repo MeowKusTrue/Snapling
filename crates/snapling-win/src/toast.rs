@@ -231,11 +231,14 @@ fn show_work(
     }
     let sub: String = sub.chars().take(200).collect();
     let working = |k: ToastKind| matches!(k, ToastKind::Progress { .. });
-    let old = STATE.take().filter(|s| working(s.kind));
+    // A shot that did not get to the clipboard may live nowhere else.
+    let old = STATE.take().filter(|s| {
+        working(s.kind) || s.kind == ToastKind::NotCopied && kind != ToastKind::NotCopied
+    });
     PARKED.with_borrow_mut(|p| {
         p.extend(old);
         if working(kind) {
-            p.retain(|s| s.work != work);
+            p.retain(|s| s.work != work || !working(s.kind));
         }
     });
     // Undoes `warn_recording`.
@@ -285,7 +288,9 @@ fn resume(hwnd: HWND) {
 
 /// The work is over: its card goes, shown or covered.
 pub fn progress_done(work: Work) {
-    PARKED.with_borrow_mut(|p| p.retain(|s| s.work != work));
+    PARKED.with_borrow_mut(|p| {
+        p.retain(|s| s.work != work || s.kind == ToastKind::NotCopied);
+    });
     let shown = STATE.with_borrow(|s| {
         s.as_ref()
             .is_some_and(|s| s.work == work && matches!(s.kind, ToastKind::Progress { .. }))

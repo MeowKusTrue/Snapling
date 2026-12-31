@@ -542,9 +542,10 @@ fn pictures(
                 (px, w, h)
             }),
         };
+        // A long shot may be over the limit of the GPU.
         let img = px
             .ok()
-            .map(|(px, w, h)| ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px));
+            .map(|(px, w, h)| crate::editor::texture_image(&ctx, &px, w as usize, h as usize));
         if tx.send((path, img, secs)).is_err() {
             return;
         }
@@ -1081,13 +1082,7 @@ impl History {
                 .map(|()| t("Путь скопирован").to_string()),
             Act::Trash(i) => {
                 let file = PathBuf::from(&self.entries[i].path);
-                let mut all = vec![file.clone(), snapling_core::project::path_for(&file)];
-                all.extend(snapling_core::studio::side_files(&file));
-                let all: Vec<String> = all
-                    .iter()
-                    .filter(|p| p.is_file())
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .collect();
+                let all = history::files_of(&file);
                 let gone = if all.is_empty() {
                     Ok(())
                 } else {

@@ -378,9 +378,11 @@ impl Cutter {
     fn new(ctx: &egui::Context, src: PathBuf, info: (f64, u32), video: (u32, u32)) -> Self {
         let (seconds, fps) = info;
         let work = Work::load(&src, seconds);
+        let blocked = work.is_err();
+        let work = work.unwrap_or_default();
         let mut bad = studio::work_path(&src).into_os_string();
         bad.push(".bad");
-        let unread = !studio::work_path(&src).is_file() && Path::new(&bad).is_file();
+        let unread = blocked || !studio::work_path(&src).is_file() && Path::new(&bad).is_file();
         let studio = StudioUi::load(&src, seconds, work.as_ref(), ctx);
         let cam = studio.as_ref().and_then(|s| s.cam.clone());
         let (ask, frames) = preview_thread(src.clone(), cam, ctx.clone());

@@ -652,6 +652,9 @@ impl Editor {
         if let Some(next) = annotate::image_op(&self.base, &self.history.doc, op) {
             self.history.change(|d| *d = next);
             self.image_changed();
+        } else {
+            self.failed = true;
+            self.status = t("Не получилось: картинка слишком большая").into();
         }
     }
 
@@ -897,7 +900,12 @@ impl Editor {
 
     /// Unsaved changes: a small menu grown from the button that asked to close.
     fn close_modal(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.viewport().close_requested()) && !self.leaving && self.unsaved() {
+        let closing = ctx.input(|i| i.viewport().close_requested()) && !self.leaving;
+        if closing && !self.unsaved() && self.saving.is_some() {
+            // It may still fail: the window goes once the file is there.
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.close_after_save = true;
+        } else if closing && self.unsaved() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             // The cross and Alt+F4: under the cross.
             let corner = Pos2::new(ctx.content_rect().right() - 8.0, 48.0);
@@ -1048,6 +1056,8 @@ impl Editor {
         self.commit_text();
         self.styling = false;
         self.picture_tab = false;
+        // A crop being dragged must not become a blur.
+        self.drag = None;
         self.tool = tool;
         self.picked = None;
         self.eyedrop = false;

@@ -53,6 +53,7 @@ pub fn layout(sc: &Scene<'_>) -> Layout {
             } else {
                 sel.bottom() as f32 - th - gap
             };
+            let y = y.min(mon.bottom() as f32 - th - gap);
             let bar = r(x, y, tw, th);
             let mut bx = x + BAR_PAD * s;
             let by = y + BAR_PAD * s;

@@ -171,6 +171,10 @@ pub fn set_paused(on: bool) {
     render_pill();
 }
 
+pub fn slept(time: std::time::Duration) {
+    BEGIN.set(BEGIN.get().map(|b| b + time));
+}
+
 pub fn began(at: Instant) {
     if PAUSED.get().is_none() {
         BEGIN.set(Some(at));

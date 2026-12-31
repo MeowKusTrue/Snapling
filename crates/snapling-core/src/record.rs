@@ -23,6 +23,8 @@ pub struct GifWriter<W: Write = BufWriter<File>> {
     colors: u16,
     slack: u8,
     speed: i32,
+    /// Milliseconds the frames so far fell short of (or, below 0, ran over).
+    late: i64,
     /// RGBA painted so far, before the color reduction.
     shown: Vec<u8>,
 }
@@ -76,6 +78,7 @@ impl<W: Write> GifWriter<W> {
             colors: step.colors,
             slack: step.slack,
             speed,
+            late: 0,
             shown: Vec::new(),
         })
     }
@@ -94,8 +97,12 @@ impl<W: Write> GifWriter<W> {
         }
         let (x, y, fw, fh) = self.changed(&mut rgba);
         let (buffer, palette, clear) = reduce(&rgba, self.colors, self.speed);
+        // GIF counts in hundredths: what rounding took goes to the next frame.
+        let due = i64::from(ms) + self.late;
+        let delay = ((due + 5) / 10).clamp(2, i64::from(u16::MAX)) as u16;
+        self.late = due - i64::from(delay) * 10;
         let frame = gif::Frame {
-            delay: ((ms + 5) / 10).clamp(2, u32::from(u16::MAX)) as u16,
+            delay,
             dispose: gif::DisposalMethod::Keep,
             transparent: clear,
             left: x as u16,
@@ -572,6 +579,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_gif_runs_as_long_as_it_was_recorded() {
+        use image::AnimationDecoder;
+        let mut out = Vec::new();
+        let step = crate::export::GIF_STEPS[0];
+        let mut g = GifWriter::over(&mut out, (8, 8), (8, 8), &step, 10).unwrap();
+        for i in 0..60u8 {
+            g.push(&[i * 4, 0, 0, 255].repeat(64), 33).unwrap();
+        }
+        drop(g);
+        let gif = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(out)).unwrap();
+        let ms: u32 = gif
+            .into_frames()
+            .map(|f| f.unwrap().delay().numer_denom_ms().0)
+            .sum();
+        assert!(ms.abs_diff(60 * 33) <= 10, "{ms}");
     }
 
     #[test]

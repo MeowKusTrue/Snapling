@@ -6,6 +6,16 @@ use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::Path;
 
+/// The shot at `path` and what is kept beside it and has no use without it: all that exist.
+pub fn files_of(path: &Path) -> Vec<String> {
+    let mut all = vec![path.to_path_buf(), crate::project::path_for(path)];
+    all.extend(crate::studio::side_files(path));
+    all.iter()
+        .filter(|p| p.is_file())
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     /// Local time, `YYYY-MM-DDTHH:MM:SS`.

@@ -232,12 +232,17 @@ fn animate(hwnd: HWND) {
 
 static ANIMATING: AtomicBool = AtomicBool::new(false);
 /// A frame is posted and not drawn yet; a slow frame is skipped, not queued up.
+/// The buffer was emptied: its length counts from now.
+pub(crate) static RESTARTED: AtomicBool = AtomicBool::new(false);
 static FRAME_QUEUED: AtomicBool = AtomicBool::new(false);
 const WM_FRAME: u32 = WM_APP + 1;
 
 fn render() {
     let hwnd = HWND_BADGE.get();
     STATE.with_borrow_mut(|st| {
+        if RESTARTED.swap(false, Ordering::Relaxed) {
+            st.begin = st.begin.map(|_| Instant::now());
+        }
         if st.saved.is_some_and(|at| at.elapsed() > SAVED_FOR) {
             st.saved = None;
         }
@@ -370,6 +375,10 @@ pub fn taken_mb() -> u32 {
 
 /// The replay was saved: a tick on the badge for a moment.
 pub fn saved() {
+    // Hidden in the settings: the timer below would bring it back.
+    if STATE.with_borrow(|st| st.begin.is_none()) {
+        return;
+    }
     STATE.with_borrow_mut(|st| st.saved = Some(Instant::now()));
     let hwnd = HWND_BADGE.get();
     if !hwnd.is_invalid() {

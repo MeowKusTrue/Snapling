@@ -62,6 +62,18 @@ fn toolbar_flips_above_at_screen_bottom() {
 }
 
 #[test]
+fn toolbar_stays_on_screen_under_a_taller_selection() {
+    let sel = Rect {
+        left: 100,
+        top: 100,
+        width: 1600,
+        height: 1600,
+    };
+    let bar = layout(&scene(Some(sel), true)).toolbar.unwrap();
+    assert!(bar.bottom() <= 900, "{bar:?}");
+}
+
+#[test]
 fn hover_labels_fit_monitor_and_do_not_capture_clicks() {
     for scale in [1.0, 1.5, 2.0] {
         let mut sc = scene(

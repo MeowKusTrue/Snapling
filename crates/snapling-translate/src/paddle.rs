@@ -118,7 +118,42 @@ fn boxes(map: &[f32], w: usize, h: usize) -> Vec<Area> {
     out
 }
 
+/// Parts of a tall picture, top to bottom: where each starts and ends, and the lines it answers
+/// for. Shrunk as a whole its letters would be lost; a line on a seam is whole in one of two.
+fn strips(w: u32, h: u32) -> Vec<(std::ops::Range<u32>, std::ops::Range<u32>)> {
+    let tall = w.max(DET_LIMIT);
+    let half = tall / 32;
+    if h <= tall {
+        return vec![(0..h, 0..h)];
+    }
+    let mut out = Vec::new();
+    let (mut top, mut from) = (0, 0);
+    loop {
+        let end = (top + tall).min(h);
+        let to = if end == h { h } else { end - half };
+        out.push((top..end, from..to));
+        if end == h {
+            return out;
+        }
+        (top, from) = (to - half, to);
+    }
+}
+
 fn detect(det: &mut Session, bgra: &[u8], w: u32, h: u32) -> Result<Vec<Area>, String> {
+    let row = w as usize * 4;
+    let mut out = Vec::new();
+    for (part, own) in strips(w, h) {
+        let px = &bgra[part.start as usize * row..part.end as usize * row];
+        let found = detect_part(det, px, w, part.end - part.start)?;
+        out.extend(found.into_iter().filter_map(|b| {
+            let y = b.y + part.start;
+            own.contains(&(y + b.h / 2)).then_some(Area { y, ..b })
+        }));
+    }
+    Ok(out)
+}
+
+fn detect_part(det: &mut Session, bgra: &[u8], w: u32, h: u32) -> Result<Vec<Area>, String> {
     let k = (DET_LIMIT as f32 / w.max(h) as f32).min(1.0);
     let side = |v: u32| (((v as f32 * k) / 32.0).round() as u32).max(1) * 32;
     let (dw, dh) = (side(w), side(h));
@@ -388,6 +423,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_tall_picture_is_read_in_parts() {
+        assert_eq!(strips(1200, 2000), [(0..2000, 0..2000)]);
+        for (w, h) in [(1200, 2561), (1200, 12_000), (3000, 32_000)] {
+            let all = strips(w, h);
+            assert_eq!((all[0].1.start, all[all.len() - 1].1.end), (0, h));
+            for pair in all.windows(2) {
+                assert_eq!(pair[0].1.end, pair[1].1.start);
+            }
+            for (i, (part, own)) in all.iter().enumerate() {
+                assert!(part.end - part.start <= w.max(DET_LIMIT) && own.start < own.end);
+                assert!(i == 0 || own.start - part.start >= 80);
+                assert!(part.end == h || part.end - own.end >= 80);
+            }
+        }
+    }
+
+    #[test]
     fn boxes_split_regions_and_drop_weak_ones() {
         let (w, h) = (40, 20);
         let mut map = vec![0.0; w * h];
@@ -453,6 +505,33 @@ mod tests {
             }
         }
         row[b.len()]
+    }
+
+    /// `SNAP_MODELS=<dir> cargo test --release -p snapling-translate long_shot_live -- --ignored`
+    #[test]
+    #[ignore]
+    fn long_shot_live() {
+        use snapling_core::annotate::{FontRef, Pixmap, Pt, text_path_in};
+        use tiny_skia::{Color, FillRule, Paint, Transform};
+        let models = std::path::PathBuf::from(std::env::var("SNAP_MODELS").expect("SNAP_MODELS"));
+        let font = FontRef::try_from_slice(snapling_scene::FONT_REGULAR).unwrap();
+        let (w, h) = (1200u32, 12_000u32);
+        let mut pm = Pixmap::new(w, h).unwrap();
+        pm.fill(Color::WHITE);
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(20, 20, 20, 255);
+        for i in 0..79 {
+            let at = Pt {
+                x: 40.0,
+                y: 30.0 + i as f32 * 151.0,
+            };
+            let path = text_path_in(&font, &format!("mail{i}@example.com"), at, 14.0).unwrap();
+            let id = Transform::identity();
+            pm.fill_path(&path, &paint, FillRule::Winding, id, None);
+        }
+        let found = recognize_boxes(&models, pm.data(), w, h, &|| false).unwrap();
+        let mails = snapling_core::private::find(&found).len();
+        assert_eq!((found.len(), mails), (79, 79));
     }
 
     /// `SNAP_MODELS=<dir> cargo test --release -p snapling-translate paddle_quality -- --ignored --nocapture`

@@ -725,8 +725,28 @@ fn delete_run_entry() -> Result<(), String> {
     }
 }
 
+/// The task is there, but was switched off in the Task Scheduler.
+fn task_off() -> bool {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const NO_WINDOW: u32 = 0x0800_0000;
+    Command::new("schtasks")
+        .args(["/Query", "/TN", TASK, "/XML"])
+        .creation_flags(NO_WINDOW)
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|o| o.status.success() && settings_off(&String::from_utf8_lossy(&o.stdout)))
+}
+
+/// A trigger has a switch of its own, so only the settings count.
+fn settings_off(xml: &str) -> bool {
+    xml.split_once("<Settings>")
+        .and_then(|(_, rest)| rest.split_once("</Settings>"))
+        .is_some_and(|(settings, _)| settings.contains("<Enabled>false</Enabled>"))
+}
+
 pub fn autostart() -> bool {
-    has_task() || (has_run_entry() && !autostart_blocked())
+    has_task() && !task_off() || (has_run_entry() && !autostart_blocked())
 }
 
 /// Keeps autostart on this exe after a move or an update, and moves a Run entry to the task.
@@ -734,6 +754,9 @@ pub fn autostart() -> bool {
 /// tray does not wait for `schtasks`.
 pub fn refresh_autostart() {
     std::thread::spawn(|| {
+        if task_off() {
+            return;
+        }
         let wanted = has_task() || (has_run_entry() && !autostart_blocked());
         if wanted && write_task().is_ok() {
             let _ = delete_run_entry();
@@ -1713,6 +1736,13 @@ mod tests {
 
     #[test]
     fn task_manager_off_state_is_an_odd_first_byte() {
+        let task = |on: bool| {
+            format!(
+                "<Enabled>{}</Enabled><Settings><Enabled>{on}</Enabled></Settings>",
+                !on
+            )
+        };
+        assert!(settings_off(&task(false)) && !settings_off(&task(true)));
         assert!(approved_off(&[3, 0, 0, 0]));
         assert!(!approved_off(&[2, 0, 0, 0]));
         assert!(!approved_off(&[]));

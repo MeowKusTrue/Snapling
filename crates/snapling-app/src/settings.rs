@@ -610,6 +610,10 @@ struct Settings {
     update_page: Option<String>,
     /// Installer to fetch, and the running download.
     update_setup: Option<(String, String)>,
+    #[cfg(windows)]
+    update_found: Option<snapling_translate::Release>,
+    /// Combos given up in this window: the tray may still hold them for a moment.
+    given_up: Vec<Hotkey>,
     installing: Option<Receiver<Result<(), String>>>,
     installed: Arc<Progress>,
 }
@@ -773,6 +777,9 @@ impl Settings {
             update_text: String::new(),
             update_page: None,
             update_setup: None,
+            #[cfg(windows)]
+            update_found: None,
+            given_up: Vec::new(),
             installing: None,
             installed: Arc::default(),
         }
@@ -799,10 +806,23 @@ impl Settings {
         let progress = self.installed.clone();
         let proxy = (self.hooks.get_proxies)();
         let run = self.hooks.run_update;
+        #[cfg(windows)]
+        let release = self.update_found.clone();
         std::thread::spawn(move || {
             let got =
                 snapling_translate::download_setup_with_proxy(&setup, &dir, &progress, &proxy)
-                    .and_then(|path| run(&path));
+                    .and_then(|path| {
+                        #[cfg(windows)]
+                        if let Some(r) = &release {
+                            crate::update_win::leave_news(r);
+                        }
+                        let done = run(&path);
+                        #[cfg(windows)]
+                        if done.is_err() {
+                            crate::update_win::drop_news();
+                        }
+                        done
+                    });
             let _ = tx.send(got);
             ctx.request_repaint();
         });
@@ -1817,7 +1837,7 @@ impl Settings {
                 "{combo} уже на действии «{0}»",
                 &[("combo", &combo), ("0", &other.title())],
             ))
-        } else if !(self.hooks.hotkey_free)(&hk) {
+        } else if !self.given_up.contains(&hk) && !(self.hooks.hotkey_free)(&hk) {
             Some(tf("{combo} занято другой программой", &[("combo", &combo)]))
         } else {
             None
@@ -1829,8 +1849,14 @@ impl Settings {
             ));
             return self.start_recording(action);
         }
+        self.give_up(action);
         self.cfg.hotkeys.set_combo(action, combo.clone());
         self.store.set("hotkeys", action.key(), combo);
+    }
+
+    fn give_up(&mut self, action: Action) {
+        self.given_up
+            .extend(Hotkey::parse(self.cfg.hotkeys.combo(action)));
     }
 
     /// One action with its combo; says whether the combo was pressed and the combo its cross or
@@ -2694,6 +2720,7 @@ impl Settings {
         }
         if let Some((a, combo)) = set {
             self.stop_recording();
+            self.give_up(a);
             self.cfg.hotkeys.set_combo(a, combo.clone());
             self.store.set("hotkeys", a.key(), combo);
         }
@@ -3546,6 +3573,10 @@ impl Settings {
                     let portable =
                         std::env::current_exe().is_ok_and(|e| crate::portable_dir(&e).is_some());
                     let r = if portable { r.for_portable() } else { r };
+                    #[cfg(windows)]
+                    {
+                        self.update_found = Some(r.clone());
+                    }
                     self.update_page = r
                         .page
                         .starts_with("https://github.com/MeowKusTrue/Snapling/releases/")

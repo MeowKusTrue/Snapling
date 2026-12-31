@@ -48,6 +48,19 @@ pub fn find(image: &Path) -> Option<PathBuf> {
     names(&old, image).then_some(old)
 }
 
+/// The project to edit `image` by; `None` also when another program changed the picture since:
+/// a save would put the old one over it.
+pub fn current(image: &Path) -> Option<PathBuf> {
+    let project = find(image)?;
+    let time = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    // The project is written right after its picture; a disk may keep even seconds only.
+    let slack = std::time::Duration::from_secs(5);
+    let newer = time(image)
+        .zip(time(&project))
+        .is_some_and(|(i, p)| i > p + slack);
+    (!newer).then_some(project)
+}
+
 /// Whether `path` is a Snapling project of `image`.
 fn names(path: &Path, image: &Path) -> bool {
     #[derive(Deserialize)]
@@ -400,6 +413,22 @@ mod tests {
         keep(&image, &base, "app", &Doc::default(), false).unwrap();
         assert!(path_for(&image).exists());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_picture_changed_elsewhere_is_opened_itself() {
+        let dir = std::env::temp_dir().join(format!("snapling-newer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("a.png");
+        std::fs::write(&image, "picture").unwrap();
+        std::fs::write(path_for(&image), "{}").unwrap();
+        assert_eq!(current(&image), Some(path_for(&image)));
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        let file = std::fs::File::options().write(true).open(&image).unwrap();
+        file.set_modified(later).unwrap();
+        assert_eq!(current(&image), None);
+        assert_eq!(crate::history::files_of(&image).len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

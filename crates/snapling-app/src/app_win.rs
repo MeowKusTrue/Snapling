@@ -971,12 +971,18 @@ thread_local! {
     /// Kept until they are on the disk: another card may take the place of theirs.
     static UNSAVED_HELD: RefCell<Vec<Unsaved>> = const { RefCell::new(Vec::new()) };
 }
+thread_local! {
+    /// The shots now on their way are old ones: they leave the clipboard alone.
+    static SAVING_AGAIN: Cell<bool> = const { Cell::new(false) };
+}
 /// The disk takes files again.
 static SAVE_WORKS: AtomicBool = AtomicBool::new(false);
 const UNSAVED_MAX: usize = 5;
 
 fn save_again() {
-    for s in UNSAVED_HELD.take() {
+    let held = UNSAVED_HELD.take();
+    SAVING_AGAIN.set(!held.is_empty());
+    for s in held {
         save_async(s.img, s.app, s.kind, s.slot);
     }
 }
@@ -990,7 +996,8 @@ fn poll_unsaved() {
     let failed = std::mem::take(&mut *UNSAVED.lock().unwrap_or_else(|e| e.into_inner()));
     let Some(last) = failed.last() else { return };
     play(Sound::Error);
-    let title = if copy(&last.img, Instant::now()) {
+    let again = SAVING_AGAIN.replace(false);
+    let title = if !again && copy(&last.img, Instant::now()) {
         t("Снимок не сохранился, но он в буфере")
     } else {
         t("Снимок не сохранился")
@@ -1725,7 +1732,7 @@ pub fn history_hooks() -> crate::history_ui::Hooks {
         copy_file: snapling_win::copy_file,
         drag_file: Some(snapling_win::drag_file),
         edit: |path, app| {
-            if let Some(saved) = snapling_core::project::find(path) {
+            if let Some(saved) = snapling_core::project::current(path) {
                 let exe = std::env::current_exe().map_err(|e| e.to_string())?;
                 let started = std::process::Command::new(exe)
                     .arg("--edit")
@@ -2685,7 +2692,8 @@ fn mark() {
     let rep = replay_running();
     if rep {
         MARKS_REPLAY.with_borrow_mut(|m| {
-            m.retain(|x| x.elapsed().as_secs() < 600);
+            // The longest replay.
+            m.retain(|x| x.elapsed().as_secs() < 1800);
             m.push(now);
         });
     }
@@ -3005,6 +3013,11 @@ fn finish_jobs() {
             Err(_) if discard => {
                 info!("recording cancelled");
                 play(Sound::Error);
+            }
+            Err(e) if e == snapling_win::record::EMPTY => {
+                info!("record: {e}");
+                play(Sound::Error);
+                notify_warn(t("Запись остановлена до первого кадра"), "");
             }
             Err(e) => {
                 error!("record: {e}");
@@ -3484,6 +3497,11 @@ fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
+/// Shots that are nowhere but in this process.
+pub(crate) fn holds_shots() -> bool {
+    UNSAVED_HELD.with_borrow(|h| !h.is_empty())
+}
+
 /// Starts the installer and leaves; `relaunch`: the new version starts by itself.
 pub(crate) fn run_update(setup: &Path, relaunch: bool) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
@@ -3714,16 +3732,9 @@ fn tray() {
         Ok(old) => {
             info!("gallery: {} old entries dropped", old.len());
             let files: Vec<String> = old
-                .into_iter()
-                .map(|e| e.path)
-                .filter(|p| !p.is_empty() && Path::new(p).is_file())
-                .collect();
-            let side: Vec<String> = files
                 .iter()
-                .flat_map(|p| snapling_core::studio::side_files(Path::new(p)))
-                .map(|p| p.to_string_lossy().into_owned())
+                .flat_map(|e| history::files_of(Path::new(&e.path)))
                 .collect();
-            let files = [files, side].concat();
             if cfg.history.delete_files && !files.is_empty() {
                 std::thread::spawn(move || match snapling_win::to_recycle_bin(&files) {
                     Ok(()) => info!("gallery: {} files to the recycle bin", files.len()),
@@ -3805,6 +3816,11 @@ fn tray() {
                 {
                     snapling_win::rec_ui::began(at);
                     MARKS_REC.with_borrow_mut(|m| m.began = Some(at));
+                }
+                let slept = snapling_win::record::take_slept();
+                if !slept.is_zero() && is_recording() {
+                    snapling_win::rec_ui::slept(slept);
+                    MARKS_REC.with_borrow_mut(|m| m.paused += slept);
                 }
                 // `SNAP_MENU` opens the tray menu of a debug build, where nothing can click the icon.
                 if cfg!(debug_assertions)
@@ -4076,6 +4092,11 @@ fn tray() {
     }
     for shot in std::mem::take(&mut *UNSAVED.lock().unwrap_or_else(|e| e.into_inner())) {
         copy(&shot.img, Instant::now());
+    }
+    // Older ones get a last try, but leave the clipboard alone.
+    save_again();
+    for save in std::mem::take(&mut *BINNING.lock().unwrap_or_else(|e| e.into_inner())) {
+        let _ = save.join();
     }
     crate::update_win::on_exit();
     info!("exit");

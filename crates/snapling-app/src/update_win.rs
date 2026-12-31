@@ -11,7 +11,7 @@ use snapling_win::update_ui;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
 
 /// The tray lives for days: it asks GitHub again after this many seconds, by the clock, so that
@@ -25,6 +25,9 @@ const LATER: u64 = 20 * 3600;
 const IDLE: Duration = Duration::from_secs(600);
 /// Bullets on the card; the rest is on the page.
 const NEWS: usize = 3;
+/// State keys: the version to install on exit, and the one whose installer failed.
+const AT_EXIT: &str = "update_at_exit";
+const FAILED: &str = "update_failed";
 const PAGES: &str = "https://github.com/MeowKusTrue/Snapling/releases/";
 
 #[derive(Clone)]
@@ -65,6 +68,8 @@ thread_local! {
     static WAIT: Cell<Option<&'static str>> = const { Cell::new(None) };
     /// A restart was put off: the card comes back when nothing is in the way.
     static WAITED: Cell<bool> = const { Cell::new(false) };
+    /// When what a restart waited for was over: work may go on in a window for a while.
+    static FREED: Cell<Option<Instant>> = const { Cell::new(None) };
     static ON_EXIT: Cell<bool> = const { Cell::new(false) };
     /// The version the flags above speak of, and whether it was ready then.
     static SEEN: RefCell<(String, bool)> = const { RefCell::new((String::new(), false)) };
@@ -129,12 +134,17 @@ pub fn start() {
         let news = read_news(&text);
         if let Some(n) = news.as_ref().filter(|n| number(&n.tag) != current()) {
             warn!("update: {} did not get installed", n.tag);
+            state_set_str(FAILED, &n.tag);
             snapling_win::warn(&tf(
                 "Версия {v} не установилась, работает прежняя.\nПопробуй ещё раз в настройках: раздел обновлений.",
                 &[("v", &number(&n.tag))],
             ));
         }
         UPDATED.set(news.filter(|n| number(&n.tag) == current()));
+    }
+    // It installs nothing: its card must not be taken for the one of the real program.
+    if cfg!(debug_assertions) && std::env::var_os("SNAP_VERSION").is_none() {
+        return;
     }
     std::thread::spawn(|| {
         let mut next = 0;
@@ -189,7 +199,8 @@ fn find(mode: UpdateMode) -> Result<(), String> {
     if skipped && !snapling_translate::is_important(&release.notes) {
         return Ok(());
     }
-    let ahead = mode != UpdateMode::Notify && release.setup.is_some();
+    let promised = state_get_str(AT_EXIT).is_some_and(|tag| tag == release.tag);
+    let ahead = (mode != UpdateMode::Notify || promised) && release.setup.is_some();
     let mut slot = lock();
     let known = slot.as_ref().is_some_and(|u| {
         let start = ahead && !u.stopped;
@@ -275,6 +286,11 @@ pub fn menu_line() -> Option<(String, String)> {
     if ON_EXIT.get() {
         return None;
     }
+    // No card goes over a recording: the answer is here.
+    if let Some(why) = WAIT.get() {
+        let text = format!("{}. {why}", t("Обновлю позже"));
+        return Some((text, t("Открыть").to_string()));
+    }
     let slot = lock();
     let u = slot.as_ref()?;
     let v = number(&u.release.tag);
@@ -337,7 +353,19 @@ fn forget_old() {
     if old.0 != now.0 {
         WAIT.set(None);
         WAITED.set(false);
+        FREED.set(None);
         ON_EXIT.set(false);
+    }
+    // «On exit» was pressed, but Windows went down without one: it goes in now.
+    if now.1
+        && !ON_EXIT.get()
+        && !snapling_win::window_open()
+        && state_get_str(AT_EXIT).is_some_and(|tag| tag == now.0)
+    {
+        state_set_str(AT_EXIT, "");
+        if let Some(u) = lock().as_mut() {
+            u.go = true;
+        }
     }
     if old.0 != now.0 || now.1 && !old.1 {
         CLOSED.set(false);
@@ -358,7 +386,9 @@ pub fn pressed() -> bool {
 
 /// Handles the buttons and keeps the card in step; every tick of the tray thread.
 pub fn tick(cfg: &Config) {
-    crate::ui::set_busy(recording_busy());
+    crate::ui::set_busy(
+        recording_busy() || crate::app_win::holds_shots() || snapling_win::overlay::is_open(),
+    );
     forget_old();
     if let Some(ask) = update_ui::asked() {
         answer(ask);
@@ -383,7 +413,7 @@ pub fn tick(cfg: &Config) {
                 WAIT.set(Some(why));
                 WAITED.set(true);
             }
-            None if !quiet => {
+            None if !quiet && settled() => {
                 update_ui::show(installing_card(&v));
                 return install(true);
             }
@@ -395,9 +425,11 @@ pub fn tick(cfg: &Config) {
         _ => update_ui::close(),
     }
     if cfg.ui.update_mode == UpdateMode::Auto
-        && lock()
-            .as_ref()
-            .is_some_and(|u| !u.asked && matches!(u.step, Step::Ready(..)))
+        && lock().as_ref().is_some_and(|u| {
+            // One that did not go in once would only go round and round.
+            let failed = state_get_str(FAILED).is_some_and(|tag| tag == u.release.tag);
+            !u.asked && !failed && matches!(u.step, Step::Ready(..))
+        })
         && snapling_win::idle_for() > IDLE
         && !replay_running()
         && !later()
@@ -412,11 +444,20 @@ pub fn tick(cfg: &Config) {
     }
 }
 
+/// What a restart waited for has been over for a moment, and nothing was opened after it.
+fn settled() -> bool {
+    FREED
+        .get()
+        .is_none_or(|at| at.elapsed() > Duration::from_secs(5) && !snapling_win::window_open())
+}
+
 fn busy() -> Option<&'static str> {
     if recording_busy() {
         Some(t("Сейчас идёт запись"))
     } else if snapling_win::Busy::any() {
         Some(t("Есть несохранённая работа или идёт экспорт"))
+    } else if snapling_win::pin::any() {
+        Some(t("На экране есть закреплённые снимки"))
     } else {
         None
     }
@@ -478,7 +519,10 @@ fn answer(ask: UpdateAsk) {
                 install(true);
             }
         },
-        UpdateAsk::OnExit => ON_EXIT.set(true),
+        UpdateAsk::OnExit => {
+            ON_EXIT.set(true);
+            state_set_str(AT_EXIT, &tag);
+        }
         UpdateAsk::Page => open_page(&page),
         UpdateAsk::Close => {
             set_asked(false);
@@ -495,9 +539,25 @@ fn open_page(page: &str) {
 
 /// The tray is closing: installs what waited for it.
 pub fn on_exit() {
-    if ON_EXIT.get() && busy().is_none() {
+    // Shots pinned from the tray go with it anyway.
+    if ON_EXIT.get() && !recording_busy() && !snapling_win::Busy::any() {
+        state_set_str(AT_EXIT, "");
         install(false);
     }
+}
+
+/// For the next start: what went in, or what did not.
+pub fn leave_news(release: &Release) {
+    let news = serde_json::json!({
+        "tag": release.tag,
+        "page": release.page,
+        "news": snapling_translate::release_notes(&release.notes, russian()),
+    });
+    let _ = std::fs::write(news_file(), news.to_string());
+}
+
+pub fn drop_news() {
+    let _ = std::fs::remove_file(news_file());
 }
 
 /// Runs the installer and leaves; comes back only when that failed.
@@ -518,19 +578,14 @@ fn install(relaunch: bool) {
     }
     let same = snapling_translate::file_sha256(&path).is_ok_and(|now| now == sum);
     let done = if same {
-        let news = serde_json::json!({
-            "tag": release.tag,
-            "page": release.page,
-            "news": snapling_translate::release_notes(&release.notes, russian()),
-        });
-        let _ = std::fs::write(news_file(), news.to_string());
+        leave_news(&release);
         run_update(&path, relaunch)
     } else {
         Err(t("Файл обновления изменился на диске, скачаю его заново").to_string())
     };
     if let Err(e) = done {
         warn!("update: {e}");
-        let _ = std::fs::remove_file(news_file());
+        drop_news();
         if let Some(u) = lock().as_mut() {
             u.step = Step::Failed(e, now());
             u.asked = true;
@@ -568,6 +623,7 @@ fn card(mode: UpdateMode) -> Option<UpdateCard> {
     }
     if WAITED.get() && busy().is_none() {
         WAITED.set(false);
+        FREED.set(Some(Instant::now()));
         WAIT.set(None);
         CLOSED.set(false);
     }
@@ -643,7 +699,11 @@ fn card(mode: UpdateMode) -> Option<UpdateCard> {
             card.bar = Some((part.unwrap_or(0.0), got, format!("{} %", percent(part))));
             card.buttons = vec![plain(UpdateAsk::Cancel, t("Отменить"))];
         }
-        Step::Ready(..) if u.asked || mode != UpdateMode::Auto => {
+        Step::Ready(..)
+            if u.asked
+                || mode != UpdateMode::Auto
+                || state_get_str(FAILED).is_some_and(|tag| tag == u.release.tag) =>
+        {
             card.title = tf("Версия {v} готова", &[("v", &v)]);
             card.sub = t("Перезапуск займёт около 10 секунд").into();
             card.buttons = vec![

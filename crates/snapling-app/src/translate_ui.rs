@@ -33,8 +33,8 @@ pub struct Hooks {
 
 type Reply = (u64, Result<String, String>);
 enum Job {
-    /// id, from, to, text, service and key (`None` = offline).
-    Text(u64, Lang, Lang, String, Option<(Online, String)>),
+    /// id, from, to, text; through a service it goes past the worker.
+    Text(u64, Lang, Lang, String),
     Fetch(u64, Vec<&'static Direction>, Arc<Progress>),
 }
 
@@ -96,7 +96,7 @@ pub fn key_hint(service: Online) -> &'static str {
     }
 }
 
-/// Loads each direction's model once and translates requests in order; a key = online.
+/// Loads each direction's model once and translates requests in order.
 fn worker(
     models: PathBuf,
     proxy: fn() -> Vec<String>,
@@ -114,11 +114,7 @@ fn worker(
                     .try_for_each(|d| snapling_translate::download(&models, d, &via, &progress));
                 (id, got.map(|()| String::new()))
             }
-            Job::Text(id, from, to, text, Some((service, key))) => {
-                let got = snapling_translate::online(service, &key, &text, from, to, &proxy());
-                (id, got)
-            }
-            Job::Text(id, from, to, mut text, None) => {
+            Job::Text(id, from, to, mut text) => {
                 let got = (|| {
                     for d in route(from, to) {
                         let name = d.model();
@@ -187,6 +183,7 @@ struct Window {
     pending_via: Online,
     /// Replies past the worker, which a model download keeps busy.
     reply: Sender<Reply>,
+    ctx: egui::Context,
     /// The way picked in the window; `Off` = on this device.
     mode: Online,
     /// Key being typed (`Some` = the key row is open).
@@ -320,8 +317,8 @@ impl Window {
         let (tx, wrx) = channel();
         let (wtx, rx) = channel();
         let (models, proxy) = (hooks.models.clone(), hooks.get_proxy);
-        let reply = wtx.clone();
-        std::thread::spawn(move || worker(models, proxy, wrx, wtx, ctx));
+        let (reply, own) = (wtx.clone(), ctx.clone());
+        std::thread::spawn(move || worker(models, proxy, wrx, wtx, own));
         let from = detect(&original);
         let mode = hooks.online;
         let mut w = Self {
@@ -357,6 +354,7 @@ impl Window {
             via: Online::Off,
             pending_via: Online::Off,
             reply,
+            ctx,
             mode,
             key_input: None,
             confirm: false,
@@ -407,32 +405,34 @@ impl Window {
             None => t("Перевожу офлайн…").into(),
         };
         // The offline model glues wrapped lines itself; a service gets them glued.
-        let text = if key.is_some() {
-            segments(&self.original).join("\n")
-        } else {
-            self.original.clone()
-        };
-        let job = Job::Text(self.next_id, self.from, self.to, text, key);
+        if let Some((service, key)) = key {
+            return self.ask_service(service, key);
+        }
+        let job = Job::Text(self.next_id, self.from, self.to, self.original.clone());
         let _ = self.tx.send(job);
     }
 
-    /// This one text through MyMemory while the model is on the way; the setting stays.
-    fn via_mymemory(&mut self, ctx: &egui::Context) {
-        self.need.clear();
-        self.translation.clear();
-        self.next_id += 1;
-        let id = self.next_id;
-        self.pending = Some(id);
-        self.pending_via = Online::Mymemory;
-        self.status = tf("Отправляю в {0}…", &[("0", &Online::Mymemory.name())]);
+    /// Sends the text on a thread of its own: a model download keeps the worker busy.
+    fn ask_service(&self, service: Online, key: String) {
         let text = segments(&self.original).join("\n");
-        let (from, to, proxy) = (self.from, self.to, self.hooks.get_proxy);
-        let (tx, ctx) = (self.reply.clone(), ctx.clone());
+        let (id, from, to, proxy) = (self.next_id, self.from, self.to, self.hooks.get_proxy);
+        let (tx, ctx) = (self.reply.clone(), self.ctx.clone());
         std::thread::spawn(move || {
-            let got = snapling_translate::online(Online::Mymemory, "", &text, from, to, &proxy());
+            let got = snapling_translate::online(service, &key, &text, from, to, &proxy());
             let _ = tx.send((id, got));
             ctx.request_repaint();
         });
+    }
+
+    /// This one text through MyMemory while the model is on the way; the setting stays.
+    fn via_mymemory(&mut self) {
+        self.need.clear();
+        self.translation.clear();
+        self.next_id += 1;
+        self.pending = Some(self.next_id);
+        self.pending_via = Online::Mymemory;
+        self.status = tf("Отправляю в {0}…", &[("0", &Online::Mymemory.name())]);
+        self.ask_service(Online::Mymemory, String::new());
     }
 
     fn fetch(&mut self) {
@@ -973,7 +973,7 @@ impl eframe::App for Window {
                                     }
                                     if ui::tone(ui, t("Через MyMemory"), None, ui::BTN_S).clicked()
                                     {
-                                        self.via_mymemory(&ctx);
+                                        self.via_mymemory();
                                     }
                                 });
                                 let note = t("Текст уйдёт на сервер MyMemory");

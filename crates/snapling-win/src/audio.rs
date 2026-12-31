@@ -40,7 +40,52 @@ pub const CHANNELS: u32 = 2;
 /// Most a source may run ahead of the mix before its oldest sound is dropped.
 const BACKLOG: usize = (RATE * CHANNELS / 2) as usize;
 
-type Queue = Arc<Mutex<VecDeque<f32>>>;
+type Queue = Arc<Mutex<Heard>>;
+
+/// The mix is taken this far behind, so a late packet still lands in its place.
+pub(crate) const LAG: Duration = Duration::from_millis(150);
+
+/// What a source gave and nobody took yet.
+#[derive(Default)]
+struct Heard {
+    samples: VecDeque<f32>,
+    /// When sound came after nothing: silence before it is owed for the rest of [`LAG`].
+    since: Option<Instant>,
+}
+
+impl Heard {
+    fn push(&mut self, samples: impl IntoIterator<Item = f32>) {
+        if self.samples.is_empty() {
+            self.since = Some(Instant::now());
+        }
+        self.samples.extend(samples);
+        let over = self.samples.len().saturating_sub(BACKLOG);
+        self.samples.drain(..over);
+    }
+
+    /// Adds the next samples to `out`, each where it was heard.
+    fn add_to(&mut self, out: &mut [f32], now: Instant) {
+        let mut quiet = 0;
+        if let Some(since) = self.since {
+            let left = LAG.saturating_sub(now.saturating_duration_since(since));
+            let frames = (left.as_secs_f64() * f64::from(RATE)) as usize;
+            quiet = frames * CHANNELS as usize;
+            if quiet >= out.len() {
+                return;
+            }
+            self.since = None;
+        }
+        let n = (out.len() - quiet).min(self.samples.len());
+        for (p, v) in out[quiet..].iter_mut().zip(self.samples.drain(..n)) {
+            *p += v;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.samples.clear();
+        self.since = None;
+    }
+}
 
 struct Source {
     queue: Queue,
@@ -441,11 +486,7 @@ impl Mixer {
         let mut mic = vec![0.0f32; samples];
         for s in &self.sources {
             let Ok(mut q) = s.queue.lock() else { continue };
-            let n = samples.min(q.len());
-            let part = if s.mic { &mut mic } else { &mut sys };
-            for (p, v) in part.iter_mut().zip(q.drain(..n)) {
-                *p += v;
-            }
+            q.add_to(if s.mic { &mut mic } else { &mut sys }, Instant::now());
         }
         for ((o, a), b) in out.iter_mut().zip(&mut sys).zip(&mut mic) {
             *o = (*a + *b).clamp(-1.0, 1.0);
@@ -566,7 +607,7 @@ impl Meter {
                     return Err(e);
                 }
                 let mut q = s.queue.lock().map_err(|e| e.to_string())?;
-                Ok(q.drain(..).fold(0.0f32, |m, v| m.max(v.abs())))
+                Ok(q.samples.drain(..).fold(0.0f32, |m, v| m.max(v.abs())))
             })
             .collect()
     }
@@ -775,19 +816,17 @@ fn pump(device: &Device, kind: &Kind, queue: &Queue, stop: &AtomicBool) -> bool 
             let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
             if let Ok(mut q) = queue.lock() {
                 if silent || data.is_null() {
-                    q.extend(std::iter::repeat_n(0.0, len));
+                    q.push(std::iter::repeat_n(0.0, len));
                 } else {
                     let s = unsafe { std::slice::from_raw_parts(data as *const f32, len) };
                     if matches!(kind, Kind::Mic) && MIC_MONO.load(Ordering::Relaxed) {
                         let mut m = s.to_vec();
                         downmix(&mut m);
-                        q.extend(m);
+                        q.push(m);
                     } else {
-                        q.extend(s);
+                        q.push(s.iter().copied());
                     }
                 }
-                let over = q.len().saturating_sub(BACKLOG);
-                q.drain(..over);
             }
             let _ = unsafe { capture.ReleaseBuffer(frames) };
         }
@@ -802,6 +841,29 @@ mod tests {
 
     fn p(pid: u32, parent: u32, name: &str) -> (u32, u32, String) {
         (pid, parent, name.to_string())
+    }
+
+    #[test]
+    fn sound_after_silence_keeps_its_place() {
+        let start = Instant::now();
+        let mut h = Heard {
+            samples: std::iter::repeat_n(1.0, 9600).collect(),
+            since: Some(start),
+        };
+        let per_ms = (RATE * CHANNELS / 1000) as usize;
+        let mut out = vec![0.0; 100 * per_ms];
+        // 40 ms after it began, 110 ms of silence are still owed.
+        h.add_to(&mut out, start + Duration::from_millis(40));
+        assert!(out.iter().all(|v| *v == 0.0));
+        // At 120 ms: 30 ms of silence, then the sound.
+        h.add_to(&mut out, start + Duration::from_millis(120));
+        assert!(out[..29 * per_ms].iter().all(|v| *v == 0.0));
+        assert!(out[31 * per_ms..].iter().all(|v| *v == 1.0));
+        // Running: no silence in between.
+        out.truncate(20 * per_ms);
+        out.fill(0.0);
+        h.add_to(&mut out, start + Duration::from_millis(130));
+        assert!(out.iter().all(|v| *v == 1.0));
     }
 
     #[test]
@@ -847,7 +909,7 @@ mod tests {
         println!("failed: {failed:?}, sources: {}", mix.sources.len());
         std::thread::sleep(std::time::Duration::from_secs(1));
         for s in &mix.sources {
-            println!("queued {}", s.queue.lock().unwrap().len());
+            println!("queued {}", s.queue.lock().unwrap().samples.len());
         }
     }
 
@@ -864,7 +926,7 @@ mod tests {
         for _ in 0..30 {
             std::thread::sleep(Duration::from_millis(100));
             for src in &mix.sources {
-                let got: Vec<f32> = src.queue.lock().unwrap().drain(..).collect();
+                let got: Vec<f32> = src.queue.lock().unwrap().samples.drain(..).collect();
                 count += got.len();
                 peak = got.iter().fold(peak, |m, v| m.max(v.abs()));
             }

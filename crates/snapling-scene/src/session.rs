@@ -414,6 +414,10 @@ impl Session {
         if self.sel.confirmed() || self.sel.is_dragging() || !self.free() {
             return false;
         }
+        self.retarget(p)
+    }
+
+    fn retarget(&mut self, p: Point) -> bool {
         let before = self.chain.current();
         let win = self.opts.targets.iter().position(|t| t.0.contains(p));
         let same = win == self.chain_win && !self.chain.is_empty();
@@ -847,6 +851,9 @@ impl Session {
 
     fn commit(&mut self, el: Element) {
         self.confirm = None;
+        if matches!(el.kind, Kind::Step(..)) {
+            self.pen.next = None;
+        }
         self.pen.history.push(el);
         self.bake();
     }
@@ -957,10 +964,13 @@ impl Session {
         all.iter().rposition(hit).map(|i| (i, None))
     }
 
-    /// Lets go of a held drawing: where it is now, or back where it was.
+    /// Lets go of a held drawing: where it is now, or back where it was. One still being made
+    /// is only thrown away.
     fn put_down(&mut self, keep: bool) -> bool {
         let Some(h) = self.haul.take() else {
-            return false;
+            let dropped = !keep && self.pen.live.take().is_some();
+            self.repaint_all |= dropped;
+            return dropped;
         };
         let now = self.pen.live.take();
         if let Some(el) = now.filter(|_| keep && h.moved) {
@@ -1054,9 +1064,6 @@ impl Session {
                 return;
             }
         };
-        if tool == Tool::Step {
-            self.pen.next = None;
-        }
         self.pen.live = Some(self.new_mark(kind));
     }
 
@@ -1721,6 +1728,7 @@ impl Session {
             self.close_lasso();
             self.sel.confirmed()
         } else if std::mem::take(&mut self.armed) {
+            let pulled = self.sel.confirmed();
             self.sel.release();
             if self.pen.picker {
                 if !self.sel.confirmed() {
@@ -1730,7 +1738,10 @@ impl Session {
             }
             // A click without a drag picks the highlighted window, element or screen.
             let m = self.mouse;
-            if !self.sel.confirmed()
+            if pulled {
+                // A side pulled to nothing took the selection away.
+                self.update_hover(m);
+            } else if !self.sel.confirmed()
                 && let Some(r) = self.chain.current().filter(|r| r.contains(m))
             {
                 self.sel.set_rect(r);
@@ -1768,22 +1779,28 @@ impl Session {
     pub fn double_click(&mut self, p: Point, mods: Mods) -> Step {
         // A quick second click on a button or with a tool is one more press.
         if self.pen.tool.is_some()
+            || self.pen.picker
             || self.menu.is_some()
             || crate::button_at(&self.layout, p).is_some()
             || self.on_panel(p)
         {
             return self.press(p, mods);
         }
-        if let Some((i, _)) = self.mark_at(p, mods) {
-            // A drawing under the click: only a text has something to open.
-            self.edit_text(i);
+        let mark = self.mark_at(p, mods);
+        // A drawing under the click: only a text has something to open.
+        if let Some((i, _)) = mark
+            && self.edit_text(i)
+        {
             return Step::Stay;
         }
         // The first click was for a panel that has moved or closed since.
-        if self.sel.hit(p, 0) == Hit::Inside && !self.ui_press {
+        if self.ui_press {
+            return Step::Stay;
+        }
+        if mark.is_none() && self.sel.hit(p, 0) == Hit::Inside {
             Step::Done(Outcome::Copy)
         } else {
-            Step::Stay
+            self.press(p, mods)
         }
     }
 
@@ -1847,11 +1864,8 @@ impl Session {
     pub fn key(&mut self, key: Key, mods: Mods) -> Step {
         let copy = mods.ctrl && matches!(key, Key::Char('c' | 'C'));
         self.end_slide();
-        if self.haul.is_some() {
-            self.put_down(key != Key::Escape);
-            if key == Key::Escape {
-                return Step::Stay;
-            }
+        if self.put_down(key != Key::Escape) && key == Key::Escape {
+            return Step::Stay;
         }
         let take = copy || key == Key::Enter || mods.ctrl && matches!(key, Key::Char('s' | 'S'));
         if take && self.pen.typing.is_none() {
@@ -1863,13 +1877,12 @@ impl Session {
             }
             // Ctrl+C is for the picture, the color has C alone: what a click would pick.
             let bare = self.sel.rect().is_none() && self.pen.history.doc.elements.is_empty();
-            if copy
-                && !mods.shift
-                && !self.pen.picker
-                && bare
-                && let Some(r) = self.chain.current()
-            {
-                self.sel.set_rect(r);
+            if copy && !mods.shift && !self.pen.picker && bare {
+                // With a tool or the lasso the target does not follow the cursor.
+                self.retarget(self.mouse);
+                if let Some(r) = self.chain.current() {
+                    self.sel.set_rect(r);
+                }
             }
         }
         let step = self.key_step(key, mods);
@@ -3247,6 +3260,95 @@ mod tests {
         assert_eq!(s.cancel_click(), Step::Stay);
         assert_eq!(s.sel.rect(), None);
         assert_eq!(s.cancel_click(), Step::Cancel);
+    }
+
+    #[test]
+    fn a_shape_being_drawn_is_thrown_away_alone() {
+        for right in [false, true] {
+            let mut s = session(Options::default());
+            drag(&mut s, pt(20, 30), pt(220, 130));
+            let kept = s.sel.rect();
+            s.key(Key::Char('3'), NONE);
+            s.press(pt(60, 60), NONE);
+            s.moved(pt(90, 90), NONE);
+            let step = if right {
+                s.cancel_click()
+            } else {
+                s.key(Key::Escape, NONE)
+            };
+            assert_eq!(step, Step::Stay);
+            assert_eq!(s.release(), Step::Stay);
+            assert!(!s.has_marks() && s.pen.tool.is_some());
+            assert_eq!(s.sel.rect(), kept);
+        }
+    }
+
+    #[test]
+    fn a_selection_pulled_to_nothing_keeps_the_drawings() {
+        for marked in [false, true] {
+            let mut s = session(Options::default());
+            drag(&mut s, pt(20, 30), pt(120, 80));
+            if marked {
+                let (a, b) = (Pt { x: 200.0, y: 90.0 }, Pt { x: 250.0, y: 99.0 });
+                s.commit(drawn(Kind::Rect(a, b)));
+            }
+            assert_eq!(drag(&mut s, pt(20, 55), pt(120, 55)), Step::Stay);
+            assert_eq!(s.sel.rect(), None);
+            let (want, area) = if marked {
+                (Step::Done(Outcome::Copy), Some(s.bounds()))
+            } else {
+                (Step::Stay, None)
+            };
+            assert_eq!(s.key(Key::Enter, NONE), want);
+            assert_eq!(s.sel.rect(), area);
+        }
+    }
+
+    #[test]
+    fn a_second_click_beside_the_selection_starts_a_drag() {
+        let mut s = session(Options::default());
+        drag(&mut s, pt(20, 30), pt(120, 80));
+        assert_eq!(s.double_click(pt(200, 200), NONE), Step::Stay);
+        s.moved(pt(300, 250), NONE);
+        s.release();
+        let r = s.sel.rect().expect("selected");
+        assert_eq!((r.left, r.top, r.width, r.height), (200, 200, 100, 50));
+    }
+
+    #[test]
+    fn a_second_click_of_the_picker_takes_the_color() {
+        let mut s = session(Options::default());
+        drag(&mut s, pt(20, 30), pt(120, 80));
+        let (a, b) = (Pt { x: 200.0, y: 90.0 }, Pt { x: 250.0, y: 99.0 });
+        s.commit(drawn(Kind::Rect(a, b)));
+        s.control(Control::Picker);
+        assert_eq!(s.press(pt(50, 50), NONE), Step::Stay, "asks first");
+        s.release();
+        let color = Step::Done(Outcome::Color);
+        assert_eq!(s.double_click(pt(50, 50), NONE), color);
+    }
+
+    #[test]
+    fn ctrl_c_with_a_tool_takes_the_window_under_the_cursor() {
+        let win = |left| Rect {
+            left,
+            top: 20,
+            width: 100,
+            height: 100,
+        };
+        for mode in [Control::Tool(Tool::Rect), Control::Lasso] {
+            let mut s = session(Options {
+                targets: vec![(win(0), String::new()), (win(200), String::new())],
+                ..Options::default()
+            });
+            s.moved(pt(50, 50), NONE);
+            s.control(mode);
+            s.moved(pt(250, 50), NONE);
+            let ctrl = Mods { ctrl: true, ..NONE };
+            let copy = Step::Done(Outcome::Copy);
+            assert_eq!(s.key(Key::Char('c'), ctrl), copy);
+            assert_eq!(s.sel.rect(), Some(win(200)));
+        }
     }
 
     #[test]

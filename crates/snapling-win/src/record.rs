@@ -11,7 +11,7 @@ use snapling_core::record::{Added, GifWriter, Stitcher};
 use snapling_core::selection::Rect;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
 use windows::Win32::Media::MediaFoundation::{
@@ -567,6 +567,21 @@ impl Drop for Awake {
     }
 }
 
+/// Milliseconds the computer slept through while recording; the replay does not count them.
+static SLEPT: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn note_sleep(time: Duration) {
+    SLEPT.fetch_add(time.as_millis() as u64, Ordering::Relaxed);
+}
+
+/// Sleep left out of the recording since the last call.
+pub fn take_slept() -> Duration {
+    Duration::from_millis(SLEPT.swap(0, Ordering::Relaxed))
+}
+
+/// The error of a recording stopped before its first frame.
+pub const EMPTY: &str = "stopped before the first frame";
+
 static FIRST_FRAME: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 
 pub(crate) fn mark_first_frame() {
@@ -699,13 +714,14 @@ fn record(area: Rect, rec: Record, path: PathBuf, flags: &Flags) -> Result<Finis
             Err(gpu_rec::Fail::Late(e)) => return Err(e),
         }
     }
+    let out = snapling_core::fmp4::out_size(w, h, rec.scale);
     let mut sink = match rec.format {
         RecordFormat::Gif => Sink::Gif(GifWriter::new(&path, w, h)?),
         RecordFormat::Mp4 => {
             let made = Mp4::new(Mp4Cfg {
                 dest: Dest::File(&path),
-                width: w & !1,
-                height: h & !1,
+                width: out.0,
+                height: out.1,
                 fps,
                 quality: rec.quality,
                 sound: !mix.is_empty(),
@@ -732,8 +748,7 @@ fn record(area: Rect, rec: Record, path: PathBuf, flags: &Flags) -> Result<Finis
     // The overlay has just closed: its last frame must not open the recording.
     std::thread::sleep(Duration::from_millis(150));
     mix.skip();
-    // Sound is written this far behind, so a late packet still lands in its place.
-    let lag = Duration::from_millis(150);
+    let lag = crate::audio::LAG;
     let step = Duration::from_millis(1000 / u64::from(fps));
     let begin = Instant::now();
     let limit = (rec.max_seconds > 0).then(|| Duration::from_secs(u64::from(rec.max_seconds)));
@@ -750,6 +765,7 @@ fn record(area: Rect, rec: Record, path: PathBuf, flags: &Flags) -> Result<Finis
         let before = held;
         if skip_sleep(&mut stepped, &mut held, step, &mix) {
             prev += held - before;
+            note_sleep(held - before);
             last_grab = stepped;
         }
         if stop.load(Ordering::Relaxed) || limit.is_some_and(|l| begin.elapsed() - held >= l) {
@@ -757,6 +773,13 @@ fn record(area: Rect, rec: Record, path: PathBuf, flags: &Flags) -> Result<Finis
         }
         if paused.load(Ordering::Relaxed) {
             let from = Instant::now();
+            if let Sink::Mp4(m) = &mut sink {
+                // What is still on its way belongs before the pause.
+                if let Err(e) = m.catch_up(&mix, from - begin - held, Duration::ZERO) {
+                    fault = Some(e);
+                    break;
+                }
+            }
             while paused.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(30));
                 if let Some(fx) = &keys {
@@ -788,9 +811,16 @@ fn record(area: Rect, rec: Record, path: PathBuf, flags: &Flags) -> Result<Finis
         }
         // From the last frame's start to this one's: the grab itself is not counted twice.
         let ms = tick.duration_since(prev).as_millis().max(1) as u32;
-        prev = tick;
+        // The part of a millisecond goes to the next frame.
+        prev += Duration::from_millis(u64::from(ms));
         let pushed = match &mut sink {
             Sink::Gif(g) => g.push(&frame, ms),
+            Sink::Mp4(m) if out != (w & !1, h & !1) => {
+                let small = snapling_core::ocr::resize(&frame, w, h, out.0, out.1);
+                m.push(&small, out.0, tick - begin - held, step)
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| m.catch_up(&mix, begin.elapsed() - held, lag))
+            }
             Sink::Mp4(m) => m
                 .push(&frame, w, tick - begin - held, step)
                 .map_err(|e| e.to_string())
@@ -801,9 +831,15 @@ fn record(area: Rect, rec: Record, path: PathBuf, flags: &Flags) -> Result<Finis
             break;
         }
         last = Some(frame);
+        if written == 0 {
+            mark_first_frame();
+        }
         written += 1;
         spent += tick.elapsed();
         std::thread::sleep(step.saturating_sub(tick.elapsed()));
+    }
+    if last.is_none() && fault.is_none() && stopped.is_none() {
+        return Err(EMPTY.to_string());
     }
     let closed = match sink {
         Sink::Gif(g) => g.finish(),
@@ -820,11 +856,7 @@ fn record(area: Rect, rec: Record, path: PathBuf, flags: &Flags) -> Result<Finis
     if let Some(e) = fault.or(closed.err()) {
         stopped.get_or_insert(e);
     }
-    let bgra = last.ok_or_else(|| {
-        stopped
-            .clone()
-            .unwrap_or_else(|| t("запись оборвалась").to_string())
-    })?;
+    let bgra = last.ok_or_else(|| stopped.clone().unwrap_or_else(|| EMPTY.to_string()))?;
     sound_errors.extend(mix.errors());
     Ok(Finished {
         stopped,

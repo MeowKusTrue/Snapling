@@ -5,17 +5,20 @@ use crate::gpu_rec::Dest;
 use crate::mix::{Pass, Voices};
 use crate::play::Stretch;
 use crate::record::{MediaGuard, Mp4, Mp4Cfg, audio_type, auto_bitrate, start_media};
-use snapling_core::export::{self, GIF_SECONDS};
+use snapling_core::export::{self, GIF_SECONDS, GifStep};
 use snapling_core::look::Look;
 use snapling_core::mix::Mix;
 use snapling_core::ocr::resize;
 use snapling_core::record::GifWriter;
 use snapling_core::storage::unique;
 use snapling_core::track::{self, Area};
+use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::io::Read;
+use std::fs::File;
+use std::io::{Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -426,6 +429,71 @@ pub(crate) fn middle(at: i64, span: i64) -> f64 {
     (at + span / 2) as f64 / 1e7
 }
 
+/// What the GIF encoder wrote and the file has not got yet.
+#[derive(Clone, Default)]
+struct Fresh(Rc<RefCell<Vec<u8>>>);
+
+impl Write for Fresh {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A GIF file that never grows over `room` bytes, unless its first frame alone does.
+struct CappedGif {
+    enc: GifWriter<Fresh>,
+    fresh: Fresh,
+    file: File,
+    len: u64,
+    room: u64,
+}
+
+impl CappedGif {
+    fn new(dst: &Path, size: (u32, u32), room: u64) -> Result<Self, String> {
+        let fresh = Fresh::default();
+        let step = GifStep {
+            scale: 1.0,
+            fps: 0,
+            colors: 256,
+            slack: 0,
+        };
+        Ok(Self {
+            enc: GifWriter::over(fresh.clone(), size, size, &step, 30)?,
+            fresh,
+            file: File::create(dst).map_err(|e| e.to_string())?,
+            len: 0,
+            room,
+        })
+    }
+
+    /// `false`: the frame did not fit and is left out; no more may follow.
+    fn push(&mut self, bgra: &[u8], ms: u32) -> Result<bool, String> {
+        self.enc.push(bgra, ms)?;
+        let part = self.fresh.0.take();
+        // One more byte ends the file.
+        let len = self.len + part.len() as u64;
+        if self.len > 0 && len + 1 > self.room {
+            return Ok(false);
+        }
+        self.file.write_all(&part).map_err(|e| e.to_string())?;
+        self.len = len;
+        Ok(true)
+    }
+
+    fn finish(mut self) -> Result<(), String> {
+        // The encoder writes the end when it goes.
+        drop(self.enc);
+        let end = self.fresh.0.take();
+        self.file.write_all(&end).map_err(|e| e.to_string())?;
+        self.file.sync_all().map_err(|e| e.to_string())
+    }
+}
+
 /// Seconds of the video that went in when the GIF was cut short.
 fn gif(src: &Path, dst: &Path, share_mb: u32) -> Result<Option<u32>, String> {
     let mut s = Source::open(src, false)?;
@@ -435,10 +503,10 @@ fn gif(src: &Path, dst: &Path, share_mb: u32) -> Result<Option<u32>, String> {
         .min(GIF_SECONDS as f64);
     let (gw, gh) = export::gif_dims(s.width, s.height);
     s.scale_to(gw, gh);
-    let mut out = GifWriter::new(dst, gw, gh)?;
+    let mut out = CappedGif::new(dst, (gw, gh), export::bytes_of(share_mb))?;
     let mut held: Option<(Vec<u8>, i64)> = None;
     let mut last = None;
-    let (mut cut, mut frames) = (None, 0u32);
+    let mut cut = None;
     let areas = track::load(src)?;
     while let Some(item) = s.next()? {
         let Item::Video {
@@ -456,12 +524,6 @@ fn gif(src: &Path, dst: &Path, share_mb: u32) -> Result<Option<u32>, String> {
             cut = Some(GIF_SECONDS as u32);
             break;
         }
-        if frames % 15 == 14
-            && std::fs::metadata(dst).is_ok_and(|m| !export::fits(m.len(), share_mb))
-        {
-            cut = Some((at / 10_000_000) as u32);
-            break;
-        }
         if !export::keep_frame(at, last) {
             continue;
         }
@@ -472,13 +534,21 @@ fn gif(src: &Path, dst: &Path, share_mb: u32) -> Result<Option<u32>, String> {
         } else {
             resize(&bgra, w, h, gw, gh)
         };
-        frames += 1;
-        if let Some((prev, from)) = held.replace((px, at)) {
-            out.push(&prev, ((at - from) / 10_000) as u32)?;
+        if let Some((prev, from)) = held.replace((px, at))
+            && !out.push(&prev, ((at - from) / 10_000) as u32)?
+        {
+            cut = Some((from / 10_000_000) as u32);
+            held = None;
+            break;
         }
     }
-    let (prev, _) = held.ok_or("no frames")?;
-    out.push(&prev, 1000 / 15)?;
+    if let Some((prev, from)) = held {
+        if !out.push(&prev, 1000 / 15)? {
+            cut = Some((from / 10_000_000) as u32);
+        }
+    } else if cut.is_none() {
+        return Err("no frames".into());
+    }
     out.finish()?;
     Ok(cut)
 }
@@ -730,6 +800,11 @@ fn mixed(
     Ok(())
 }
 
+/// The frame of a video of `fps` nearest to 100 ns `at`: trembling timestamps stay in place.
+fn slot(at: i64, fps: i64) -> i64 {
+    (at * fps + 5_000_000) / 10_000_000
+}
+
 /// The reading side of `trim`: what goes into the new video, in order.
 #[allow(clippy::too_many_arguments)]
 fn decode(
@@ -776,9 +851,10 @@ fn decode(
     let scaled = |t: i64| (t as f64 / speed) as i64;
     let per_100ns = f64::from(crate::audio::RATE) / 1e7;
     let channels = crate::audio::CHANNELS as usize;
-    let gap = 10_000_000 / i64::from(s.fps.max(1));
+    let fps = i64::from(s.fps.max(1));
+    let gap = 10_000_000 / fps;
     let mut base = 0i64;
-    let mut last_out = None::<i64>;
+    let mut last_slot = None::<i64>;
     let mut pace = Pace::new(speed);
     for &(a, b) in ranges {
         s.seek(a)?;
@@ -796,17 +872,21 @@ fn decode(
                     span,
                 } => {
                     let done = ((base + at - from).max(0) as f64 / total).min(1.0) as f32;
-                    let out = scaled(base + at - from);
+                    let mut out = scaled(base + at - from);
+                    let nth = slot(out, fps);
+                    if speed > 1.0 {
+                        out = nth * 10_000_000 / fps;
+                    }
                     video_done |= at >= end;
                     if at >= end
                         || at < from
-                        || (speed > 1.0 && last_out.is_some_and(|l| out - l < gap * 9 / 10))
+                        || (speed > 1.0 && (last_slot == Some(nth) || out >= stop))
                     {
                         pool.give(bgra);
                         send(Decoded::Video(done, None))?;
                         continue;
                     }
-                    last_out = Some(out);
+                    last_slot = Some(nth);
                     track::apply(&mut bgra, w, h, blurs, middle(at, span));
                     let span = if speed > 1.0 {
                         scaled(span).max(gap)
@@ -1427,6 +1507,50 @@ mod tests {
     }
 
     #[test]
+    fn a_faster_video_keeps_its_frame_rate() {
+        for speed in [1.25, 1.5, 2.0] {
+            let at = |i: i64| ((i * 10_000_000 / 30) as f64 / speed) as i64;
+            let mut kept: Vec<i64> = (0..300).map(|i| slot(at(i), 30)).collect();
+            kept.dedup();
+            let all: Vec<i64> = (0..=kept[kept.len() - 1]).collect();
+            assert_eq!(kept, all, "x{speed}");
+        }
+    }
+
+    #[test]
+    fn trembling_timestamps_lose_no_frames() {
+        let at = |i: i64| i * 10_000_000 / 60 + [0, 60_000, -60_000][i as usize % 3];
+        assert!((0..300).all(|i| slot(at(i), 60) == i));
+    }
+
+    #[test]
+    fn a_gif_stays_under_its_limit() {
+        let path = std::env::temp_dir().join(format!("snapling-cap-{}.gif", std::process::id()));
+        let mut seed = 1u32;
+        let mut noise = || -> Vec<u8> {
+            let next = |_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            };
+            (0..64 * 64 * 4).map(next).collect()
+        };
+        for (room, least) in [(20_000, 2), (1, 1)] {
+            let mut gif = CappedGif::new(&path, (64, 64), room).unwrap();
+            let mut n = 0;
+            while gif.push(&noise(), 66).unwrap() {
+                n += 1;
+            }
+            let len = gif.len;
+            gif.finish().unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(n >= least && bytes.len() as u64 == len + 1);
+            assert_eq!(bytes.last(), Some(&0x3B));
+            assert!(n == 1 || bytes.len() as u64 <= room);
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn a_gap_moves_the_sound() {
         let mut pace = Pace::new(2.0);
         pace.push(vec![0.5; 960], 0);
@@ -1457,13 +1581,13 @@ mod live {
     }
 
     /// `SNAP_EXPORT_IN=<mp4> cargo test --release -p snapling-win cut_live -- --ignored
-    /// --nocapture`: seconds 1-4 and 8-12 at speed 1 and 2 into the temp folder.
+    /// --nocapture`: seconds 1-4 and 8-12 at speed 1, 1.5 and 2 into the temp folder.
     #[test]
     #[ignore]
     fn cut_live() {
         let src = std::env::var("SNAP_EXPORT_IN").expect("SNAP_EXPORT_IN=<mp4>");
         let dir = std::env::temp_dir();
-        for speed in [1.0, 2.0] {
+        for speed in [1.0, 1.5, 2.0] {
             let t0 = Instant::now();
             let dst = dir.join(format!("snapling-cut-{speed}.mp4"));
             let (_, bytes) = cut(

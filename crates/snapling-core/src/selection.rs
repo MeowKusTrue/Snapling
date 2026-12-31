@@ -210,11 +210,18 @@ impl Selection {
 
     /// Current rectangle; `None` before anything is drawn.
     pub fn rect(&self) -> Option<Rect> {
-        let r = selection_rect(
-            self.start,
-            self.current,
-            self.square && self.mode != Mode::Moving,
-        );
+        let square = self.square && self.mode != Mode::Moving;
+        let (a, mut b) = (self.start, self.current);
+        if square {
+            // The side ends where the screen does.
+            let room = |a: i32, b: i32, end: i32| if b < a { a } else { end - a };
+            let side = room(a.x, b.x, self.bounds.width)
+                .min(room(a.y, b.y, self.bounds.height))
+                .max(0);
+            b.x = a.x + (b.x - a.x).clamp(-side, side);
+            b.y = a.y + (b.y - a.y).clamp(-side, side);
+        }
+        let r = selection_rect(a, b, square);
         (r.width > 0 && r.height > 0).then_some(r)
     }
 
@@ -323,7 +330,11 @@ impl Selection {
         if self.mode == Mode::Idle {
             return;
         }
-        let was_drawing = self.mode == Mode::Drawing;
+        let min = if self.mode == Mode::Drawing {
+            MIN_SELECTION_PX
+        } else {
+            1
+        };
         if let Some(r) = self.rect() {
             let r = shift_rect(r, 0, 0, Some(self.bounds));
             self.start = Point {
@@ -338,14 +349,12 @@ impl Selection {
         self.mode = Mode::Idle;
         self.pan = false;
         self.square = false;
-        if was_drawing {
-            self.confirmed = self
-                .rect()
-                .is_some_and(|r| r.width >= MIN_SELECTION_PX && r.height >= MIN_SELECTION_PX);
-            if !self.confirmed {
-                self.start = Point::default();
-                self.current = Point::default();
-            }
+        self.confirmed = self
+            .rect()
+            .is_some_and(|r| r.width >= min && r.height >= min);
+        if !self.confirmed {
+            self.start = Point::default();
+            self.current = Point::default();
         }
     }
 
@@ -356,11 +365,8 @@ impl Selection {
 
     pub fn nudge(&mut self, dx: i32, dy: i32) {
         let Some(r) = self.rect() else { return };
-        let r = shift_rect(r, dx, dy, Some(self.bounds));
-        let (sx, sy) = (
-            r.left - self.start.x.min(self.current.x),
-            r.top - self.start.y.min(self.current.y),
-        );
+        let to = shift_rect(r, dx, dy, Some(self.bounds));
+        let (sx, sy) = (to.left - r.left, to.top - r.top);
         self.start.x += sx;
         self.start.y += sy;
         self.current.x += sx;
@@ -616,6 +622,39 @@ mod tests {
         s.drag(p(400, 200), true);
         s.release();
         assert_eq!(s.rect(), Some(r(100, 100, 300, 300)));
+    }
+
+    #[test]
+    fn a_square_ends_at_the_screen_edge() {
+        let mut s = Selection::new(1920, 1080);
+        s.press(p(100, 100), true, 8);
+        s.drag(p(1700, 400), true);
+        assert_eq!(s.rect(), Some(r(100, 100, 980, 980)));
+        s.release();
+        assert_eq!(s.rect(), Some(r(100, 100, 980, 980)));
+    }
+
+    #[test]
+    fn space_pans_a_square_drawn_up_left() {
+        let mut s = Selection::new(1920, 1080);
+        s.press(p(500, 500), true, 8);
+        s.drag(p(300, 450), true);
+        s.set_pan(true);
+        s.drag(p(310, 460), true);
+        assert_eq!(s.rect(), Some(r(310, 310, 200, 200)));
+        s.drag(p(310, 460), true);
+        assert_eq!(s.rect(), Some(r(310, 310, 200, 200)));
+    }
+
+    #[test]
+    fn a_side_pulled_to_nothing_drops_the_selection() {
+        let mut s = Selection::new(1920, 1080);
+        s.set_rect(r(100, 100, 200, 150));
+        s.press(p(100, 170), false, 8);
+        s.drag(p(300, 170), false);
+        s.release();
+        assert!(!s.confirmed());
+        assert_eq!(s.rect(), None);
     }
 
     #[test]

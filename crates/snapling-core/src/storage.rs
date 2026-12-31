@@ -456,6 +456,12 @@ pub fn save_bgra(
     format: crate::config::Format,
     jpeg_quality: u8,
 ) -> Result<PathBuf, String> {
+    // WebP ends at 16384 pixels a side, a long shot may be taller.
+    let format = if format == crate::config::Format::Webp && width.max(height) > 16_384 {
+        crate::config::Format::Png
+    } else {
+        format
+    };
     let wanted = with_ext(&dir.join(name), format.ext());
     if let Some(parent) = wanted.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
@@ -589,6 +595,9 @@ mod save_tests {
                 assert_eq!(img.get_pixel(1, 0).0, [200, 0, 10], "BGRA → RGB order");
             }
         }
+        let tall = vec![255; 2 * 17_000 * 4];
+        let tall = save_bgra(&tall, 2, 17_000, &base, Path::new("t"), Format::Webp, 90).unwrap();
+        assert!(tall.ends_with("t.png"));
         let again = save_bgra(&bgra, w, h, &base, Path::new("sub/shot"), Format::Png, 90).unwrap();
         assert!(again.ends_with("shot (2).png"));
         assert!(

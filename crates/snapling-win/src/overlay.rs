@@ -959,3 +959,63 @@ mod tests {
         assert_ne!(std::hint::black_box(&flipped)[0], 1);
     }
 }
+
+#[cfg(test)]
+mod live {
+    use super::*;
+    use std::rc::Rc;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
+    };
+
+    /// Issue #1: a drag in the real window with the picker left on. Run it on a desktop of its own;
+    /// the report goes to `SNAP_OUT`.
+    #[test]
+    #[ignore]
+    fn drag_with_picker_live() {
+        init().unwrap();
+        let mut report = String::new();
+        for auto in [None, Some(Outcome::Scroll)] {
+            set_color(true, ColorFormat::Hex);
+            let img = Image {
+                x: 0,
+                y: 0,
+                width: 1600,
+                height: 900,
+                bgra: vec![90; 1600 * 900 * 4],
+            };
+            let got = Rc::new(Cell::new(None));
+            let put = got.clone();
+            show(img, auto, move |r| {
+                put.set(Some(r.map(|r| (r.1, r.0.width, r.0.height))))
+            })
+            .unwrap();
+            let hwnd = HWND_OVERLAY.get();
+            let mut open = Vec::new();
+            for (msg, x, y) in [
+                (WM_LBUTTONDOWN, 300, 300),
+                (WM_MOUSEMOVE, 500, 400),
+                (WM_MOUSEMOVE, 900, 600),
+                (WM_LBUTTONUP, 900, 600),
+            ] {
+                let lp = LPARAM((y << 16 | x) as isize);
+                unsafe { PostMessageW(Some(hwnd), msg, WPARAM(1), lp) }.unwrap();
+                let until = std::time::Instant::now() + std::time::Duration::from_millis(150);
+                while std::time::Instant::now() < until {
+                    let mut m = MSG::default();
+                    while unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool() {
+                        unsafe { DispatchMessageW(&m) };
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                open.push(is_open());
+            }
+            report += &format!(
+                "{auto:?}: open after press, move, move, release {open:?}, got {:?}\n",
+                got.take()
+            );
+            finish(hwnd, None);
+        }
+        std::fs::write(std::env::var("SNAP_OUT").unwrap(), report).unwrap();
+    }
+}

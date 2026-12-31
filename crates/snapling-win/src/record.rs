@@ -35,6 +35,9 @@ use windows::Win32::Media::MediaFoundation::{
     eAVEncCommonRateControlMode_UnconstrainedVBR, eAVEncH264VProfile_High,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
+use windows::Win32::System::Power::{
+    ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
@@ -445,14 +448,21 @@ impl Mp4 {
             return Ok(());
         }
         let want = (active.saturating_sub(lag).as_secs_f64() * f64::from(audio::RATE)) as u64;
-        let frames = want.saturating_sub(self.heard) as usize;
-        let n = frames * audio::CHANNELS as usize;
-        if self.split.is_some() {
-            self.push_split(mix.take_split(n))
-        } else {
-            self.push_sound(&mix.take(n))
+        // Bounded and in seconds: a jump of the clock must not become hours of silence at once.
+        let second = u64::from(audio::RATE);
+        let mut left = want.saturating_sub(self.heard).min(10 * second);
+        while left > 0 {
+            let frames = left.min(second);
+            let n = frames as usize * audio::CHANNELS as usize;
+            if self.split.is_some() {
+                self.push_split(mix.take_split(n))
+            } else {
+                self.push_sound(&mix.take(n))
+            }
+            .map_err(|e| e.to_string())?;
+            left -= frames;
         }
-        .map_err(|e| e.to_string())
+        Ok(())
     }
 
     pub(crate) fn finish(self) -> windows::core::Result<()> {
@@ -512,6 +522,49 @@ pub(crate) struct Flags {
     pub(crate) stop: AtomicBool,
     pub(crate) paused: AtomicBool,
     done: AtomicBool,
+}
+
+/// A loop step longer than this is the computer asleep, not a slow frame or a still screen.
+const ASLEEP: Duration = Duration::from_secs(5);
+
+/// How much of `since`, the time from one loop step to the next, to leave out of the recording.
+pub(crate) fn sleep_gap(since: Duration, step: Duration) -> Option<Duration> {
+    (since > ASLEEP).then(|| since.saturating_sub(step))
+}
+
+/// One step of a recording loop: a sleep since the last one counts as a pause; whether it did.
+pub(crate) fn skip_sleep(
+    stepped: &mut Instant,
+    held: &mut Duration,
+    step: Duration,
+    mix: &Mixer,
+) -> bool {
+    let now = Instant::now();
+    let gap = sleep_gap(now.duration_since(*stepped), step);
+    *stepped = now;
+    if let Some(gap) = gap {
+        *held += gap;
+        mix.skip();
+    }
+    gap.is_some()
+}
+
+/// Keeps the computer and the display on while it lives; the state belongs to the thread.
+struct Awake;
+
+impl Awake {
+    fn hold() -> Self {
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)
+        };
+        Awake
+    }
+}
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+    }
 }
 
 static FIRST_FRAME: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
@@ -593,6 +646,8 @@ impl Recording {
 }
 
 fn record(area: Rect, rec: Record, path: PathBuf, flags: &Flags) -> Result<Finished, String> {
+    // Here and not in the GPU path: the replay buffer shares that and must let the PC sleep.
+    let _awake = Awake::hold();
     let (stop, paused) = (&flags.stop, &flags.paused);
     let top = if rec.format == RecordFormat::Mp4 {
         60
@@ -690,7 +745,16 @@ fn record(area: Rect, rec: Record, path: PathBuf, flags: &Flags) -> Result<Finis
     let mut stopped = None;
     let mut fault = None;
     let (mut written, mut spent) = (0u64, Duration::ZERO);
-    while !stop.load(Ordering::Relaxed) && limit.is_none_or(|l| begin.elapsed() - held < l) {
+    let mut stepped = begin;
+    loop {
+        let before = held;
+        if skip_sleep(&mut stepped, &mut held, step, &mix) {
+            prev += held - before;
+            last_grab = stepped;
+        }
+        if stop.load(Ordering::Relaxed) || limit.is_some_and(|l| begin.elapsed() - held >= l) {
+            break;
+        }
         if paused.load(Ordering::Relaxed) {
             let from = Instant::now();
             while paused.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
@@ -703,6 +767,7 @@ fn record(area: Rect, rec: Record, path: PathBuf, flags: &Flags) -> Result<Finis
             held += from.elapsed();
             prev += from.elapsed();
             last_grab = Instant::now();
+            stepped = last_grab;
             continue;
         }
         let tick = Instant::now();
@@ -751,10 +816,10 @@ fn record(area: Rect, rec: Record, path: PathBuf, flags: &Flags) -> Result<Finis
             sound.and(m.finish().map_err(|e| e.to_string()))
         }
     };
-    if let Some(e) = fault {
-        return Err(e);
+    // What was written stays: an error is the reason it stopped, fatal only with no frame.
+    if let Some(e) = fault.or(closed.err()) {
+        stopped.get_or_insert(e);
     }
-    closed?;
     let bgra = last.ok_or_else(|| {
         stopped
             .clone()
@@ -956,6 +1021,15 @@ fn stitch_page(area: Rect) -> Result<Option<Image>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_long_step_is_a_sleep() {
+        let step = Duration::from_millis(100);
+        assert_eq!(sleep_gap(step, step), None);
+        assert_eq!(sleep_gap(ASLEEP, step), None);
+        let hour = Duration::from_secs(3600);
+        assert_eq!(sleep_gap(hour, step), Some(hour - step));
+    }
 
     #[test]
     fn mp4_frames_make_a_real_file() {

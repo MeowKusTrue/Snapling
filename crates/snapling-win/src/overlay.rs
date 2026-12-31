@@ -19,25 +19,28 @@ use windows::Win32::Graphics::Gdi::{
     DeleteObject, EndPaint, GdiFlush, GetMonitorInfoW, HBITMAP, HDC, InvalidateRect,
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, PAINTSTRUCT, SRCCOPY, SelectObject,
 };
-use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, GetClipboardData, GetClipboardOwner, OpenClipboard,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VIRTUAL_KEY, VK_BACK,
-    VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN, VK_RIGHT,
-    VK_RWIN, VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_TAB, VK_UP,
+    GetAsyncKeyState, GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VIRTUAL_KEY,
+    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN,
+    VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, GetCursorPos, GetForegroundWindow, HWND_TOPMOST,
-    IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
-    IDC_SIZEWE, KillTimer, LoadCursorW, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOW,
-    SWP_NOACTIVATE, SetCursor, SetCursorPos, SetForegroundWindow, SetTimer, SetWindowPos,
-    ShowWindow, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, GWL_EXSTYLE, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetWindowLongW, HWND_NOTOPMOST, HWND_TOPMOST, IDC_CROSS, IDC_HAND,
+    IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsHungAppWindow,
+    KillTimer, LoadCursorW, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetCursorPos, SetForegroundWindow, SetTimer,
+    SetWindowPos, ShowWindow, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DISPLAYCHANGE, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK,
+    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN,
+    WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -371,8 +374,10 @@ pub fn show(
         })
     });
     RETAKEN.set(0);
+    ASIDE.set(Aside::No);
     // Only what is pressed from here on counts.
-    let _ = [VK_LWIN, VK_RWIN, VK_SNAPSHOT, VK_ESCAPE].map(pressed_since);
+    let _ = [VK_LWIN, VK_RWIN, VK_SNAPSHOT].map(pressed_since);
+    ESC_HELD.set(unsafe { GetAsyncKeyState(VK_ESCAPE.0.into()) } < 0);
     crate::live_area::suspend(true);
     with(pump);
     unsafe {
@@ -381,6 +386,7 @@ pub fn show(
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(Some(hwnd));
+        WAS_FRONT.set(GetForegroundWindow() == hwnd);
         SetTimer(Some(hwnd), FOCUS_TIMER, 300, None);
     }
     Ok(())
@@ -389,9 +395,15 @@ pub fn show(
 thread_local! {
     static HIGH_HALF: Cell<u16> = const { Cell::new(0) };
     static RETAKEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The overlay had the keyboard: only then can the user have left it.
+    static WAS_FRONT: Cell<bool> = const { Cell::new(false) };
+    static ESC_HELD: Cell<bool> = const { Cell::new(false) };
+    static ASIDE: Cell<Aside> = const { Cell::new(Aside::No) };
 }
 
 const FOCUS_TIMER: usize = 2;
+/// Bit of a mouse message: the left button is down.
+const MK_LBUTTON: usize = 1;
 
 fn pressed_since(k: VIRTUAL_KEY) -> bool {
     unsafe { GetAsyncKeyState(k.0.into()) != 0 }
@@ -408,18 +420,82 @@ fn system_snip() -> bool {
     win || print || front.contains("screenclipping") || front.contains("snippingtool")
 }
 
-/// Nobody has the keyboard: one failed try to take it back is not the last one.
+/// Every 300 ms: the keyboard may be elsewhere without a word, such as when the overlay was
+/// opened by a timer or a side button and Windows refused it the focus. Esc must close it then too.
 fn watch_focus(hwnd: HWND) {
-    let esc = pressed_since(VK_ESCAPE);
-    if !is_open() || !unsafe { GetForegroundWindow() }.is_invalid() {
+    let state = unsafe { GetAsyncKeyState(VK_ESCAPE.0.into()) };
+    // One press is one answer: held down it would also confirm the «press again» plate.
+    let held = ESC_HELD.replace(state < 0);
+    let esc = state != 0 && !held;
+    if !is_open() {
         return;
     }
-    if esc {
+    let front = unsafe { GetForegroundWindow() };
+    if front == hwnd {
+        WAS_FRONT.set(true);
+        return;
+    }
+    // Set aside, it leaves the keyboard to the window in front.
+    if esc && (front.is_invalid() || ASIDE.get() == Aside::No) {
         return key_down(hwnd, VK_ESCAPE.0);
     }
-    if with(|s| s.session.away()) == Some(false) && !system_snip() {
-        refocus();
+    if ASIDE.get() == Aside::Falling && !front.is_invalid() {
+        lower(hwnd);
     }
+    if with(|s| s.session.away()) == Some(false) {
+        lost_focus(hwnd);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Aside {
+    No,
+    /// Under the other windows as soon as one of them comes to the front.
+    Falling,
+    Low,
+}
+
+/// With drawings kept the overlay must not hide the window the user went to.
+fn lower(hwnd: HWND) {
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    unsafe {
+        let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
+        let front = GetForegroundWindow();
+        let top = GetWindowLongW(front, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+        let mut class = [0u16; 16];
+        let n = GetClassNameW(front, &mut class) as usize;
+        // Under the desktop nobody would find it again.
+        let desktop = ["Progman", "WorkerW"].contains(&&*String::from_utf16_lossy(&class[..n]));
+        let covers = !front.is_invalid() && front != hwnd && !top && !desktop;
+        if covers {
+            let _ = SetWindowPos(hwnd, Some(front), 0, 0, 0, 0, flags);
+        }
+        ASIDE.set(if covers { Aside::Low } else { Aside::Falling });
+    }
+}
+
+fn raise(hwnd: HWND) {
+    if ASIDE.replace(Aside::No) != Aside::No {
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        let _ = unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags) };
+    }
+}
+
+/// A monitor came, went or changed its size: the frozen picture no longer fits the desktop.
+fn screens_changed(hwnd: HWND) {
+    let (x, y, w, h) = crate::virtual_screen();
+    let same = |s: &mut State| s.origin == (x, y) && (s.width as i32, s.height as i32) == (w, h);
+    if with(same) != Some(false) {
+        return;
+    }
+    if with(|s| s.session.has_marks()) != Some(true) {
+        return finish(hwnd, None);
+    }
+    // Enter and Esc still work on the drawings.
+    with(|s| s.origin = (x, y));
+    let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+    let _ = unsafe { SetWindowPos(hwnd, None, x, y, 0, 0, flags) };
+    invalidate(hwnd, true);
 }
 
 /// Alt+Tab or Win closes the overlay; a window that pops up by itself does not.
@@ -429,7 +505,7 @@ fn lost_focus(hwnd: HWND) {
         return;
     }
     let held = |k: u16| unsafe { GetAsyncKeyState(k as i32) } < 0;
-    let user = held(VK_MENU.0) || system_snip();
+    let user = (held(VK_MENU.0) || system_snip()) && WAS_FRONT.get();
     // The key may be let go in another window.
     if with(|s| s.session.peek(false)) == Some(true) {
         invalidate(hwnd, true);
@@ -454,6 +530,7 @@ fn lost_focus(hwnd: HWND) {
         unsafe {
             let _ = ReleaseCapture();
         }
+        lower(hwnd);
         return invalidate(hwnd, true);
     }
     RETAKEN.set(tries + 1);
@@ -466,6 +543,7 @@ fn lost_focus(hwnd: HWND) {
 /// The capture hotkey over an open overlay: it may be waiting for the keyboard after Alt+Tab.
 pub fn refocus() {
     let hwnd = HWND_OVERLAY.get();
+    raise(hwnd);
     unsafe {
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(Some(hwnd));
@@ -671,6 +749,10 @@ fn key_of(vk: u16) -> Option<Key> {
 /// Text on the clipboard, if any.
 fn clipboard_text(hwnd: HWND) -> Option<String> {
     unsafe {
+        // The owner may be asked for the text only now: one that hangs would hang the overlay.
+        if GetClipboardOwner().is_ok_and(|w| IsHungAppWindow(w).as_bool()) {
+            return None;
+        }
         OpenClipboard(Some(hwnd)).ok()?;
         let text = GetClipboardData(u32::from(CF_UNICODETEXT.0))
             .ok()
@@ -765,6 +847,13 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         }
         WM_MOUSEMOVE => {
             let (p, m) = (lparam_point(lp), mods());
+            // The button went up under a lock screen or another window: the drag ends there, and
+            // what it would have started does not.
+            if wp.0 & MK_LBUTTON == 0 && unsafe { GetCapture() } == hwnd {
+                with(|s| s.session.release());
+                let _ = unsafe { ReleaseCapture() };
+                invalidate(hwnd, true);
+            }
             if with(|s| s.session.moved(p, m)) == Some(true) {
                 invalidate(hwnd, false);
             }
@@ -791,6 +880,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 invalidate(hwnd, true);
             }
         }
+        WM_DISPLAYCHANGE => screens_changed(hwnd),
         WM_CLOSE => {
             if let Some(done) = with(|s| s.session.close())
                 && step(hwnd, done)
@@ -821,6 +911,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         }
         WM_ACTIVATE if wp.0 & 0xFFFF == 0 => lost_focus(hwnd),
         WM_ACTIVATE => {
+            raise(hwnd);
             if with(|s| s.session.set_away(false)) == Some(true) {
                 invalidate(hwnd, true);
             }
@@ -873,7 +964,13 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             } else if down {
                 // A held key must not answer the «press again» plate by itself.
                 let held = lp.0 & (1 << 30) != 0;
-                if held && (vk == VK_ESCAPE.0 || vk == u16::from(b'I') || vk == u16::from(b'C')) {
+                let warned = with(|s| s.session.warning_left().is_some()) == Some(true);
+                if held
+                    && (warned
+                        || vk == VK_ESCAPE.0
+                        || vk == u16::from(b'I')
+                        || vk == u16::from(b'C'))
+                {
                     return LRESULT(0);
                 }
                 key_down(hwnd, vk);

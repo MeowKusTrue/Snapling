@@ -260,7 +260,7 @@ async fn session(path: &std::path::Path, stop: &AtomicBool) -> zbus::Result<()> 
             if dbus.get_name_owner(service.clone()).await? != owner {
                 return Err(zbus::Error::Failure("служба KDE перезапущена".into()));
             }
-            match Config::load_or_create(path) {
+            match Config::reload(path) {
                 Ok(cfg) if loaded.as_ref() != Some(&replay_gated(&cfg)) => {
                     let hk = replay_gated(&cfg);
                     active = bind(&p, &hk).await?;

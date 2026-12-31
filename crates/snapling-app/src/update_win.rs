@@ -126,7 +126,15 @@ pub fn start() {
     if let Ok(text) = std::fs::read_to_string(news_file()) {
         let _ = std::fs::remove_file(news_file());
         let _ = std::fs::remove_dir_all(update_dir());
-        UPDATED.set(read_news(&text).filter(|n| number(&n.tag) == current()));
+        let news = read_news(&text);
+        if let Some(n) = news.as_ref().filter(|n| number(&n.tag) != current()) {
+            warn!("update: {} did not get installed", n.tag);
+            snapling_win::warn(&tf(
+                "Версия {v} не установилась, работает прежняя.\nПопробуй ещё раз в настройках: раздел обновлений.",
+                &[("v", &number(&n.tag))],
+            ));
+        }
+        UPDATED.set(news.filter(|n| number(&n.tag) == current()));
     }
     std::thread::spawn(|| {
         let mut next = 0;

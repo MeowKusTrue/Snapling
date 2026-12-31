@@ -63,9 +63,29 @@ Filename: "{app}\snapling.exe"; Flags: nowait; Check: WizardSilent and Launches
 Filename: "schtasks"; Parameters: "/Delete /TN Snapling /F"; Flags: runhidden; RunOnceId: "autostart"
 
 [Code]
+var
+  Installed: Boolean;
+
 function Launches: Boolean;
 begin
   Result := ExpandConstant('{param:NOLAUNCH|0}') <> '1';
+end;
+
+procedure CurStepChanged(Step: TSetupStep);
+begin
+  if Step = ssPostInstall then
+    Installed := True;
+end;
+
+// A silent update that failed brings the old version back, otherwise the tray would just be gone.
+procedure DeinitializeSetup;
+var
+  Back: String;
+  Code: Integer;
+begin
+  Back := ExpandConstant('{param:BACK}');
+  if not Installed and (Back <> '') and Launches then
+    Exec(Back, '', '', SW_SHOWNORMAL, ewNoWait, Code);
 end;
 
 procedure CurUninstallStepChanged(Step: TUninstallStep);

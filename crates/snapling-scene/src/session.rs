@@ -537,7 +537,7 @@ impl Session {
             Some(t("Рисунки на месте. Нажми сюда, чтобы продолжить"))
         } else {
             self.warning_left()
-                .map(|_| t("Esc ещё раз: пометки пропадут"))
+                .map(|_| t("Нажми ещё раз: пометки пропадут"))
         };
         if let Some(note) = note {
             crate::place_warning(&mut lay, note, sc.cursor_monitor, sc.scale);
@@ -1504,6 +1504,9 @@ impl Session {
                         | Outcome::Record
                         | Outcome::Scroll
                         | Outcome::Follow
+                        | Outcome::Text
+                        | Outcome::Translate
+                        | Outcome::Qr
                 )
         );
         if !loses || !self.has_marks() || self.warning_left().is_some() {
@@ -2896,6 +2899,8 @@ mod tests {
         ));
         s.control(Control::Select);
         drag(&mut s, pt(20, 20), pt(120, 120));
+        // The drawings would be lost: asked once.
+        assert_eq!(s.key(Key::Char('q'), NONE), Step::Stay);
         assert_eq!(s.key(Key::Char('q'), NONE), Step::Done(Outcome::Qr));
         let shot = s.result(Outcome::Qr).unwrap();
         let at = (30 * shot.width as usize + 30) * 4;

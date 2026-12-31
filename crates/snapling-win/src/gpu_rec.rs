@@ -8,7 +8,7 @@ use crate::audio::Mixer;
 use crate::dup::{copy_frame, find_output};
 use crate::hdr::Tonemap;
 use crate::input_fx::{Cam, Fx, Painter, view_rect};
-use crate::record::{Finished, Flags, GRAB_TIMEOUT, Mp4, Mp4Cfg, Stats, video_type};
+use crate::record::{Finished, Flags, GRAB_TIMEOUT, Mp4, Mp4Cfg, Stats, skip_sleep, video_type};
 use crate::studio_log::CursorLog;
 use crate::webcam::{self, CamFile, Webcam};
 use snapling_core::config::Record;
@@ -714,7 +714,15 @@ pub(crate) fn record(
         encoder,
         ..Stats::default()
     };
-    while !stop.load(Ordering::Relaxed) && limit.is_none_or(|l| begin.elapsed() - held < l) {
+    let step = Duration::from_nanos(step_ns);
+    let mut stepped = begin;
+    loop {
+        if skip_sleep(&mut stepped, &mut held, step, mix) {
+            last_ok = stepped;
+        }
+        if stop.load(Ordering::Relaxed) || limit.is_some_and(|l| begin.elapsed() - held >= l) {
+            break;
+        }
         if paused.load(Ordering::Relaxed) {
             let from = Instant::now();
             if let Some(l) = &log {
@@ -733,6 +741,7 @@ pub(crate) fn record(
             }
             held += from.elapsed();
             last_ok = Instant::now();
+            stepped = last_ok;
             continue;
         }
         if gpu.resized {
@@ -750,6 +759,10 @@ pub(crate) fn record(
         let due = begin + held + Duration::from_nanos(step_ns * next);
         if let Some(wait) = due.checked_duration_since(Instant::now()) {
             std::thread::sleep(wait);
+        }
+        // Most of the time goes into that wait, so most sleeps of the PC land there.
+        if skip_sleep(&mut stepped, &mut held, step, mix) {
+            last_ok = stepped;
         }
         let active = (begin.elapsed()).saturating_sub(held);
         let n = (active.as_nanos() as u64 / step_ns).max(next);

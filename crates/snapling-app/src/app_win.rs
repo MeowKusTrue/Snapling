@@ -197,6 +197,11 @@ thread_local! {
     /// The language problem check ran at least once.
     static CHECKED_OCR: Cell<bool> = const { Cell::new(false) };
     static ASKED_SNIP: Cell<bool> = const { Cell::new(false) };
+    /// PrtScn is ours in the settings, but the Snipping Tool takes it: a question to ask.
+    static ASK_PRTSCN: Cell<bool> = const { Cell::new(false) };
+    static ASK_WIN_SHIFT_S: Cell<bool> = const { Cell::new(false) };
+    static HAS_PRTSCN: Cell<bool> = const { Cell::new(false) };
+    static QUITTING: Cell<bool> = const { Cell::new(false) };
     /// `[capture] toast`.
     static TOAST: Cell<bool> = const { Cell::new(true) };
     /// `[capture] open_editor`.
@@ -413,6 +418,16 @@ fn init_log() {
             "panic in thread {}: {p}\n{trace}",
             thread.name().unwrap_or("?")
         );
+        // It ends the process: without a word the tray icon would just be gone.
+        if cfg!(panic = "abort")
+            && let Ok(exe) = std::env::current_exe()
+        {
+            let tray = std::env::args_os().len() == 1;
+            let mode = if tray { "crash-tray" } else { "crash-window" };
+            let _ = std::process::Command::new(exe)
+                .args(["--oom", mode])
+                .spawn();
+        }
     }));
 }
 
@@ -871,10 +886,20 @@ type Saved = std::sync::Arc<std::sync::Mutex<Option<PathBuf>>>;
 fn save_async(img: snapling_win::Image, app: String, kind: &'static str, slot: Saved) {
     let Some((dir, cfg)) = SAVE.with(|s| s.borrow().clone()) else {
         warn!("save skipped: no valid folder");
-        return;
+        let e = t("Сохранение отключено — проверь папку в настройках.").to_string();
+        let shot = Unsaved {
+            img,
+            app,
+            kind,
+            slot,
+            e,
+        };
+        UNSAVED.lock().unwrap_or_else(|e| e.into_inner()).push(shot);
+        return snapling_win::record::wake(snapling_win::record::this_thread());
     };
     let stamp = snapling_win::local_stamp();
-    std::thread::spawn(move || {
+    let tray = snapling_win::record::this_thread();
+    wait_on_exit(std::thread::spawn(move || {
         let t0 = Instant::now();
         let name = storage::render_name(&cfg.name, stamp, &app);
         let saved = storage::prepare_dir(&dir).and_then(|d| {
@@ -909,14 +934,88 @@ fn save_async(img: snapling_win::Image, app: String, kind: &'static str, slot: S
                 if let Err(e) = history::append(&history_file(), &entry) {
                     warn!("history: {e}");
                 }
+                SAVE_WORKS.store(true, Ordering::Relaxed);
+                snapling_win::record::wake(tray);
             }
             Err(e) => {
                 error!("save: {e}");
-                play(Sound::Error);
-                snapling_win::warn(&tf("Не удалось сохранить снимок.\n{e}", &[("e", &e)]));
+                let shot = Unsaved {
+                    img,
+                    app,
+                    kind,
+                    slot,
+                    e,
+                };
+                UNSAVED.lock().unwrap_or_else(|e| e.into_inner()).push(shot);
+                snapling_win::record::wake(tray);
             }
         }
+    }));
+}
+
+/// A shot whose file could not be written.
+struct Unsaved {
+    img: snapling_win::Image,
+    app: String,
+    kind: &'static str,
+    slot: Saved,
+    e: String,
+}
+
+static UNSAVED: Mutex<Vec<Unsaved>> = Mutex::new(Vec::new());
+
+thread_local! {
+    /// Kept until they are on the disk: another card may take the place of theirs.
+    static UNSAVED_HELD: RefCell<Vec<Unsaved>> = const { RefCell::new(Vec::new()) };
+}
+/// The disk takes files again.
+static SAVE_WORKS: AtomicBool = AtomicBool::new(false);
+const UNSAVED_MAX: usize = 5;
+
+fn save_again() {
+    for s in UNSAVED_HELD.take() {
+        save_async(s.img, s.app, s.kind, s.slot);
+    }
+}
+
+/// The shots that did not get to the disk: the last on the clipboard, all on a card that tries
+/// again; the next shot that gets there takes them along.
+fn poll_unsaved() {
+    if SAVE_WORKS.swap(false, Ordering::Relaxed) {
+        save_again();
+    }
+    let failed = std::mem::take(&mut *UNSAVED.lock().unwrap_or_else(|e| e.into_inner()));
+    let Some(last) = failed.last() else { return };
+    play(Sound::Error);
+    let title = if copy(&last.img, Instant::now()) {
+        t("Снимок не сохранился, но он в буфере")
+    } else {
+        t("Снимок не сохранился")
+    };
+    let sub = plain_error(&last.e);
+    let shown = thumb(snapling_win::Image {
+        bgra: last.img.bgra.clone(),
+        ..last.img
     });
+    UNSAVED_HELD.with_borrow_mut(|held| {
+        held.extend(failed);
+        let extra = held.len().saturating_sub(UNSAVED_MAX);
+        if extra > 0 {
+            warn!("{extra} unsaved shots dropped");
+            held.drain(..extra);
+        }
+    });
+    snapling_win::toast::show(
+        Some(shown),
+        ToastKind::Error { retry: true },
+        title.to_string(),
+        sub,
+        Box::new(|action, _| match action {
+            ToastAction::Retry => save_again(),
+            ToastAction::Log => open_path(&app_dir("LOCALAPPDATA").join("snapling.log")),
+            _ => {}
+        }),
+    );
 }
 
 /// Shutter sound, copy (if enabled or `force_copy`), then save when `auto_save` is on.
@@ -932,7 +1031,9 @@ fn deliver(
     let copied = wanted && copy(&img, t0);
     let auto_save = SAVE.with(|s| s.borrow().as_ref().is_some_and(|(_, c)| c.auto_save));
     let saved = Saved::default();
-    if TOAST.get() && !EDITOR_ON_CAPTURE.get() && !snapling_win::fullscreen_game() {
+    // Nowhere else to be found: the card comes whatever the settings say.
+    let lost = wanted && !copied && !auto_save && !EDITOR_ON_CAPTURE.get();
+    if lost || TOAST.get() && !EDITOR_ON_CAPTURE.get() && !snapling_win::fullscreen_game() {
         let saved = auto_save.then(|| saved.clone());
         if wanted && !copied {
             let shot = snapling_win::Image {
@@ -1737,7 +1838,10 @@ fn capture_rect(screen_rect: Option<Rect>, kind: &'static str) {
     };
     match img.crop(local) {
         Some(part) => deliver(part, t0, app, kind, false),
-        None => warn!("region {r:?} is off screen"),
+        None => {
+            warn!("region {r:?} is off screen");
+            capture_region(None);
+        }
     }
 }
 
@@ -1822,7 +1926,13 @@ fn capture_region(auto: Option<Outcome>) {
             Outcome::Copy => deliver(img, Instant::now(), app, "region", true),
             Outcome::Save if SAVE.with(|s| s.borrow().is_none()) => {
                 play(Sound::Error);
-                snapling_win::warn(t("Сохранение отключено — проверь папку в настройках."));
+                let text = t("Сохранение отключено — проверь папку в настройках.");
+                if copy(&img, Instant::now()) {
+                    snapling_win::warn(&format!("{text}\n{}", t("Снимок скопирован")));
+                } else {
+                    snapling_win::warn(text);
+                    not_copied(img, app, None);
+                }
             }
             Outcome::Save => {
                 play(Sound::Capture);
@@ -1878,7 +1988,7 @@ fn capture_region(auto: Option<Outcome>) {
             "overlay: grab {grab} ms, shown {} ms",
             t0.elapsed().as_millis()
         ),
-        Err(e) => error!("overlay: {e}"),
+        Err(e) => capture_failed(e),
     }
 }
 
@@ -2114,20 +2224,7 @@ fn notify_error(title: &str, raw: &str, retry: bool) {
         snapling_win::toast::close();
         return;
     }
-    let low = raw.to_lowercase();
-    let any = |keys: &[&str]| keys.iter().any(|k| low.contains(k));
-    let sub = if any(&["d3d", "dxgi", "device_removed", "device_reset", "887a00"]) {
-        t("Видеокарта сбросилась. Обычно помогает перезапуск повтора.").to_string()
-    } else if any(&["os error 112)", "os error 39)", "80070070", "80070027"]) {
-        t("На диске кончилось место").to_string()
-    } else if any(&["os error 5)", "80070005"]) {
-        t("Нет доступа к файлу или папке").to_string()
-    } else if any(&["os error 2)", "os error 3)", "80070002", "80070003"]) {
-        t("Файл не найден").to_string()
-    } else {
-        let first = raw.lines().next().unwrap_or_default();
-        tf("Что-то пошло не так: {e}", &[("e", &first)])
-    };
+    let sub = plain_error(raw);
     snapling_win::toast::show(
         None,
         ToastKind::Error { retry },
@@ -2139,6 +2236,24 @@ fn notify_error(title: &str, raw: &str, retry: bool) {
             _ => {}
         }),
     );
+}
+
+/// What failed, in plain words.
+fn plain_error(raw: &str) -> String {
+    let low = raw.to_lowercase();
+    let any = |keys: &[&str]| keys.iter().any(|k| low.contains(k));
+    if any(&["d3d", "dxgi", "device_removed", "device_reset", "887a00"]) {
+        t("Видеокарта сбросилась. Обычно помогает перезапуск повтора.").to_string()
+    } else if any(&["os error 112)", "os error 39)", "80070070", "80070027"]) {
+        t("На диске кончилось место").to_string()
+    } else if any(&["os error 5)", "80070005"]) {
+        t("Нет доступа к файлу или папке").to_string()
+    } else if any(&["os error 2)", "os error 3)", "80070002", "80070003"]) {
+        t("Файл не найден").to_string()
+    } else {
+        let first = raw.lines().next().unwrap_or_default();
+        tf("Что-то пошло не так: {e}", &[("e", &first)])
+    }
 }
 
 fn file_name(p: &Path) -> String {
@@ -2760,6 +2875,17 @@ fn begin_recording(area: Rect, app: String) {
         area.height,
         path.display()
     );
+    let begun = history::Entry::new(
+        history::time_string(snapling_win::local_stamp()),
+        &path.to_string_lossy(),
+        (area.width as u32, area.height as u32),
+        &app,
+        "record",
+        "",
+    );
+    if let Err(e) = history::append(&unfinished_file(), &begun) {
+        warn!("recording note: {e}");
+    }
     let thread = snapling_win::record::this_thread();
     let run = Recording::start(area, rec, path.clone(), thread);
     RECORDING.with(|r| *r.borrow_mut() = Some((run, app)));
@@ -2768,6 +2894,44 @@ fn begin_recording(area: Rect, app: String) {
         began: Some(Instant::now()),
         ..RecMarks::default()
     });
+}
+
+/// The recording going on: what a crash or a sign-out leaves of it is found by the next start.
+fn unfinished_file() -> PathBuf {
+    app_dir("LOCALAPPDATA").join("recording.jsonl")
+}
+
+fn recover_recording() {
+    let file = unfinished_file();
+    let left = history::load(&file);
+    let _ = std::fs::remove_file(&file);
+    let known = history::load(&history_file());
+    for entry in left {
+        let path = PathBuf::from(&entry.path);
+        let Ok(size) = std::fs::metadata(&path).map(|m| m.len()) else {
+            continue;
+        };
+        if known.iter().any(|k| k.path == entry.path) {
+            continue;
+        }
+        if size == 0 {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        warn!("recording recovered: {} bytes, {}", size, path.display());
+        if let Err(e) = history::append(&history_file(), &entry) {
+            warn!("history: {e}");
+        }
+        let note = t("Snapling закрылся во время записи").to_string();
+        notify_video(
+            t("Запись восстановлена"),
+            path,
+            false,
+            None,
+            None,
+            Some(note),
+        );
+    }
 }
 
 fn start_long_shot(img: &snapling_win::Image, app: String) {
@@ -2795,6 +2959,7 @@ fn finish_jobs() {
     });
     if let Some((run, app)) = ended {
         snapling_win::rec_ui::hide();
+        let _ = std::fs::remove_file(unfinished_file());
         let discard = run.discarded();
         let marks = MARKS_REC.take().at;
         match run.join() {
@@ -2864,6 +3029,9 @@ fn keep_recording(done: snapling_win::record::Finished, app: &str, entry: &histo
     if let Err(e) = history::append(&history_file(), entry) {
         warn!("history: {e}");
     }
+    if QUITTING.get() {
+        return;
+    }
     let note = match &done.stopped {
         Some(why) => Some((t("Запись остановилась раньше"), stop_reason(why))),
         None if done.sound_errors.is_empty() => None,
@@ -2923,8 +3091,14 @@ fn stop_reason(why: &str) -> String {
     }
 }
 
-/// Recycle bin work of deleted recordings, waited for on exit.
+/// Files being written or sent to the recycle bin, waited for on exit.
 static BINNING: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+fn wait_on_exit(work: std::thread::JoinHandle<()>) {
+    let mut all = BINNING.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|w| !w.is_finished());
+    all.push(work);
+}
 
 /// A deleted recording: still in its place while its card can bring it back, to the recycle bin
 /// once the card is gone, however it goes.
@@ -2944,7 +3118,7 @@ impl Drop for Doomed {
                 snapling_win::warn(&e);
             }
         });
-        BINNING.lock().unwrap_or_else(|e| e.into_inner()).push(bin);
+        wait_on_exit(bin);
     }
 }
 
@@ -3187,6 +3361,7 @@ fn apply_hotkeys(cfg: &Config) -> Vec<String> {
     }
     let (bindings, mut problems) = hotkey::check(&cfg.hotkeys, hotkey::reserved_on_windows);
     let mut busy = Vec::new();
+    HAS_PRTSCN.set(false);
     for (a, hk) in bindings {
         if matches!(a, Action::SaveReplay | Action::ShareClip)
             && !cfg.replay.enabled
@@ -3201,17 +3376,15 @@ fn apply_hotkeys(cfg: &Config) -> Vec<String> {
                 busy.push((a, hk.clone()));
             }
         }
-        if hk == Hotkey::parse("PrintScreen").expect("valid")
-            && snapling_win::snipping_owns_printscreen()
-            && !take_printscreen()
-        {
-            problems.push(
-                t(
-                    "PrtScn сейчас открывает «Ножницы» Windows. Исправить: настройки Snapling → \
-                 Горячие клавиши.",
-                )
-                .into(),
-            );
+        if hk == Hotkey::parse("PrintScreen").expect("valid") {
+            HAS_PRTSCN.set(true);
+            if snapling_win::snipping_owns_printscreen() {
+                if ASKED_SNIP.get() {
+                    problems.push(prtscn_taken());
+                } else {
+                    ASK_PRTSCN.set(true);
+                }
+            }
         }
     }
     BUSY_KEYS.set(busy);
@@ -3231,11 +3404,33 @@ fn retry_hotkeys() {
     });
 }
 
+fn prtscn_taken() -> String {
+    t("PrtScn сейчас открывает «Ножницы» Windows. Исправить: настройки Snapling → Горячие клавиши.")
+        .into()
+}
+
+/// The questions of the start, once the tray works and nothing else goes on.
+fn ask_waiting(cfg_path: &Path) {
+    if !(ASK_PRTSCN.get() || ASK_WIN_SHIFT_S.get())
+        || recording_busy()
+        || snapling_win::overlay::is_open()
+        || snapling_win::menu::is_open()
+        || snapling_win::fullscreen_game()
+    {
+        return;
+    }
+    if ASK_PRTSCN.take() {
+        if !take_printscreen() {
+            report(&[prtscn_taken()]);
+        }
+    } else if ASK_WIN_SHIFT_S.take() {
+        offer_snip_off(cfg_path);
+    }
+}
+
 /// Asks once per run to give PrtScn from the Snipping Tool to Snapling; `true` when it is ours.
 fn take_printscreen() -> bool {
-    if ASKED_SNIP.replace(true) {
-        return false;
-    }
+    ASKED_SNIP.set(true);
     let yes = snapling_win::ask(t(
         "Клавишу PrtScn сейчас забирают «Ножницы» Windows, и снимок Snapling не открывается. \
          Отдать PrtScn Snapling?",
@@ -3322,6 +3517,8 @@ pub(crate) fn run_update(setup: &Path, relaunch: bool) -> Result<(), String> {
             "/MERGETASKS=!autostart,!desktop",
         ])
         .args((!relaunch).then_some("/NOLAUNCH=1"))
+        // Started again when the installer fails.
+        .arg(format!("/BACK={}", exe.display()))
         .spawn()
     {
         Ok(_) => std::process::exit(0),
@@ -3471,6 +3668,10 @@ fn tray() {
         ));
         Config::default()
     });
+    let notice = Config::take_notice();
+    if let Some(notice) = &notice {
+        snapling_win::warn(notice);
+    }
     if let Err(e) = snapling_win::overlay::init() {
         error!("overlay init: {e}");
     }
@@ -3548,15 +3749,18 @@ fn tray() {
     let mut window = Window::default();
     let mut double = false;
     let mut welcome_window = Window::default();
-    if !cfg.ui.welcomed {
+    if notice.is_some() {
+        // Defaults in place of a damaged file: nothing is written over it unasked.
+    } else if !cfg.ui.welcomed {
         welcome_window.open("--welcome");
         if let Err(e) = Config::update(&cfg_path, "ui", "welcomed", true) {
             warn!("welcome: {e}");
         }
-    } else if !cfg.ui.asked_snip {
-        offer_snip_off(&cfg_path);
+    } else {
+        ASK_WIN_SHIFT_S.set(!cfg.ui.asked_snip);
     }
 
+    recover_recording();
     snapling_win::watch_show();
     crate::update_win::start();
     let mut menu_open = false;
@@ -3566,6 +3770,7 @@ fn tray() {
         match msg.message {
             snapling_win::WM_SHOW => window.show(true, None),
             snapling_win::record::WM_JOB_DONE => {
+                poll_unsaved();
                 finish_jobs();
                 poll_replay();
                 poll_exports();
@@ -3626,15 +3831,23 @@ fn tray() {
                     }
                     crate::crash::refill();
                     retry_hotkeys();
+                    // Windows may take PrtScn back while Snapling runs.
+                    if HAS_PRTSCN.get()
+                        && !ASKED_SNIP.get()
+                        && snapling_win::snipping_owns_printscreen()
+                    {
+                        ASK_PRTSCN.set(true);
+                    }
                     poll_game(&cfg);
                     snapling_win::refresh_taskbar_light();
                 }
+                ask_waiting(&cfg_path);
                 if ticks.is_multiple_of(3)
                     && let Ok(now) = std::fs::read(&cfg_path)
                     && now != cfg_text
                 {
                     cfg_text = now;
-                    match Config::load_or_create(&cfg_path) {
+                    match Config::reload(&cfg_path) {
                         Ok(new) => {
                             info!("config reloaded");
                             crate::ui::apply_language(&new.ui.language);
@@ -3839,11 +4052,15 @@ fn tray() {
             );
         }
     }
-    let running = RECORDING.with(|r| r.borrow_mut().take());
-    if let Some((run, _)) = running {
+    QUITTING.set(true);
+    if let Some((run, app)) = RECORDING.with(|r| r.borrow_mut().take()) {
         run.stop();
         // An MP4 without its end is unreadable.
-        let _ = run.join();
+        while !run.finished() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        RECORDING.with(|r| *r.borrow_mut() = Some((run, app)));
+        finish_jobs();
     }
     if let Some(run) = REPLAY.with(|r| r.borrow_mut().take()) {
         run.stop();
@@ -3852,6 +4069,9 @@ fn tray() {
     snapling_win::toast::close();
     for bin in std::mem::take(&mut *BINNING.lock().unwrap_or_else(|e| e.into_inner())) {
         let _ = bin.join();
+    }
+    for shot in std::mem::take(&mut *UNSAVED.lock().unwrap_or_else(|e| e.into_inner())) {
+        copy(&shot.img, Instant::now());
     }
     crate::update_win::on_exit();
     info!("exit");

@@ -243,7 +243,7 @@ fn main() {
     #[cfg(windows)]
     {
         if args.len() == 3 && args[1] == "--oom" {
-            return crash::dialog(args[2] == "tray");
+            return crash::dialog(&args[2].to_string_lossy());
         }
         snapling_core::mem::set_probe(snapling_win::mem::check);
         crash::arm(args.len() == 1);

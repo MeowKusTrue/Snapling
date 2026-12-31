@@ -238,9 +238,17 @@ mod spare {
     }
 
     /// `--oom`: the message itself; the tray can be started again from it.
-    pub fn dialog(tray: bool) {
+    pub fn dialog(mode: &str) {
         use snapling_core::i18n::t;
-        let (text, buttons) = if tray {
+        let (text, buttons) = if mode == "crash-tray" {
+            let text = t(
+                "В Snapling случилась ошибка, и он закрылся.\nГотовые скриншоты и записи целы. Запустить снова?",
+            );
+            (text, MB_YESNO)
+        } else if mode == "crash-window" {
+            let text = t("В окне Snapling случилась ошибка, и оно закрылось.\nОткрой его снова.");
+            (text, MB_OK)
+        } else if mode == "tray" {
             let text = t(
                 "Windows не дала памяти, и Snapling закрылся.\nГотовые скриншоты и записи целы. Запустить снова?",
             );

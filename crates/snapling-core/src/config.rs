@@ -2,9 +2,13 @@ use crate::annotate::{
     self, Align, ArrowStyle, Count, Dash, DrawStyle, Head, Route, StepStyle, TextLook, TextStyle,
 };
 use crate::color::ColorFormat;
-use crate::i18n::t;
+use crate::i18n::{t, tf};
 use serde::Deserialize;
+use std::io::Write;
 use std::path::Path;
+use std::sync::Mutex;
+
+static NOTICE: Mutex<Option<String>> = Mutex::new(None);
 
 /// Written on first start; the comments are the hotkey documentation for now.
 pub const TEMPLATE: &str = r#"# Snapling — настройки. Изменения применяются сразу после сохранения файла.
@@ -399,7 +403,7 @@ impl Scale {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Record {
     pub format: RecordFormat,
     pub fps: u32,
@@ -522,7 +526,7 @@ impl Corner {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct AudioCfg {
     pub output: String,
     pub input: String,
@@ -530,7 +534,7 @@ pub struct AudioCfg {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct WebcamCfg {
     pub device: String,
 }
@@ -555,7 +559,7 @@ impl AppAudio {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct AppAudioCfg {
     pub exe: String,
 }
@@ -580,7 +584,7 @@ impl KeysMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct ReplayCfg {
     pub enabled: bool,
     pub seconds: u32,
@@ -650,7 +654,7 @@ impl Default for Record {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct HistoryCfg {
     pub keep_days: u32,
     pub delete_files: bool,
@@ -658,7 +662,7 @@ pub struct HistoryCfg {
 
 /// Starting style of the blur brush.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Blur {
     pub gauss: bool,
     pub strength: u8,
@@ -666,7 +670,7 @@ pub struct Blur {
 
 /// Look of new shapes, shared by the overlay and the editor.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct DrawCfg {
     pub head: Head,
     pub free: bool,
@@ -798,7 +802,7 @@ pub enum Theme {
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Ui {
     pub language: String,
     pub theme: Theme,
@@ -868,7 +872,7 @@ pub enum TrayIcon {
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Capture {
     pub copy: bool,
     pub open_editor: bool,
@@ -926,7 +930,7 @@ pub enum SoundPack {
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct SoundCfg {
     pub enabled: bool,
     pub pack: SoundPack,
@@ -987,7 +991,7 @@ impl Default for SoundCfg {
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Privacy {
     pub hide_from_capture: bool,
     pub hide_windows: bool,
@@ -1053,7 +1057,7 @@ impl Online {
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Translate {
     pub online: Online,
     pub target: String,
@@ -1088,7 +1092,7 @@ impl UploadHost {
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Upload {
     pub host: UploadHost,
     pub url: String,
@@ -1110,7 +1114,7 @@ impl Default for Upload {
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Ocr {
     pub language: String,
     pub engine: Engine,
@@ -1164,7 +1168,7 @@ impl Format {
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Save {
     /// Empty: the platform's Pictures folder + `Snapling`.
     pub dir: String,
@@ -1190,7 +1194,7 @@ impl Default for Save {
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Hotkeys {
     pub capture_region: String,
     pub capture_screen: String,
@@ -1338,20 +1342,42 @@ impl Hotkeys {
 }
 
 impl Config {
-    /// Missing file: writes the commented template. Broken file: error, file left untouched.
+    /// Missing file: writes the commented template. Unreadable settings: the last good copy
+    /// `.bak`, else defaults; the file itself stays, a copy of it goes to `.broken`.
     pub fn load_or_create(path: &Path) -> Result<Self, String> {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if let Some(dir) = path.parent() {
                     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
                 }
-                std::fs::write(path, TEMPLATE).map_err(|e| format!("{}: {e}", path.display()))?;
-                TEMPLATE.to_string()
+                put(path, TEMPLATE.as_bytes())?;
+                TEMPLATE.into()
             }
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
-        toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+        match check(path, &bytes) {
+            Ok((text, cfg)) => {
+                let bak = path.with_extension("toml.bak");
+                if !text.trim().is_empty() && !bak.exists() {
+                    // A folder that cannot be written has other troubles than a missing copy.
+                    let _ = put(&bak, &bytes);
+                }
+                Ok(cfg)
+            }
+            Err(e) => recover(path, &bytes, &e).map(|(_, cfg)| cfg),
+        }
+    }
+
+    /// For polling: a half-typed file is an error, nothing is restored or written.
+    pub fn reload(path: &Path) -> Result<Self, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        check(path, &bytes).map(|(_, cfg)| cfg)
+    }
+
+    /// What to tell the user after a broken file was set aside; given out once.
+    pub fn take_notice() -> Option<String> {
+        NOTICE.lock().ok()?.take()
     }
 
     /// Settings from a file the user picked. A foreign TOML would parse into plain defaults and
@@ -1370,7 +1396,7 @@ impl Config {
         toml::from_str(text).map_err(|e| e.to_string())
     }
 
-    /// Changes one key in the file, keeping comments. A result that no longer parses is not
+    /// Changes one key in the file, keeping comments. A value that does not fit is not
     /// written. The tray notices the new mtime and applies it.
     pub fn update(
         path: &Path,
@@ -1404,20 +1430,28 @@ impl Config {
                 .is_ok_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() > 10))
         };
         let mut tries = 0;
-        while std::fs::OpenOptions::new()
+        while let Err(e) = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&lock)
-            .is_err()
         {
             tries += 1;
-            if stale(&lock) {
-                let _ = std::fs::remove_file(&lock);
-            } else if tries > 40 {
-                return Err(format!("{}: config busy", path.display()));
-            } else {
-                std::thread::sleep(std::time::Duration::from_millis(50));
+            // Windows says «denied» while the old lock is being deleted.
+            let busy = match e.kind() {
+                std::io::ErrorKind::AlreadyExists => true,
+                std::io::ErrorKind::PermissionDenied => tries <= 5,
+                _ => false,
+            };
+            if !busy {
+                return Err(format!("{}: {e}", lock.display()));
             }
+            if stale(&lock) && std::fs::remove_file(&lock).is_ok() {
+                continue;
+            }
+            if tries > 40 {
+                return Err(format!("{}: config busy", path.display()));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
         let res = work();
         let _ = std::fs::remove_file(&lock);
@@ -1429,20 +1463,112 @@ impl Config {
         section: &str,
         pairs: &[(&str, toml::Value)],
     ) -> Result<(), String> {
-        let mut text =
-            std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut text = match check(path, &bytes) {
+            Ok((text, _)) => text.to_string(),
+            Err(e) => recover(path, &bytes, &e)?.0,
+        };
         for (key, value) in pairs {
             text = set_value(&text, section, key, value.clone());
         }
-        toml::from_str::<Config>(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        toml::from_str::<toml::Table>(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        if let Some((key, _)) = pairs.iter().find(|(k, v)| !accepts(section, k, v)) {
+            return Err(format!(
+                "{}: [{section}] {key}: invalid value",
+                path.display()
+            ));
+        }
         write_beside(path, &text)
     }
 }
 
-/// Written beside and renamed over, so the file is never half written.
+/// One value of a wrong type or from a newer version falls back alone, not the whole file.
+fn parse(text: &str) -> Result<Config, toml::de::Error> {
+    let table: toml::Table = toml::from_str(text)?;
+    let whole = toml::Value::Table(table.clone()).try_into::<Config>();
+    whole.or_else(|_| {
+        let mut good = toml::Table::new();
+        for (name, section) in &table {
+            let Some(section) = section.as_table() else {
+                continue;
+            };
+            let keys: toml::Table = section
+                .iter()
+                .filter(|(key, value)| accepts(name, key, value))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            good.insert(name.clone(), toml::Value::Table(keys));
+        }
+        toml::Value::Table(good).try_into()
+    })
+}
+
+fn accepts(section: &str, key: &str, value: &toml::Value) -> bool {
+    let one = toml::Table::from_iter([(key.to_string(), value.clone())]);
+    let all = toml::Table::from_iter([(section.to_string(), toml::Value::Table(one))]);
+    toml::Value::Table(all).try_into::<Config>().is_ok()
+}
+
+fn check<'a>(path: &Path, bytes: &'a [u8]) -> Result<(&'a str, Config), String> {
+    let fail = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let text = std::str::from_utf8(bytes).map_err(|e| fail(&e))?;
+    // Empty after a power loss; without a copy it is just a file with no settings.
+    if text.trim().is_empty() && path.with_extension("toml.bak").exists() {
+        return Err(fail(&t("файл пуст")));
+    }
+    parse(text).map(|cfg| (text, cfg)).map_err(|e| fail(&e))
+}
+
+/// The text and settings to go on with instead of a broken file.
+fn recover(path: &Path, bytes: &[u8], error: &str) -> Result<(String, Config), String> {
+    let good = std::fs::read_to_string(path.with_extension("toml.bak"))
+        .ok()
+        .filter(|text| !text.trim().is_empty())
+        .and_then(|text| parse(&text).ok().map(|cfg| (text, cfg)));
+    let broken = path.with_extension("toml.broken");
+    // The same broken file is kept and reported once.
+    if std::fs::read(&broken).ok().as_deref() != Some(bytes) {
+        put(&broken, bytes)?;
+        let args: &[(&str, &dyn std::fmt::Display)] = &[("e", &error)];
+        let message = if good.is_some() {
+            tf(
+                "config.toml повреждён, взята последняя рабочая копия. Повреждённый файл сохранён как config.toml.broken.\n{e}",
+                args,
+            )
+        } else {
+            tf(
+                "config.toml повреждён, используются настройки по умолчанию. Повреждённый файл сохранён как config.toml.broken.\n{e}",
+                args,
+            )
+        };
+        if let Ok(mut notice) = NOTICE.lock() {
+            *notice = Some(message);
+        }
+    }
+    Ok(good.unwrap_or_else(|| (TEMPLATE.to_string(), Config::default())))
+}
+
+/// The previous file, if it was good, stays as `.bak`.
 fn write_beside(path: &Path, text: &str) -> Result<(), String> {
-    let part = path.with_extension(format!("toml.{}.part", std::process::id()));
-    std::fs::write(&part, text)
+    if let Ok(old) = std::fs::read_to_string(path)
+        && !old.trim().is_empty()
+        && parse(&old).is_ok()
+    {
+        put(&path.with_extension("toml.bak"), old.as_bytes())?;
+    }
+    put(path, text.as_bytes())
+}
+
+/// Written beside, flushed and renamed over, so the file is never half written.
+fn put(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut part = path.as_os_str().to_owned();
+    part.push(format!(".{}.part", std::process::id()));
+    let part = std::path::PathBuf::from(part);
+    std::fs::File::create(&part)
+        .and_then(|mut f| {
+            f.write_all(bytes)?;
+            f.sync_all()
+        })
         .and_then(|()| swap(&part, path))
         .map_err(|e| {
             let _ = std::fs::remove_file(&part);
@@ -1545,20 +1671,77 @@ mod tests {
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 
-    #[test]
-    fn broken_file_is_error_and_untouched() {
-        let p = tmp("broken");
+    fn files(name: &str, text: &str, bak: Option<&str>) -> std::path::PathBuf {
+        let p = tmp(name);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(&p, "hotkeys = [").unwrap();
-        assert!(Config::load_or_create(&p).is_err());
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), "hotkeys = [");
+        std::fs::write(&p, text).unwrap();
+        if let Some(bak) = bak {
+            std::fs::write(p.with_extension("toml.bak"), bak).unwrap();
+        }
+        p
+    }
+
+    /// A broken file is left alone until `update`, which keeps a copy of it.
+    fn survives_broken(name: &str, text: &str, bak: Option<&str>, fps: u32) {
+        let p = files(name, text, bak);
+        assert!(Config::reload(&p).is_err());
+        assert_eq!(Config::load_or_create(&p).unwrap().record.fps, fps);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), text);
+        Config::update(&p, "record", "format", "mp4").unwrap();
+        let cfg = Config::reload(&p).unwrap();
+        assert_eq!(
+            (cfg.record.fps, cfg.record.format),
+            (fps, RecordFormat::Mp4)
+        );
+        let broken = std::fs::read_to_string(p.with_extension("toml.broken")).unwrap();
+        assert_eq!(broken, text);
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 
     #[test]
-    fn typo_in_hotkey_name_is_reported() {
-        let err = toml::from_str::<Config>("[hotkeys]\ncapture_regoin = \"F1\"").unwrap_err();
-        assert!(err.to_string().contains("capture_regoin"), "{err}");
+    fn garbage_file_takes_the_backup() {
+        survives_broken("bak", "hotkeys = [\0", Some("[record]\nfps = 30"), 30);
+    }
+
+    #[test]
+    fn garbage_file_without_backup_gives_defaults() {
+        survives_broken("nobak", "hotkeys = [", None, 15);
+    }
+
+    #[test]
+    fn empty_file_takes_the_backup() {
+        survives_broken("empty", "", Some("[record]\nfps = 30"), 30);
+    }
+
+    #[test]
+    fn the_first_good_load_leaves_a_backup() {
+        let p = files("firstbak", "[record]\nfps = 30", None);
+        Config::load_or_create(&p).unwrap();
+        std::fs::write(&p, "hotkeys = [").unwrap();
+        assert_eq!(Config::load_or_create(&p).unwrap().record.fps, 30);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn unknown_keys_are_ignored_and_kept() {
+        let text = "[hotkeys]\ncapture_regoin = \"F1\"\n\n[future]\nx = 1\n";
+        let p = files("unknown", text, None);
+        assert_eq!(Config::load_or_create(&p).unwrap(), Config::default());
+        Config::update(&p, "record", "fps", 30i64).unwrap();
+        let new = std::fs::read_to_string(&p).unwrap();
+        assert!(new.starts_with(text), "{new}");
+        assert_eq!(
+            std::fs::read_to_string(p.with_extension("toml.bak")).unwrap(),
+            text
+        );
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn one_bad_value_falls_back_alone() {
+        let cfg = parse("[record]\nformat = \"avif\"\nfps = 30\n[ui]\ntheme = 5").unwrap();
+        assert_eq!((cfg.record.format, cfg.record.fps), (RecordFormat::Gif, 30));
+        assert_eq!(cfg.ui.theme, Ui::default().theme);
     }
 
     #[test]

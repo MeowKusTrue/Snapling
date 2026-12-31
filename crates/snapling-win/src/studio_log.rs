@@ -122,6 +122,7 @@ fn run(flags: &Flags, origin: (i32, i32), video: &Path, head: &Track) -> Vec<Sam
     let mut out = Vec::new();
     let (mut saved, mut flushed) = (0, begin);
     let mut presses = Presses::default();
+    let mut stepped = begin;
     // Forgets the presses from before the start.
     sample(origin, size, &shapes, &mut presses);
     while !flags.stop.load(Ordering::Relaxed) {
@@ -129,12 +130,21 @@ fn run(flags: &Flags, origin: (i32, i32), video: &Path, head: &Track) -> Vec<Sam
             since.get_or_insert_with(Instant::now);
             sleep(Duration::from_millis(20));
             next = Instant::now();
+            stepped = next;
             continue;
         }
         if let Some(from) = since.take() {
             held += from.elapsed();
+            stepped = Instant::now();
             sample(origin, size, &shapes, &mut presses);
         }
+        // The computer slept: the video leaves that time out too.
+        let now = Instant::now();
+        if let Some(gap) = crate::record::sleep_gap(now.duration_since(stepped), STEP) {
+            held += gap;
+            next = now;
+        }
+        stepped = now;
         if let Some((x, y, buttons, tapped, shape)) = sample(origin, size, &shapes, &mut presses) {
             let mut s = Sample {
                 t_ms: begin.elapsed().saturating_sub(held).as_millis() as u32,

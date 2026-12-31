@@ -980,6 +980,8 @@ fn held_mods() -> u8 {
 static MOUSE_BINDS: Mutex<Vec<(i32, u8, u32)>> = Mutex::new(Vec::new());
 /// Thread that gets `WM_HOTKEY` for a bound side button: the one that registered it (the tray).
 static MOUSE_TARGET: AtomicU32 = AtomicU32::new(0);
+/// Side buttons whose press was kept.
+static MOUSE_EATEN: AtomicU32 = AtomicU32::new(0);
 static MOUSE_HOOKED: AtomicBool = AtomicBool::new(false);
 static MOUSE_HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
 
@@ -989,6 +991,15 @@ unsafe extern "system" fn bound_mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) ->
     if code >= 0
         && let Some(vk) = side_button(wp.0 as u32, lp)
     {
+        // The release goes where its press went, whatever is held by then.
+        let bit = 1 << (vk & 7);
+        if wp.0 as u32 != WM_XBUTTONDOWN {
+            if MOUSE_EATEN.fetch_and(!bit, Ordering::Relaxed) & bit != 0 {
+                return LRESULT(1);
+            }
+            return unsafe { CallNextHookEx(None, code, wp, lp) };
+        }
+        MOUSE_EATEN.fetch_and(!bit, Ordering::Relaxed);
         let mods = held_mods();
         let id = MOUSE_BINDS.lock().ok().and_then(|b| {
             b.iter()
@@ -996,17 +1007,26 @@ unsafe extern "system" fn bound_mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) ->
                 .map(|b| b.0)
         });
         if let Some(id) = id {
-            if wp.0 as u32 == WM_XBUTTONDOWN {
-                use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_HOTKEY};
-                let thread = MOUSE_TARGET.load(Ordering::Relaxed);
-                let _ = unsafe {
-                    PostThreadMessageW(thread, WM_HOTKEY, WPARAM(id as usize), LPARAM(0))
-                };
-            }
+            use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_HOTKEY};
+            MOUSE_EATEN.fetch_or(bit, Ordering::Relaxed);
+            let thread = MOUSE_TARGET.load(Ordering::Relaxed);
+            let _ =
+                unsafe { PostThreadMessageW(thread, WM_HOTKEY, WPARAM(id as usize), LPARAM(0)) };
             return LRESULT(1);
         }
     }
     unsafe { CallNextHookEx(None, code, wp, lp) }
+}
+
+/// The desktop of all monitors: left, top, width, height.
+pub(crate) fn virtual_screen() -> (i32, i32, i32, i32) {
+    let m = |i| unsafe { GetSystemMetrics(i) };
+    (
+        m(SM_XVIRTUALSCREEN),
+        m(SM_YVIRTUALSCREEN),
+        m(SM_CXVIRTUALSCREEN),
+        m(SM_CYVIRTUALSCREEN),
+    )
 }
 
 fn register_mouse(id: i32, hk: &Hotkey) -> Result<(), String> {

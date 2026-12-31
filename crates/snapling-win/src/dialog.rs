@@ -7,14 +7,15 @@ use std::cell::RefCell;
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_TOPMOST, KillTimer,
-    MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
-    TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_TIMER, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, PostThreadMessageW, SW_SHOW,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity,
+    SetWindowPos, ShowWindow, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_CLOSE,
+    WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_TIMER,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::w;
 
@@ -63,8 +64,13 @@ pub fn error(text: &str) {
 
 fn notify(kind: DialogKind, text: &str) {
     let Ok(mut s) = SHARED.lock() else { return };
+    // One still on the screen stays above the new one.
+    if s.text.is_empty() || s.text.len() > 800 {
+        s.text = text.to_string();
+    } else if !s.text.contains(text) {
+        s.text = format!("{}\n\n{text}", s.text);
+    }
     s.kind = kind;
-    s.text = text.to_string();
     s.pending = true;
     match s.hwnd {
         0 => {
@@ -92,6 +98,31 @@ fn notice_thread() {
     }
     on_app(hwnd);
     pump();
+}
+
+/// The pump of a question on the tray's thread. Messages for the thread itself, such as a finished
+/// recording, wait for the tray's own loop; a hotkey answers «no» and runs after that.
+fn pump_ask(hwnd: HWND) {
+    let mut kept = Vec::new();
+    let mut msg = MSG::default();
+    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+        // Timers of the thread come again by themselves.
+        if msg.hwnd.is_invalid() && msg.message != WM_TIMER {
+            kept.push((msg.message, msg.wParam, msg.lParam));
+            if msg.message == WM_HOTKEY {
+                let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            }
+            continue;
+        }
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    let me = unsafe { GetCurrentThreadId() };
+    for (m, w, l) in kept {
+        let _ = unsafe { PostThreadMessageW(me, m, w, l) };
+    }
 }
 
 fn pump() {
@@ -125,7 +156,7 @@ pub fn ask(text: &str) -> bool {
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(Some(hwnd));
     }
-    pump();
+    pump_ask(hwnd);
     STATE.with(|s| s.borrow_mut().take().is_some_and(|d| d.answer))
 }
 
@@ -209,6 +240,7 @@ fn finish(hwnd: HWND, answer: bool) {
         && SHARED.lock().is_ok_and(|mut s| {
             let again = s.pending;
             if !again {
+                s.text.clear();
                 s.hwnd = 0;
             }
             again

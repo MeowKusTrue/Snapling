@@ -191,7 +191,11 @@ fn write_all(file: &Path, entries: &[Entry]) -> Result<(), String> {
         text.push('\n');
     }
     let part = file.with_extension("jsonl.part");
-    std::fs::write(&part, text)
+    std::fs::File::create(&part)
+        .and_then(|mut f| {
+            std::io::Write::write_all(&mut f, text.as_bytes())?;
+            f.sync_all()
+        })
         .and_then(|()| std::fs::rename(&part, file))
         .map_err(|err| format!("{}: {err}", file.display()))
 }

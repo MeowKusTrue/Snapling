@@ -13,12 +13,14 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::Instant;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DefWindowProcW, GetWindowRect, HHOOK, HWND_TOPMOST, IsWindowVisible, KillTimer,
-    LLMHF_INJECTED, MA_NOACTIVATE, MSLLHOOKSTRUCT, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SetTimer, SetWindowDisplayAffinity, SetWindowPos, SetWindowsHookExW, ShowWindow,
-    UnhookWindowsHookEx, WDA_EXCLUDEFROMCAPTURE, WH_MOUSE_LL, WINDOW_EX_STYLE, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEWHEEL, WM_TIMER, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    CallNextHookEx, DefWindowProcW, GetMessageW, GetWindowRect, HWND_TOPMOST, IsWindowVisible,
+    KillTimer, LLMHF_INJECTED, MA_NOACTIVATE, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW,
+    PostThreadMessageW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetTimer,
+    SetWindowDisplayAffinity, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx,
+    WDA_EXCLUDEFROMCAPTURE, WH_MOUSE_LL, WINDOW_EX_STYLE, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEWHEEL, WM_QUIT, WM_TIMER, WM_USER, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 use windows::core::{PCWSTR, w};
@@ -40,7 +42,8 @@ thread_local! {
     static PILL: Cell<HWND> = Cell::new(HWND::default());
     static ASKED: Cell<Option<Ask>> = const { Cell::new(None) };
     static SCROLLING: Cell<bool> = const { Cell::new(false) };
-    static WHEEL: Cell<Option<HHOOK>> = const { Cell::new(None) };
+    /// The thread holding the wheel hook.
+    static WHEEL: Cell<Option<u32>> = const { Cell::new(None) };
     static SCALE: Cell<f32> = const { Cell::new(1.0) };
     static BEGIN: Cell<Option<Instant>> = const { Cell::new(None) };
     /// Since when the recording is paused.
@@ -115,6 +118,24 @@ extern "system" fn wheel_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         }
     }
     unsafe { CallNextHookEx(None, code, wp, lp) }
+}
+
+/// Hooks the wheel on a thread of its own: on the UI thread every mouse move of the system would
+/// wait for it. Returns that thread, to be quit.
+fn hook_wheel() -> Option<u32> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || unsafe {
+        let Ok(hook) = SetWindowsHookExW(WH_MOUSE_LL, Some(wheel_proc), None, 0) else {
+            return;
+        };
+        let mut msg = MSG::default();
+        // Makes the queue before anyone may post to it.
+        let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
+        let _ = tx.send(GetCurrentThreadId());
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+        let _ = UnhookWindowsHookEx(hook);
+    });
+    rx.recv().ok()
 }
 
 fn render_pill() {
@@ -203,7 +224,7 @@ pub fn show(area: Rect, scrolling: bool) {
         let _ = ShowWindow(pill, SW_SHOWNOACTIVATE);
         SetTimer(Some(pill), 1, if scrolling { 100 } else { 500 }, None);
         if scrolling && WHEEL.get().is_none() {
-            WHEEL.set(SetWindowsHookExW(WH_MOUSE_LL, Some(wheel_proc), None, 0).ok());
+            WHEEL.set(hook_wheel());
         }
     }
 }
@@ -211,8 +232,8 @@ pub fn show(area: Rect, scrolling: bool) {
 pub fn hide() {
     let (frame, pill) = (FRAME.get(), PILL.get());
     unsafe {
-        if let Some(h) = WHEEL.take() {
-            let _ = UnhookWindowsHookEx(h);
+        if let Some(thread) = WHEEL.take() {
+            let _ = PostThreadMessageW(thread, WM_QUIT, WPARAM(0), LPARAM(0));
         }
         let _ = KillTimer(Some(pill), 1);
         let _ = ShowWindow(frame, SW_HIDE);

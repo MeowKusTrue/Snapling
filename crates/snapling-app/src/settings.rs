@@ -438,6 +438,9 @@ pub fn run(hooks: Hooks, page: Page) {
         Ok(c) => c,
         Err(e) => return (hooks.warn)(&tf("Ошибка в config.toml.\n{e}", &[("e", &e)])),
     };
+    if let Some(notice) = Config::take_notice() {
+        (hooks.warn)(&notice);
+    }
     let options = eframe::NativeOptions {
         viewport: if welcome {
             ui::viewport("Snapling", [600.0, 640.0], [480.0, 480.0])
@@ -889,7 +892,7 @@ impl Settings {
         if !gained || self.recording.is_some() || ctx.memory(|m| m.focused().is_some()) {
             return;
         }
-        if let Ok(cfg) = Config::load_or_create(&self.store.path) {
+        if let Ok(cfg) = Config::reload(&self.store.path) {
             self.cfg = cfg;
         }
     }
